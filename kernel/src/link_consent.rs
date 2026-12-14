@@ -82,6 +82,9 @@ pub struct SelectionState {
     pub same_link: Option<SameLinkState>,
     /// The active link holding the collection, if any.
     pub holder_link: Option<String>,
+    /// The client of that holder (`None` for a link without a client_id).
+    #[serde(default)]
+    pub holder_client: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -310,21 +313,25 @@ pub trait LinkConsentStore: Send + Sync + 'static {
         request: &CommitRequest,
     ) -> impl Future<Output = error_stack::Result<CommitOutcome, KernelError>> + Send;
 
-    /// Takes the accept lease (one accept per challenge at a time). `None` when another holder's
-    /// lease is still running.
+    /// Takes the accept lease (one accept per challenge at a time) and returns the attempt with the
+    /// lease owner token. `None` when another holder's lease is still running. Finishing and
+    /// releasing are conditional on that token, so a holder whose lease expired and was taken
+    /// over can neither store a verifier nor release the new holder's lease.
     fn acquire_accept(
         &self,
         connection: &mut Self::Connection,
         attempt_id: &str,
         lease: std::time::Duration,
-    ) -> impl Future<Output = error_stack::Result<Option<AttemptRecord>, KernelError>> + Send;
+    ) -> impl Future<Output = error_stack::Result<Option<(AttemptRecord, String)>, KernelError>> + Send;
 
-    /// Stores the redirect once (only while empty) and releases the lease. Returns the stored
-    /// record, which holds the earlier value if one was already stored.
+    /// Stores the redirect once (only while empty, only for the current lease owner) and releases
+    /// the lease. Returns the stored record, which holds the earlier value if one was already
+    /// stored, or none of it when the lease was lost.
     fn finish_accept(
         &self,
         connection: &mut Self::Connection,
         attempt_id: &str,
+        lease_owner: &str,
         redirect_to: &str,
     ) -> impl Future<Output = error_stack::Result<AttemptRecord, KernelError>> + Send;
 
@@ -332,6 +339,7 @@ pub trait LinkConsentStore: Send + Sync + 'static {
         &self,
         connection: &mut Self::Connection,
         attempt_id: &str,
+        lease_owner: &str,
     ) -> impl Future<Output = error_stack::Result<(), KernelError>> + Send;
 }
 

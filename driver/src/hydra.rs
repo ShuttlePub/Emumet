@@ -71,14 +71,30 @@ impl HydraAdminClient {
         body: &B,
     ) -> Result<RedirectTarget, UpstreamError> {
         let url = self.build_url(path, param_name, challenge);
-        let redirect = self
+        let response = self
             .http_client
             .put(url)
             .json(body)
             .send()
             .await
-            .and_then(|response| response.error_for_status())
-            .map_err(upstream_error)?
+            .map_err(upstream_error)?;
+        let status = response.status();
+        if !status.is_success() {
+            let identifier = response
+                .json::<serde_json::Value>()
+                .await
+                .ok()
+                .and_then(|body| body["error"].as_str().map(str::to_owned));
+            let error = UpstreamError::new(
+                UpstreamErrorKind::Status(status.as_u16()),
+                format!("Hydra admin API request failed: HTTP status {status}"),
+            );
+            return Err(match identifier {
+                Some(identifier) => error.with_identifier(identifier),
+                None => error,
+            });
+        }
+        let redirect = response
             .json::<RedirectResponse>()
             .await
             .map_err(upstream_error)?;

@@ -140,6 +140,8 @@ fn snapshot_matches_its_manifest() {
     }
     walk(&dir, &dir, &mut present);
     present.remove("post-relay-v1.snapshot.json");
+    // docs/contracts also holds the link-consent-api copy (its own SOURCE.md and diff -r check).
+    present.retain(|p| !p.starts_with("link-consent-api/"));
     present.remove("README.md");
     assert_eq!(
         present, listed,

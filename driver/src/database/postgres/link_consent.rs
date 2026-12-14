@@ -72,6 +72,9 @@ fn selection_state(
                 permissions: permissions(l),
             }),
         holder_link: active().find(|l| l.perm_collection).map(|l| l.id.clone()),
+        holder_client: active()
+            .find(|l| l.perm_collection)
+            .and_then(|l| l.client_id.clone()),
     }
 }
 
@@ -515,6 +518,8 @@ impl LinkConsentStore for PostgresLinkConsentStore {
             .or_else(|| profile_row.get::<Option<String>, _>("username"))
             .unwrap_or_else(|| profile_row.get("account_name"));
 
+        #[cfg(test)]
+        stop::at(&request.challenge_digest, "before_membership").await;
         let actor = personal_accounts(c, &request.subject).await?;
         let kind = home
             .account_snapshot(c, &owner.account_id)
@@ -559,6 +564,8 @@ impl LinkConsentStore for PostgresLinkConsentStore {
                 }
             }
         };
+        #[cfg(test)]
+        stop::at(&request.challenge_digest, "after_membership").await;
         if !owner.active {
             return record_rejection(
                 c,
@@ -579,13 +586,16 @@ impl LinkConsentStore for PostgresLinkConsentStore {
             role,
         );
         if current != request.displayed {
-            let moved = current.holder_link != request.displayed.holder_link
-                && current.holder_link.as_ref().is_some_and(|holder| {
-                    links.iter().any(|l| {
-                        &l.id == holder
-                            && l.client_id.as_deref() != Some(request.client.client_id.as_str())
-                    })
-                });
+            // "Moved to another service" only when the collection is now held by a client other than
+            // the requesting one AND other than the client that held it on the screen. The same
+            // client holding it through another link (X unlinked and linked again) is only stale.
+            let same_holder = current.holder_link == request.displayed.holder_link
+                || (current.holder_client.is_some()
+                    && current.holder_client == request.displayed.holder_client);
+            let moved = !same_holder
+                && current.holder_link.is_some()
+                && current.holder_client.as_deref() != Some(request.client.client_id.as_str())
+                && current.holder_client.is_some();
             let result = if moved {
                 RecordedResult {
                     kind: RecordedKind::CollectionMoved,
@@ -783,36 +793,42 @@ impl LinkConsentStore for PostgresLinkConsentStore {
         c: &mut Self::Connection,
         attempt_id: &str,
         lease: std::time::Duration,
-    ) -> error_stack::Result<Option<AttemptRecord>, KernelError> {
+    ) -> error_stack::Result<Option<(AttemptRecord, String)>, KernelError> {
+        let owner = new_id();
         let row = sqlx::query(
             "UPDATE link_consent_attempts \
-                SET accept_lease_until = clock_timestamp() + make_interval(secs => $2) \
+                SET accept_lease_until = clock_timestamp() + make_interval(secs => $2), \
+                    accept_lease_owner = $3 \
               WHERE id = $1 AND state = 'committed' \
                 AND (accept_lease_until IS NULL OR accept_lease_until <= clock_timestamp()) \
           RETURNING *",
         )
         .bind(attempt_id)
         .bind(lease.as_secs_f64())
+        .bind(&owner)
         .fetch_optional(&mut **c)
         .await
         .convert_error()?;
-        row.map(|r| attempt_from_row(&r)).transpose()
+        row.map(|r| attempt_from_row(&r).map(|a| (a, owner)))
+            .transpose()
     }
 
     async fn finish_accept(
         &self,
         c: &mut Self::Connection,
         attempt_id: &str,
+        lease_owner: &str,
         redirect_to: &str,
     ) -> error_stack::Result<AttemptRecord, KernelError> {
         sqlx::query(
             "UPDATE link_consent_attempts \
                 SET state = 'verified', redirect_to = $2, verified_at = clock_timestamp(), \
-                    accept_lease_until = NULL \
-              WHERE id = $1 AND redirect_to IS NULL",
+                    accept_lease_until = NULL, accept_lease_owner = NULL \
+              WHERE id = $1 AND redirect_to IS NULL AND accept_lease_owner = $3",
         )
         .bind(attempt_id)
         .bind(redirect_to)
+        .bind(lease_owner)
         .execute(&mut **c)
         .await
         .convert_error()?;
@@ -825,11 +841,14 @@ impl LinkConsentStore for PostgresLinkConsentStore {
         &self,
         c: &mut Self::Connection,
         attempt_id: &str,
+        lease_owner: &str,
     ) -> error_stack::Result<(), KernelError> {
         sqlx::query(
-            "UPDATE link_consent_attempts SET accept_lease_until = NULL WHERE id = $1 AND state = 'committed'",
+            "UPDATE link_consent_attempts SET accept_lease_until = NULL, accept_lease_owner = NULL \
+              WHERE id = $1 AND state = 'committed' AND accept_lease_owner = $2",
         )
         .bind(attempt_id)
+        .bind(lease_owner)
         .execute(&mut **c)
         .await
         .convert_error()?;
@@ -994,5 +1013,44 @@ impl kernel::interfaces::link_consent::DependOnLinkAuditStore for PostgresDataba
     type LinkAuditStore = PostgresLinkAuditStore;
     fn link_audit_store(&self) -> &Self::LinkAuditStore {
         &PostgresLinkAuditStore
+    }
+}
+
+/// Test-only stop points inside the consent commit (compiled into the driver's own test build only,
+/// never into the server binary). A test arms a point for one challenge; the commit then waits
+/// there until the test lets it go, so that another connection can race the commit.
+#[cfg(test)]
+pub(crate) mod stop {
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::Notify;
+
+    type Entry = (String, &'static str, Arc<Notify>, Arc<Notify>);
+    static ARMED: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+
+    /// Returns (reached, proceed): `reached` fires when the commit is at the point, the commit
+    /// continues after `proceed.notify_one()`.
+    pub(crate) fn arm(digest: &str, point: &'static str) -> (Arc<Notify>, Arc<Notify>) {
+        let (reached, proceed) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        ARMED
+            .lock()
+            .unwrap()
+            .push((digest.to_owned(), point, reached.clone(), proceed.clone()));
+        (reached, proceed)
+    }
+
+    pub(crate) async fn at(digest: &str, point: &'static str) {
+        // One shot: the entry is consumed so that a later commit of the same challenge is not held.
+        let hit = {
+            let mut armed = ARMED.lock().unwrap();
+            armed
+                .iter()
+                .position(|e| e.0 == digest && e.1 == point)
+                .map(|i| armed.remove(i))
+                .map(|e| (e.2, e.3))
+        };
+        if let Some((reached, proceed)) = hit {
+            reached.notify_one();
+            proceed.notified().await;
+        }
     }
 }

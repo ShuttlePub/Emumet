@@ -41,32 +41,20 @@ const PUBLIC_ADDRESSES: [&str; 3] = [
     "Public",
 ];
 
-/// S1 classification of a raw activity body, the same rule as the migration's backfill:
-/// `Some(true)` when it is addressed (`to`/`cc` of the activity or of its embedded object) and no
-/// address is Public, `Some(false)` otherwise, `None` when the body cannot be read.
+/// S1 classification of a raw activity body, the same rule as the migration's backfill: `Some(false)`
+/// (public) only when the ACTIVITY ITSELF has a Public address in its own `to`/`cc`; an embedded
+/// object's addressing and a missing addressing never make it public. Any other readable body is
+/// `Some(true)` (private); an unreadable body is `None` (unclassified, treated as private).
 pub(crate) fn classify_audience(raw_body: &[u8]) -> Option<bool> {
     let activity: Value = serde_json::from_slice(raw_body).ok()?;
     let activity = activity.as_object()?;
-    let mut addressed = false;
-    let mut public = false;
-    let mut scan = |holder: &serde_json::Map<String, Value>| {
-        for key in ["to", "cc"] {
-            let Some(value) = holder.get(key).filter(|v| !v.is_null()) else {
-                continue;
-            };
-            addressed = true;
-            let is_public = |v: &Value| v.as_str().is_some_and(|s| PUBLIC_ADDRESSES.contains(&s));
-            match value {
-                Value::Array(items) => public |= items.iter().any(is_public),
-                other => public |= is_public(other),
-            }
-        }
-    };
-    scan(activity);
-    if let Some(object) = activity.get("object").and_then(Value::as_object) {
-        scan(object);
-    }
-    Some(addressed && !public)
+    let is_public = |v: &Value| v.as_str().is_some_and(|s| PUBLIC_ADDRESSES.contains(&s));
+    let public = ["to", "cc"].iter().any(|key| match activity.get(*key) {
+        Some(Value::Array(items)) => items.iter().any(is_public),
+        Some(other) => is_public(other),
+        None => false,
+    });
+    Some(!public)
 }
 
 async fn certain<T: ProfileRelayInboxUseCase>(
@@ -307,4 +295,67 @@ async fn admit<T: ProfileRelayInboxUseCase>(
             })
         })
         .await
+}
+
+#[cfg(test)]
+mod audience_tests {
+    use super::classify_audience;
+
+    fn class(json: &str) -> Option<bool> {
+        classify_audience(json.as_bytes())
+    }
+
+    #[test]
+    fn only_a_public_address_on_the_activity_itself_is_public() {
+        let public = "https://www.w3.org/ns/activitystreams#Public";
+        assert_eq!(
+            class(&format!(r#"{{"type":"Create","to":["{public}"]}}"#)),
+            Some(false)
+        );
+        assert_eq!(
+            class(&format!(r#"{{"type":"Create","cc":"{public}"}}"#)),
+            Some(false)
+        );
+        assert_eq!(
+            class(r#"{"type":"Create","to":["as:Public"]}"#),
+            Some(false)
+        );
+        assert_eq!(
+            class(r#"{"type":"Create","cc":["x","Public"]}"#),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn everything_else_readable_is_private() {
+        let public = "https://www.w3.org/ns/activitystreams#Public";
+        assert_eq!(
+            class(r#"{"type":"Create","to":["https://a.example/followers"]}"#),
+            Some(true)
+        );
+        assert_eq!(
+            class(r#"{"type":"Create"}"#),
+            Some(true),
+            "no addressing is not public"
+        );
+        assert_eq!(
+            class(r#"{"type":"Undo","object":{"type":"Follow"}}"#),
+            Some(true)
+        );
+        assert_eq!(
+            class(&format!(
+                r#"{{"type":"Create","object":{{"to":["{public}"],"cc":["{public}"]}}}}"#
+            )),
+            Some(true),
+            "an embedded object's Public does not make the activity public"
+        );
+        assert_eq!(class(r#"{"type":"Create","to":null}"#), Some(true));
+    }
+
+    #[test]
+    fn an_unreadable_body_is_unclassified() {
+        assert_eq!(class("not json"), None);
+        assert_eq!(class("[]"), None);
+        assert_eq!(class(""), None);
+    }
 }

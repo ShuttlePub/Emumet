@@ -795,32 +795,70 @@ async fn the_accept_lease_allows_one_accept_and_the_redirect_is_stored_once() {
     let store = PostgresLinkConsentStore;
     let lease = std::time::Duration::from_secs(60);
     let mut t = d.database.get_transaction().await.unwrap();
-    assert!(store
+    let (_, first_owner) = store
         .acquire_accept(t.connection(), &attempt.id, lease)
         .await
         .unwrap()
-        .is_some());
+        .expect("the first holder gets the lease");
     assert!(store
         .acquire_accept(t.connection(), &attempt.id, lease)
         .await
         .unwrap()
         .is_none());
     store
-        .release_accept(t.connection(), &attempt.id)
+        .release_accept(t.connection(), &attempt.id, &first_owner)
         .await
         .unwrap();
-    assert!(store
+
+    // A holder whose lease expired and was taken over can neither store a verifier nor release
+    // the new holder's lease.
+    let (_, stale_owner) = store
+        .acquire_accept(
+            t.connection(),
+            &attempt.id,
+            std::time::Duration::from_millis(1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    let (_, owner) = store
         .acquire_accept(t.connection(), &attempt.id, lease)
         .await
         .unwrap()
-        .is_some());
+        .expect("an expired lease is taken over");
+    let lost = store
+        .finish_accept(
+            t.connection(),
+            &attempt.id,
+            &stale_owner,
+            "https://hydra/stale",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (lost.state, lost.redirect_to),
+        (AttemptState::Committed, None)
+    );
+    store
+        .release_accept(t.connection(), &attempt.id, &stale_owner)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .acquire_accept(t.connection(), &attempt.id, lease)
+            .await
+            .unwrap()
+            .is_none(),
+        "the stale release did not free the new holder's lease"
+    );
     let done = store
-        .finish_accept(t.connection(), &attempt.id, "https://hydra/first")
+        .finish_accept(t.connection(), &attempt.id, &owner, "https://hydra/first")
         .await
         .unwrap();
     assert_eq!(done.state, AttemptState::Verified);
     let later = store
-        .finish_accept(t.connection(), &attempt.id, "https://hydra/second")
+        .finish_accept(t.connection(), &attempt.id, &owner, "https://hydra/second")
         .await
         .unwrap();
     assert_eq!(later.redirect_to.as_deref(), Some("https://hydra/first"));
@@ -1138,6 +1176,28 @@ async fn seed_old_body(
     raw: &str,
     now: OffsetDateTime,
 ) {
+    seed_old(d, p, receipt, raw, now, false).await;
+}
+
+/// A body kept for manual redelivery: dead-lettered (quarantined), no job, no delivery reservation.
+async fn seed_old_quarantined(
+    d: &IsolatedDatabase,
+    p: &Profile,
+    receipt: &str,
+    raw: &str,
+    now: OffsetDateTime,
+) {
+    seed_old(d, p, receipt, raw, now, true).await;
+}
+
+async fn seed_old(
+    d: &IsolatedDatabase,
+    p: &Profile,
+    receipt: &str,
+    raw: &str,
+    now: OffsetDateTime,
+    quarantined: bool,
+) {
     let s = at(now);
     let mut t = d.database.get_transaction().await.unwrap();
     let owner_id: i64 = sqlx::query_scalar(
@@ -1195,6 +1255,8 @@ async fn seed_old_body(
     s.admission_quota(t.connection(), &g).await.unwrap();
     let envelope = if raw == "<unparseable>" {
         b"not json".to_vec()
+    } else if raw == "<no raw_body>" {
+        serde_json::to_vec(&serde_json::json!({"version": 1, "activity": {}})).unwrap()
     } else {
         envelope_with(raw)
     };
@@ -1205,19 +1267,17 @@ async fn seed_old_body(
         .execute(&mut **t.connection())
         .await
         .unwrap();
-    s.usage(t.connection(), &link.id, 1, bytes, 1)
+    s.usage(t.connection(), &link.id, 1, bytes, i64::from(!quarantined))
         .await
         .unwrap();
-    s.delta(
-        t.connection(),
-        g.profile,
-        1,
-        bytes,
-        RESERVATION_ROWS,
-        RESERVATION_BYTES,
-    )
-    .await
-    .unwrap();
+    let (rows, reserved) = if quarantined {
+        (0, 0)
+    } else {
+        (RESERVATION_ROWS, RESERVATION_BYTES)
+    };
+    s.delta(t.connection(), g.profile, 1, bytes, rows, reserved)
+        .await
+        .unwrap();
     sqlx::query("INSERT INTO post_relay_bodies(receipt,profile_id,link_id,generation,origin,received_at,automatic_expires_at,envelope,logical_bytes) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)")
         .bind(receipt)
         .bind(g.profile)
@@ -1231,12 +1291,21 @@ async fn seed_old_body(
         .execute(&mut **t.connection())
         .await
         .unwrap();
-    sqlx::query("INSERT INTO post_relay_jobs(receipt,due_at) VALUES($1,$2)")
-        .bind(receipt)
-        .bind(now)
-        .execute(&mut **t.connection())
-        .await
-        .unwrap();
+    if quarantined {
+        sqlx::query("INSERT INTO post_relay_dead_letters(receipt,terminal_at,expires_at,reason) VALUES($1,$2,$2 + interval '720 hours','permanent')")
+            .bind(receipt)
+            .bind(now)
+            .execute(&mut **t.connection())
+            .await
+            .unwrap();
+    } else {
+        sqlx::query("INSERT INTO post_relay_jobs(receipt,due_at) VALUES($1,$2)")
+            .bind(receipt)
+            .bind(now)
+            .execute(&mut **t.connection())
+            .await
+            .unwrap();
+    }
     t.commit().await.unwrap();
 }
 
@@ -1302,10 +1371,64 @@ async fn a1_old_links_migrate_with_private_off_and_unsent_private_bodies_are_can
     )
     .await;
     seed_old_body(&d, kept, "garbage", "<unparseable>", now).await;
+    // Not public by the activity's own address: an embedded object's Public, no addressing at all,
+    // and a body without raw_body (unclassifiable).
+    seed_old_body(
+        &d,
+        kept,
+        "embedded-public",
+        r#"{"type":"Create","object":{"to":["https://www.w3.org/ns/activitystreams#Public"]}}"#,
+        now,
+    )
+    .await;
+    seed_old_body(
+        &d,
+        kept,
+        "no-addressing",
+        r#"{"type":"Create","object":{"type":"Note"}}"#,
+        now,
+    )
+    .await;
+    seed_old_body(&d, kept, "no-raw-body", "<no raw_body>", now).await;
+    // Quarantined (dead-lettered, waiting for a manual redelivery).
+    seed_old_quarantined(
+        &d,
+        kept,
+        "q-dm",
+        r#"{"type":"Create","to":["https://a.example/u/bob"]}"#,
+        now,
+    )
+    .await;
+    seed_old_quarantined(&d, kept, "q-garbage", "<unparseable>", now).await;
+    seed_old_quarantined(
+        &d,
+        kept,
+        "q-public",
+        r#"{"type":"Create","cc":["https://www.w3.org/ns/activitystreams#Public"]}"#,
+        now,
+    )
+    .await;
     assert_eq!(
         number(&d, "SELECT count(*) FROM post_relay_bodies").await,
-        6
+        12
     );
+    consistent(db, now).await;
+
+    // The documented read-only pre-migration check works on the old schema and counts what is there.
+    let pre: (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(&format!(
+        "SELECT * FROM ({}) t",
+        include_str!("../../../../../../docs/link-consent-migration-precheck.sql")
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("--"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim_end_matches(';')
+    ))
+    .fetch_one(&d.pool)
+    .await
+    .unwrap();
+    // links total / active / unlinked / trust_mode 3 / other / reason violations / bodies / bodies of active links / jobs / dead letters / counter
+    assert_eq!(pre, (2, 1, 1, 2, 0, 0, 12, 12, 9, 3, pre.10));
 
     d.apply_reset().await;
 
@@ -1336,19 +1459,34 @@ async fn a1_old_links_migrate_with_private_off_and_unsent_private_bodies_are_can
             .fetch_all(&d.pool)
             .await
             .unwrap();
-    assert_eq!(remaining, ["control", "public", "public-cc"]);
+    // Only an activity with its own Public address survives; no-addressing, control, embedded-only
+    // and unreadable bodies are private or unclassified and were cancelled, quarantined ones too.
+    assert_eq!(remaining, ["public", "public-cc", "q-public"]);
     let classes: Vec<(String, Option<bool>)> =
         sqlx::query_as("SELECT receipt, audience_private FROM post_relay_bodies ORDER BY receipt")
             .fetch_all(&d.pool)
             .await
             .unwrap();
     assert!(classes.iter().all(|(_, c)| *c == Some(false)));
-    assert_eq!(number(&d, "SELECT count(*) FROM post_relay_jobs").await, 3);
+    assert_eq!(number(&d, "SELECT count(*) FROM post_relay_jobs").await, 2);
+    assert_eq!(
+        number(&d, "SELECT count(*) FROM post_relay_dead_letters").await,
+        1
+    );
     consistent(db, now).await;
 
-    // Public bodies are still sent; nothing private is admitted afterwards.
+    // Automatic delivery: only the two public bodies. Manual redelivery of the quarantine: only the
+    // public one is selectable (the private and unreadable ones no longer exist).
     physical(db, now).await;
-    assert_eq!(claim(db, now, 10).await.len(), 3);
+    assert_eq!(claim(db, now, 10).await.len(), 2);
+    let req = operation(kept, "after-migration", OperatorAction::Redeliver);
+    assert_eq!(begin(db, &req, now).await.count, 1);
+    assert_eq!(operate(db, &req.id, now, false).await.changed, 1);
+    assert_eq!(
+        claim(db, now, 10).await.len(),
+        1,
+        "the quarantined public body is redelivered"
+    );
     assert_eq!(
         admit_with(db, kept, "later-private", Some(true), now).await,
         Admission::Unlinked
@@ -1401,4 +1539,177 @@ async fn the_migrated_schema_enforces_the_consent_invariants() {
         .execute(&d.pool)
         .await;
     assert!(bad_kind.is_err());
+}
+
+#[tokio::test]
+#[test_with::env(DATABASE_URL)]
+async fn a_manual_redelivery_never_sends_a_private_or_unclassified_body_when_the_setting_is_off() {
+    let d = IsolatedDatabase::create().await;
+    let (_, p) = person(&d, "subject-1").await;
+    let now = clock();
+    physical(&d.database, now).await;
+    let a = client("client-a", HOST_A, true);
+    let attempt = committed(consent(&d, "subject-1", &a, &p, true, "ch-1").await);
+    for (receipt, audience) in [("pub", Some(false)), ("priv", Some(true)), ("unk", None)] {
+        assert_eq!(
+            admit_with(&d.database, &p, receipt, audience, now).await,
+            Admission::Queued
+        );
+    }
+    // All three fail permanently while the setting is on: they wait in quarantine.
+    for lease in claim(&d.database, now, 10).await {
+        record(&d.database, &lease, now, AttemptResult::http(403, None)).await;
+    }
+    assert_eq!(
+        number(&d, "SELECT count(*) FROM post_relay_dead_letters").await,
+        3
+    );
+    // The setting goes off without the port (so nothing is cancelled): the manual redelivery
+    // stages every selected body, and the send-time decision keeps the private ones back.
+    sqlx::query("UPDATE profile_links SET perm_receive_private = false WHERE id = $1")
+        .bind(&attempt.link_id)
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    let req = operation(&p, "manual-after-off", OperatorAction::Redeliver);
+    assert_eq!(begin(&d.database, &req, now).await.count, 3);
+    assert_eq!(operate(&d.database, &req.id, now, false).await.changed, 3);
+    let leases = claim(&d.database, now, 10).await;
+    assert_eq!(leases.len(), 1, "only the public body is sent");
+    assert_eq!(leases[0].receipt, "pub");
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Change {
+    Demote,
+    Deactivate,
+    Remove,
+}
+
+/// The membership change a manager would make, through the repository, in its own transaction.
+async fn change_membership(d: &IsolatedDatabase, org: &Account, admin: &Account, change: Change) {
+    use crate::database::postgres::organization_membership::PostgresOrganizationMembershipRepository;
+    use kernel::interfaces::repository::OrganizationMembershipRepository;
+    use kernel::prelude::entity::OrganizationMembershipStatus;
+    let repository = PostgresOrganizationMembershipRepository;
+    let mut t = d.database.get_transaction().await.unwrap();
+    match change {
+        Change::Demote => repository
+            .update_role(t.connection(), org.id(), admin.id(), OrgRole::Member)
+            .await
+            .unwrap(),
+        Change::Deactivate => repository
+            .update_status(
+                t.connection(),
+                org.id(),
+                admin.id(),
+                OrganizationMembershipStatus::Pending,
+            )
+            .await
+            .unwrap(),
+        Change::Remove => repository
+            .delete(t.connection(), org.id(), admin.id())
+            .await
+            .unwrap(),
+    }
+    t.commit().await.unwrap();
+}
+
+async fn nothing_was_written(d: &IsolatedDatabase, profile: &Profile) {
+    assert!(links(d, profile).await.is_empty());
+    assert_eq!(audits(d).await, 0);
+    assert_eq!(
+        number(d, "SELECT count(*) FROM link_consent_attempts").await,
+        0
+    );
+}
+
+/// A change that commits BEFORE the commit's membership check wins: 403 and no business change.
+/// A change started while the commit holds the membership lock waits and applies AFTER the grant
+/// (the grant was valid when it was committed). Never "the change committed first and the grant
+/// still committed". Every kind of change, repeated.
+#[tokio::test]
+#[test_with::env(DATABASE_URL)]
+async fn a_membership_change_racing_the_commit_is_serialized_either_way() {
+    for change in [Change::Demote, Change::Deactivate, Change::Remove] {
+        for round in 0..3 {
+            // 1. The change commits while the commit is paused before its membership check.
+            let d = std::sync::Arc::new(IsolatedDatabase::create().await);
+            let (org, profiles) = fixture(&d.database, 2, false).await;
+            let (admin, _) = person(&d, "admin").await;
+            member(&d, &org, &admin, "admin").await;
+            let a = client("client-a", HOST_A, false);
+            let (shown, _) = choice(&d, "admin", &a, &profiles[0]).await.unwrap();
+            let req = request(
+                "admin",
+                &a,
+                &profiles[0],
+                &shown.state,
+                false,
+                "ch-race",
+                "sub-race",
+            );
+            let (reached, proceed) = super::super::super::link_consent::stop::arm(
+                &req.challenge_digest,
+                "before_membership",
+            );
+            let commit = {
+                let d = d.clone();
+                let req = req.clone();
+                tokio::spawn(async move { run_commit(&d, &req).await })
+            };
+            reached.notified().await;
+            change_membership(&d, &org, &admin, change).await;
+            proceed.notify_one();
+            let denied = rejected(commit.await.unwrap());
+            assert_eq!(
+                denied.kind,
+                RecordedKind::NotPermitted,
+                "{change:?} {round}"
+            );
+            nothing_was_written(&d, &profiles[0]).await;
+
+            // 2. The change starts while the commit holds the membership lock: it waits.
+            let d = std::sync::Arc::new(IsolatedDatabase::create().await);
+            let (org, profiles) = fixture(&d.database, 2, false).await;
+            let (admin, _) = person(&d, "admin").await;
+            member(&d, &org, &admin, "admin").await;
+            let (shown, _) = choice(&d, "admin", &a, &profiles[0]).await.unwrap();
+            let req = request(
+                "admin",
+                &a,
+                &profiles[0],
+                &shown.state,
+                false,
+                "ch-race",
+                "sub-race",
+            );
+            let (reached, proceed) = super::super::super::link_consent::stop::arm(
+                &req.challenge_digest,
+                "after_membership",
+            );
+            let commit = {
+                let d = d.clone();
+                let req = req.clone();
+                tokio::spawn(async move { run_commit(&d, &req).await })
+            };
+            reached.notified().await;
+            let racing = {
+                let d = d.clone();
+                let (org, admin) = (org.clone(), admin.clone());
+                tokio::spawn(async move { change_membership(&d, &org, &admin, change).await })
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert!(
+                !racing.is_finished(),
+                "{change:?} {round}: the change waits for the commit"
+            );
+            proceed.notify_one();
+            let done = committed(commit.await.unwrap());
+            racing.await.unwrap();
+            assert_eq!(links(&d, &profiles[0]).await.len(), 1);
+            assert!(!done.profile_name.is_empty());
+            assert_eq!(audits(&d).await, 1);
+        }
+    }
 }

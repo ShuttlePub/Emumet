@@ -44,6 +44,8 @@ pub struct Config {
     pub allowed_origins: Vec<String>,
     /// Real Ory (default) or a custom URL for every Ory dependency.
     pub ory: Option<String>,
+    /// Overrides only the Hydra admin URL (a fault-injecting proxy in front of the real Hydra).
+    pub hydra_admin: Option<String>,
     pub port: Option<u16>,
     pub worker_id: u32,
     pub jwks_timeout_ms: u32,
@@ -59,6 +61,7 @@ impl Config {
             test_origins: vec![],
             allowed_origins: vec![],
             ory: None,
+            hydra_admin: None,
             port: None,
             worker_id: 1,
             jwks_timeout_ms: 5000,
@@ -119,7 +122,10 @@ impl Emumet {
             .env("PUBLIC_BASE_URL", PUBLIC)
             .env("HTTP_LISTEN_ADDR", &address)
             .env("HYDRA_ISSUER_URL", hydra_issuer)
-            .env("HYDRA_ADMIN_URL", hydra_admin)
+            .env(
+                "HYDRA_ADMIN_URL",
+                config.hydra_admin.clone().unwrap_or(hydra_admin),
+            )
             .env("KRATOS_PUBLIC_URL", kratos)
             .env("KETO_READ_URL", keto_r)
             .env("KETO_WRITE_URL", keto_w)

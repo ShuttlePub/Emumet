@@ -17,16 +17,46 @@ use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const EXAMPLES: [(&str, &str); 10] = [
-    ("E1", include_str!("link_consent_examples/E1.json")),
-    ("E2", include_str!("link_consent_examples/E2.json")),
-    ("E3", include_str!("link_consent_examples/E3.json")),
-    ("E4", include_str!("link_consent_examples/E4.json")),
-    ("E5", include_str!("link_consent_examples/E5.json")),
-    ("E6", include_str!("link_consent_examples/E6.json")),
-    ("E7", include_str!("link_consent_examples/E7.json")),
-    ("E8", include_str!("link_consent_examples/E8.json")),
-    ("E9", include_str!("link_consent_examples/E9.json")),
-    ("E10", include_str!("link_consent_examples/E10.json")),
+    (
+        "E1",
+        include_str!("../../../../docs/contracts/link-consent-api/examples/E1.json"),
+    ),
+    (
+        "E2",
+        include_str!("../../../../docs/contracts/link-consent-api/examples/E2.json"),
+    ),
+    (
+        "E3",
+        include_str!("../../../../docs/contracts/link-consent-api/examples/E3.json"),
+    ),
+    (
+        "E4",
+        include_str!("../../../../docs/contracts/link-consent-api/examples/E4.json"),
+    ),
+    (
+        "E5",
+        include_str!("../../../../docs/contracts/link-consent-api/examples/E5.json"),
+    ),
+    (
+        "E6",
+        include_str!("../../../../docs/contracts/link-consent-api/examples/E6.json"),
+    ),
+    (
+        "E7",
+        include_str!("../../../../docs/contracts/link-consent-api/examples/E7.json"),
+    ),
+    (
+        "E8",
+        include_str!("../../../../docs/contracts/link-consent-api/examples/E8.json"),
+    ),
+    (
+        "E9",
+        include_str!("../../../../docs/contracts/link-consent-api/examples/E9.json"),
+    ),
+    (
+        "E10",
+        include_str!("../../../../docs/contracts/link-consent-api/examples/E10.json"),
+    ),
 ];
 
 fn example(id: &str) -> Value {
@@ -1396,4 +1426,135 @@ async fn a_generic_consent_is_unchanged() {
             .unwrap();
     assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(s.accept_puts().await, 1);
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn an_invalid_request_is_a_403_without_the_matching_session_and_never_rejects_before_it() {
+    let s = Scene::new().await;
+    let stranger = s.actor().await;
+    s.request_as("ch-e9-auth", &s.me, &A, false, true, 5, None)
+        .await;
+    s.rejects("ch-e9-auth").await;
+    for cookie in [
+        None,
+        Some("ory_kratos_session=unknown".to_owned()),
+        Some(stranger.cookie()),
+    ] {
+        let (status, body) = s.get("ch-e9-auth", cookie.as_deref()).await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (StatusCode::FORBIDDEN, Some("not_permitted"))
+        );
+        assert!(body.get("redirect_to").is_none(), "{body}");
+    }
+    assert_eq!(s.hydra_writes().await, 0, "Hydra was not told to reject");
+    // With the matching session the same request is rejected and the client can continue.
+    let (status, body) = s.get("ch-e9-auth", Some(&s.me.cookie())).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("invalid_scope"))
+    );
+    assert!(body["redirect_to"].is_string());
+    assert_eq!(s.calls("PUT", "/consent/reject").await.len(), 1);
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn a_reject_that_hydra_cannot_take_is_a_retryable_failure_not_a_rejection() {
+    let s = Scene::new().await;
+    s.request_as("ch-e9-down", &s.me, &A, false, true, 5, None)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/admin/oauth2/auth/requests/consent/reject"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&s.hydra)
+        .await;
+    let (status, body) = s.get("ch-e9-down", Some(&s.me.cookie())).await;
+    assert!(status.is_server_error(), "{status} {body}");
+    assert!(body.get("redirect_to").is_none());
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn the_same_client_holding_the_collection_again_is_stale_not_moved() {
+    let s = Scene::new().await;
+    s.consent("ch-x1", &X, true).await;
+    s.request("ch-a", &A).await;
+    s.accepts("ch-a").await;
+    let screen = s.screen("ch-a").await;
+    assert_eq!(
+        screen["groups"][0]["profiles"][0]["collection"]["holder"],
+        "other"
+    );
+    // X is unlinked and links again as the same service: a different link of the same client.
+    sqlx::query("UPDATE profile_links SET state = 'unlinked', unlinked_at = now(), unlink_reason = 'owner', perm_collection = false WHERE client_id = 'client-x'")
+        .execute(s.w.pool())
+        .await
+        .unwrap();
+    s.consent("ch-x2", &X, true).await;
+    let writes = s.hydra_writes().await;
+    let post = s.mine(&screen, "ch-a", "submission-a-0001", true);
+    let (status, body) = s.post(post, Some(&s.me.cookie())).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (StatusCode::CONFLICT, Some("selection_stale"))
+    );
+    assert!(
+        body.get("profile_name").is_none(),
+        "no 'moved to another service' hint"
+    );
+    assert_eq!(s.hydra_writes().await, writes);
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn an_unusable_redirect_is_never_stored_and_the_attempt_stays_retryable() {
+    let s = Scene::new().await;
+    s.request("ch-bad", &A).await;
+    s.accepts("ch-bad").await;
+    for bad in ["", "   ", "not a url", "javascript:alert(1)"] {
+        s.accept_answers(
+            "ch-bad",
+            ResponseTemplate::new(200).set_body_json(json!({"redirect_to": bad})),
+            1,
+        )
+        .await;
+    }
+    let screen = s.screen("ch-bad").await;
+    let post = s.mine(&screen, "ch-bad", "submission-bad-0001", true);
+    for _ in 0..4 {
+        let (status, _) = s.post(post.clone(), Some(&s.me.cookie())).await;
+        assert!(status.is_server_error(), "{status}");
+        assert_eq!(
+            s.count("SELECT count(*) FROM link_consent_attempts WHERE state = 'committed' AND redirect_to IS NULL")
+                .await,
+            1,
+            "still committed, nothing stored"
+        );
+    }
+    let (status, body) = s.post(post, Some(&s.me.cookie())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["redirect_to"], "https://hydra.example/continue/ch-bad");
+    assert_eq!(s.audits().await, 1);
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn only_a_request_unauthorized_401_of_the_accept_is_restart_required() {
+    let s = Scene::new().await;
+    s.request("ch-other-401", &A).await;
+    s.accepts("ch-other-401").await;
+    s.accept_answers(
+        "ch-other-401",
+        ResponseTemplate::new(401).set_body_json(json!({"error": "invalid_client"})),
+        1,
+    )
+    .await;
+    let screen = s.screen("ch-other-401").await;
+    let post = s.mine(&screen, "ch-other-401", "submission-o-0001", true);
+    let (status, _) = s.post(post.clone(), Some(&s.me.cookie())).await;
+    assert!(status.is_server_error(), "{status}");
+    let (status, _) = s.post(post, Some(&s.me.cookie())).await;
+    assert_eq!(status, StatusCode::OK, "the retry completes");
 }

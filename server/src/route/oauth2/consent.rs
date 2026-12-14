@@ -15,11 +15,14 @@ use kernel::interfaces::login_consent::ConsentChallenge;
 #[utoipa::path(
     get,
     path = "/oauth2/consent",
-    description = "Retrieve consent request details or auto-accept if skip is configured.",
+    description = "Retrieve consent request details or auto-accept if skip is configured. A request whose scope contains `emumet:*` is a link consent (contract link-consent-api): it is never auto-accepted and needs the user's Kratos session cookie, which must match the Hydra subject (403 `not_permitted` otherwise, before anything is sent to Hydra).",
     params(("consent_challenge" = String, Query, description = "Hydra consent challenge")),
     responses(
-        (status = 200, description = "Consent details for user approval", body = OAuth2Response),
-        (status = 302, description = "Redirect (auto-accepted or skipped)"),
+        (status = 200, description = "Consent details for user approval (`show_consent`), or for a link consent `show_link_consent` {client, requested, groups} or `link_consent_committed` {profile_name, include_private, resume_token}", body = OAuth2Response),
+        (status = 302, description = "Redirect (auto-accepted or skipped; never for a link consent)"),
+        (status = 400, description = "Link consent that cannot be granted (problem+json code invalid_scope / invalid_request; redirect_to is present once Hydra rejected it)"),
+        (status = 403, description = "Link consent: no valid session or another subject (problem+json code not_permitted)"),
+        (status = 410, description = "Link consent: the challenge expired (code consent_expired, return_origin)"),
         (status = 502, description = "Bad gateway (Hydra error)"),
     ),
     tag = "OAuth2",

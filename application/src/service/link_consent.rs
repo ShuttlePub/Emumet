@@ -411,7 +411,7 @@ pub trait LinkConsentUseCase:
         let this = self.clone();
         let challenge = challenge.clone();
         async move {
-            let redirect = match this
+            match this
                 .oauth2_flow_gateway()
                 .reject_consent(
                     &challenge,
@@ -422,16 +422,19 @@ pub trait LinkConsentUseCase:
                 )
                 .await
             {
-                Ok(target) => Some(target.into_string()),
+                Ok(target) => LinkConsentError::Rejected {
+                    code: violation.code,
+                    description: violation.description,
+                    redirect_to: Some(target.into_string()),
+                },
+                // An invalid request that Hydra could not be told about is a retryable failure,
+                // not "rejected".
                 Err(e) => {
                     tracing::warn!("Failed to reject an ungrantable link consent: {e}");
-                    None
+                    LinkConsentError::Unavailable(
+                        "the consent rejection was not accepted".to_owned(),
+                    )
                 }
-            };
-            LinkConsentError::Rejected {
-                code: violation.code,
-                description: violation.description,
-                redirect_to: redirect,
             }
         }
     }
@@ -489,14 +492,16 @@ pub trait LinkConsentUseCase:
                     .map(LinkConsentBegin::Generic)
                     .map_err(LinkConsentError::Login);
             }
-            let client = match inspect_request(&request, this.public_base_url().as_str()) {
-                Ok(client) => client,
-                Err(violation) => return Err(this.reject_violation(&challenge, violation).await),
-            };
+            // The session is checked against the Hydra subject BEFORE anything is sent to Hydra: a
+            // request without a matching session is a 403, never a reject or a redirect.
             let subject = this.session_subject(&cookie_header).await;
             if subject.as_deref() != Some(request.subject.as_str()) {
                 return Err(LinkConsentError::NotPermitted);
             }
+            let client = match inspect_request(&request, this.public_base_url().as_str()) {
+                Ok(client) => client,
+                Err(violation) => return Err(this.reject_violation(&challenge, violation).await),
+            };
             let subject = request.subject.clone();
             let groups = {
                 let digest = digest.clone();
@@ -670,6 +675,7 @@ pub trait LinkConsentUseCase:
                     role: None,
                     same_link: None,
                     holder_link: None,
+                    holder_client: None,
                 });
 
             let commit = CommitRequest {
@@ -808,7 +814,7 @@ pub trait LinkConsentUseCase:
                 })
                 .await?
             };
-            let Some(attempt) = lease else {
+            let Some((attempt, lease_owner)) = lease else {
                 let current = {
                     let id = id.clone();
                     let digest = this.digest_of(&challenge);
@@ -844,36 +850,54 @@ pub trait LinkConsentUseCase:
                 .oauth2_flow_gateway()
                 .accept_consent(&challenge, &accept)
                 .await;
-            let release = |this: Self, id: String| async move {
+            let release = |this: Self, id: String, owner: String| async move {
                 let _ = this
                     .read(move |c, w| {
-                        Box::pin(async move { w.link_consent_store().release_accept(c, &id).await })
+                        Box::pin(async move {
+                            w.link_consent_store().release_accept(c, &id, &owner).await
+                        })
                     })
                     .await;
             };
             match result {
                 Ok(redirect) => {
                     let redirect = redirect.into_string();
+                    // A verifier that is not a usable URL is not "verified": keep the attempt
+                    // committed so that the next retry asks Hydra again.
+                    if !is_usable_redirect(&redirect) {
+                        tracing::error!(
+                            "Hydra accepted a link consent with an unusable redirect_to"
+                        );
+                        release(this.clone(), id, lease_owner).await;
+                        return Err(LinkConsentError::Unavailable(
+                            "the consent provider returned an unusable redirect".to_owned(),
+                        ));
+                    }
                     let stored = this
                         .read(move |c, w| {
                             Box::pin(async move {
                                 w.link_consent_store()
-                                    .finish_accept(c, &id, &redirect)
+                                    .finish_accept(c, &id, &lease_owner, &redirect)
                                     .await
                             })
                         })
                         .await?;
                     stored_answer(&stored)
                 }
-                Err(e) if e.kind() == UpstreamErrorKind::Status(401) => {
-                    release(this.clone(), id).await;
+                // Only Hydra's `request_unauthorized` (the challenge is expired or already handled)
+                // means "restart"; any other 401 is an outage-like answer and is retried.
+                Err(e)
+                    if e.kind() == UpstreamErrorKind::Status(401)
+                        && e.identifier() == Some("request_unauthorized") =>
+                {
+                    release(this.clone(), id, lease_owner).await;
                     Err(LinkConsentError::RestartRequired {
                         return_origin: Some(attempt.origin.clone()),
                     })
                 }
                 Err(e) => {
                     tracing::error!("Failed to accept a committed link consent: {e}");
-                    release(this.clone(), id).await;
+                    release(this.clone(), id, lease_owner).await;
                     Err(LinkConsentError::Login(LoginConsentError::Upstream(e)))
                 }
             }
@@ -891,6 +915,13 @@ impl<T> LinkConsentUseCase for T where
         + Clone
         + 'static
 {
+}
+
+/// A continuation URL the user agent can follow: an absolute http(s) URL with a host.
+fn is_usable_redirect(redirect: &str) -> bool {
+    url::Url::parse(redirect.trim()).is_ok_and(|u| {
+        redirect.trim() == redirect && matches!(u.scheme(), "http" | "https") && u.host().is_some()
+    })
 }
 
 fn stored_answer(attempt: &AttemptRecord) -> Result<AcceptedConsent, LinkConsentError> {

@@ -231,8 +231,8 @@ work: no production send permit, relay job, or operator-redelivery implementatio
 `POST /api/v1/profiles/{id}/links` and `trust_mode` are gone. A link is created or re-used only by
 the consent flow (`GET /oauth2/consent` for a request whose scope contains `emumet:*`, then
 `POST /oauth2/consent/link`); the contract and examples E1-E10 are in the host repository
-(`intents/emumet/contracts/link-consent-api/`, copied for the tests under
-`server/src/route/oauth2/link_consent_examples/`).
+(`intents/emumet/contracts/link-consent-api/`); a byte-for-byte copy with its base commit lives in
+`docs/contracts/link-consent-api/` (see `SOURCE.md` there) and is what the tests read.
 
 - **Commit point.** One DB transaction (migration `20261215000001`) is the point of no return:
   link create/re-use, snapshot (`connect_url`, `client_name`, `client_official`,
@@ -250,7 +250,11 @@ the consent flow (`GET /oauth2/consent` for a request whose scope contains `emum
   revocation is never called.
 - **Private (DM / followers-only) posts.** `profile_links.perm_receive_private` is the source of
   truth; the token scope is never changed by it. `post_relay_bodies.audience_private` classifies
-  each body (`NULL` = unclassified, treated as private). Admission, send authorization,
+  each body: public (`false`) only when the ACTIVITY ITSELF has a Public address in its own `to`/`cc`
+  (an embedded object's addressing and a missing addressing never make it public), private
+  (`true`) for any other readable body, `NULL` (unclassified, treated as private) when it cannot
+  be read (unparseable, no `raw_body`). The Rust `classify_audience` and the migration's SQL
+  classifier are the same rule. Admission, send authorization,
   automatic retry and manual redelivery all require `audience_private = false` or the link's
   `perm_receive_private`, whether or not the link holds the collection. Turning the setting off
   (`LinkPrivateSetting::set_receive_private`, shared with the future management API) cancels the
@@ -261,3 +265,24 @@ the consent flow (`GET /oauth2/consent` for a request whose scope contains `emum
   table (`link_consented`, `link_unlinked`, `link_private_changed`), `unlink_reason` values
   (`owner`, `account_deactivated`, `operator`; nothing here writes `operator`) and
   `server/src/problem.rs` (problem+json with `code`).
+
+### Migration and rehearsal of `20261215000001`
+
+Read-only checks to run on every environment before and after deploying:
+[`link-consent-migration-precheck.sql`](link-consent-migration-precheck.sql) (link and body counts, rows that
+would violate the new CHECKs, current `post_relay_counters.cancelled`) and
+[`link-consent-migration-postcheck.sql`](link-consent-migration-postcheck.sql) (classification counts of the
+remaining bodies, migrated link permissions, bodies cancelled = counter after - before). The precheck is
+executed against the pre-migration schema by the A1 migration test. Real-environment numbers are not part of
+the repository: record them in the release notes of the deployment.
+
+### Tests against the real Ory stack
+
+`server/tests/e2e_post_relay/link_consent.rs` (cases 40-43, `bash e2e/post-relay/run.sh`, filter `T1_FILTER=case4`):
+real Hydra v2.3.0 stop/restart and consent expiry (`ttl.login_consent_request: 60s` in
+`e2e/post-relay/hydra.yml`), accept faults through `hydra_proxy.rs` (failure before Hydra, response lost,
+late response beyond the 10 s client timeout), re-consent without a Hydra revocation (old refresh still
+exchanges but carries the old `grant_id`), an organization granter change, and the private (c2) gate with
+real deliveries. The driver test `a_membership_change_racing_the_commit_is_serialized_either_way` uses
+test-only stop points inside the commit (`driver::...::link_consent::stop`, compiled into the driver test
+build only).

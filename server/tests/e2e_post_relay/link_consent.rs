@@ -1,0 +1,773 @@
+//! U1 link consent against the REAL Hydra v2.3.0 / Kratos / Keto stack (cases 40-43): the
+//! consent flow through the browser-style redirects, fault injection at the commit and accept
+//! stops, re-consent without a Hydra revocation, and the private (c2) gate of the relay.
+//! The Emumet that is faulted is a second instance on the same database whose Hydra admin URL is a
+//! fault-injecting proxy in front of the real Hydra; Hydra itself is stopped for real in S1.
+use super::db::eventually;
+use super::emumet::Emumet;
+use super::hydra_proxy::{Fault, HydraProxy};
+use super::ory::{self, LinkFlow, LinkTokens};
+use super::receiver::Behavior;
+use super::stack::*;
+use super::world::*;
+use serde_json::{json, Value};
+use std::time::{Duration, Instant};
+
+fn short() -> String {
+    uuid::Uuid::new_v4().simple().to_string()[..8].to_string()
+}
+
+async fn text(w: &World, sql: &str, bind: &str) -> String {
+    sqlx::query_scalar(sql)
+        .bind(bind)
+        .fetch_one(&w.db.iso.pool)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+}
+
+/// (links, audits, committed attempts, verified attempts) of one client.
+async fn tally(w: &World, client_id: &str) -> (i64, i64, i64, i64) {
+    let one = |sql: &'static str| {
+        let pool = w.db.iso.pool.clone();
+        let client = client_id.to_string();
+        async move {
+            sqlx::query_scalar::<_, i64>(sql)
+                .bind(client)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    (
+        one("SELECT count(*) FROM profile_links WHERE client_id = $1").await,
+        one("SELECT count(*) FROM link_audits a JOIN profile_links l ON l.id = a.link_id WHERE l.client_id = $1 AND a.kind = 'link_consented'").await,
+        one("SELECT count(*) FROM link_consent_attempts WHERE client_id = $1 AND state = 'committed'").await,
+        one("SELECT count(*) FROM link_consent_attempts WHERE client_id = $1 AND state = 'verified'").await,
+    )
+}
+
+/// A whole consent of `profile` for the client of `origin` at `emumet`, with the tokens.
+async fn consent_tokens(
+    emumet: &str,
+    email: &str,
+    profile: &str,
+    origin: &str,
+    include_private: bool,
+) -> (LinkTokens, Value, String) {
+    let mut flow = LinkFlow::start(email, origin).await;
+    let (status, screen) = flow.get(emumet).await;
+    assert_eq!(status, 200, "{screen}");
+    let choice = LinkFlow::choice(&screen, profile).expect("the Profile is selectable");
+    let selection = flow.selection(
+        &choice,
+        &format!("t1-submission-{}", short()),
+        include_private,
+    );
+    let (status, body) = flow.post(emumet, &selection).await;
+    assert_eq!(status, 200, "{body}");
+    let tokens = flow.finish(body["redirect_to"].as_str().unwrap()).await;
+    (tokens, body, flow.client_id.clone())
+}
+
+async fn hydra_ready() {
+    wait_http(
+        &format!("{HYDRA_ADMIN}/health/ready"),
+        "Hydra admin",
+        Duration::from_secs(90),
+    )
+    .await;
+    wait_http(
+        &format!("{HYDRA_PUBLIC}/health/ready"),
+        "Hydra public",
+        Duration::from_secs(90),
+    )
+    .await;
+}
+
+/// Restarts Hydra when the test ends, so that a failing assertion cannot leave the stack down.
+struct RestartHydra;
+impl Drop for RestartHydra {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("docker")
+            .args([
+                "compose",
+                "-p",
+                COMPOSE_PROJECT,
+                "-f",
+                &compose_file(),
+                "start",
+                "hydra",
+            ])
+            .output();
+    }
+}
+
+/// LC-05 / LC-07: stops at the commit and at the accept, with the real Hydra behind the proxy.
+/// Every scenario records (links, audits, committed, verified attempts) and the accept PUTs that
+/// reached the proxy and Hydra; the business change happens once per challenge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the T1 stack: bash e2e/post-relay/run.sh"]
+async fn case40_fault_injection_at_the_commit_and_accept_stops_with_the_real_hydra() {
+    let w = World::setup().await;
+    let proxy = HydraProxy::start().await;
+    let mut config = w.config.clone();
+    config.port = None;
+    config.worker_id = 2;
+    config.sender = false;
+    config.hydra_admin = Some(proxy.url.clone());
+    let faulted = Emumet::start(&config).await;
+    let emumet = faulted.base.clone();
+
+    let user = w.user("c40").await;
+    let (_, profile) = w
+        .server
+        .create_account(&user.jwt, &format!("t1_c40_{}", short()))
+        .await;
+    let record = |name: &str, status: u16, t: (i64, i64, i64, i64), proxy: &HydraProxy| {
+        eprintln!(
+            "[LC-05] {name}: status={status} links={} audits={} committed={} verified={} accept_seen={} accept_forwarded={}",
+            t.0, t.1, t.2, t.3, proxy.seen(), proxy.forwarded()
+        );
+    };
+
+    // ---- S1: Hydra stopped for real before the commit -----------------------------------
+    {
+        let _restart = RestartHydra;
+        let mut flow = LinkFlow::start(&user.email, &home(0)).await;
+        let (_, screen) = flow.get(&emumet).await;
+        let choice = LinkFlow::choice(&screen, &profile).unwrap();
+        let selection = flow.selection(&choice, "t1-s1-0001", true);
+        compose(&["stop", "hydra"]);
+        let (status, _) = flow.post(&emumet, &selection).await;
+        let t = tally(&w, &flow.client_id).await;
+        record("S1 hydra stopped before the commit", status, t, &proxy);
+        assert!(status >= 500, "{status}");
+        assert_eq!(t, (0, 0, 0, 0), "nothing was written");
+        assert_eq!(proxy.seen(), 0);
+        compose(&["start", "hydra"]);
+        hydra_ready().await;
+        let mut status = 0;
+        let mut body = json!(null);
+        for _ in 0..5 {
+            (status, body) = flow.post(&emumet, &selection).await;
+            if status == 200 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert_eq!(status, 200, "{body}");
+        let tokens = flow.finish(body["redirect_to"].as_str().unwrap()).await;
+        let t = tally(&w, &flow.client_id).await;
+        record("S1 after the restart", status, t, &proxy);
+        assert_eq!(t, (1, 1, 0, 1));
+        assert_eq!(proxy.seen(), 1);
+        assert_eq!(
+            tokens.grant_id(),
+            text(
+                &w,
+                "SELECT grant_id FROM profile_links WHERE client_id = $1",
+                &flow.client_id
+            )
+            .await
+        );
+    }
+
+    // ---- S2: committed, the accept never reaches Hydra ---------------------------------
+    let mut flow = LinkFlow::start(&user.email, &home(1)).await;
+    let (_, screen) = flow.get(&emumet).await;
+    let choice = LinkFlow::choice(&screen, &profile).unwrap();
+    let selection = flow.selection(&choice, "t1-s2-0001", true);
+    let (seen0, forwarded0) = (proxy.seen(), proxy.forwarded());
+    proxy.set(Fault::FailBefore);
+    let (status, _) = flow.post(&emumet, &selection).await;
+    let t = tally(&w, &flow.client_id).await;
+    record("S2 commit then accept lost before Hydra", status, t, &proxy);
+    assert!(status >= 500);
+    assert_eq!(t, (1, 1, 1, 0));
+    assert_eq!(
+        (proxy.seen() - seen0, proxy.forwarded() - forwarded0),
+        (1, 0)
+    );
+    proxy.set(Fault::Pass);
+    let (status, body) = flow.post(&emumet, &selection).await;
+    assert_eq!(status, 200, "{body}");
+    let tokens = flow.finish(body["redirect_to"].as_str().unwrap()).await;
+    let t = tally(&w, &flow.client_id).await;
+    record("S2 retried", status, t, &proxy);
+    assert_eq!(t, (1, 1, 0, 1), "one business change");
+    assert_eq!(
+        (proxy.seen() - seen0, proxy.forwarded() - forwarded0),
+        (2, 1)
+    );
+    assert_eq!(
+        tokens.grant_id(),
+        text(
+            &w,
+            "SELECT grant_id FROM profile_links WHERE client_id = $1",
+            &flow.client_id
+        )
+        .await
+    );
+
+    // ---- S3: Hydra accepted, the answer is lost ----------------------------------------
+    let mut flow = LinkFlow::start(&user.email, &home(2)).await;
+    let (_, screen) = flow.get(&emumet).await;
+    let choice = LinkFlow::choice(&screen, &profile).unwrap();
+    let selection = flow.selection(&choice, "t1-s3-0001", true);
+    let (seen0, forwarded0) = (proxy.seen(), proxy.forwarded());
+    proxy.set(Fault::DropResponse);
+    let (status, _) = flow.post(&emumet, &selection).await;
+    let t = tally(&w, &flow.client_id).await;
+    record(
+        "S3 accept processed by Hydra, answer lost",
+        status,
+        t,
+        &proxy,
+    );
+    assert!(status >= 500);
+    assert_eq!(t, (1, 1, 1, 0), "still committed: no verifier was stored");
+    assert_eq!(
+        (proxy.seen() - seen0, proxy.forwarded() - forwarded0),
+        (1, 1)
+    );
+    proxy.set(Fault::Pass);
+    let (status, body) = flow.post(&emumet, &selection).await;
+    assert_eq!(
+        status, 200,
+        "the real Hydra answers the repeated accept: {body}"
+    );
+    let tokens = flow.finish(body["redirect_to"].as_str().unwrap()).await;
+    let t = tally(&w, &flow.client_id).await;
+    record("S3 retried", status, t, &proxy);
+    assert_eq!(t, (1, 1, 0, 1));
+    assert_eq!(
+        (proxy.seen() - seen0, proxy.forwarded() - forwarded0),
+        (2, 2)
+    );
+    assert_eq!(
+        tokens.grant_id(),
+        text(
+            &w,
+            "SELECT grant_id FROM profile_links WHERE client_id = $1",
+            &flow.client_id
+        )
+        .await
+    );
+
+    // ---- S4: a late answer beyond the client timeout; no DB connection is held meanwhile
+    let flow = LinkFlow::start(&user.email, &home(3)).await;
+    let (_, screen) = flow.get(&emumet).await;
+    let choice = LinkFlow::choice(&screen, &profile).unwrap();
+    let selection = flow.selection(&choice, "t1-s4-0001", true);
+    let (seen0, forwarded0) = (proxy.seen(), proxy.forwarded());
+    proxy.set(Fault::Delay(Duration::from_secs(14)));
+    let started = Instant::now();
+    let post = {
+        let emumet = emumet.clone();
+        let selection = selection.clone();
+        let session = flow.cookie();
+        tokio::spawn(async move {
+            let response = reqwest::Client::builder()
+                .timeout(Duration::from_secs(60))
+                .build()
+                .unwrap()
+                .post(format!("{emumet}/oauth2/consent/link"))
+                .header("cookie", session)
+                .json(&selection)
+                .send()
+                .await
+                .unwrap();
+            (response.status().as_u16(), started.elapsed())
+        })
+    };
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let open: Vec<(i32, String, f64, String)> = sqlx::query_as(
+        "SELECT pid, coalesce(state, ''), coalesce(extract(epoch FROM now() - xact_start), 0)::float8, left(coalesce(query, ''), 90) \
+           FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() \
+            AND (state LIKE 'idle in transaction%' OR now() - xact_start > interval '2 seconds')",
+    )
+    .fetch_all(&w.db.iso.pool)
+    .await
+    .unwrap();
+    // The consent path touches these tables; a connection of it that sat in a transaction while
+    // Hydra was slow would show one of them as its last statement.
+    let waiting_in_transaction = open
+        .iter()
+        .filter(|(_, _, _, q)| {
+            q.contains("link_consent") || q.contains("profile_links") || q.contains("link_audits")
+        })
+        .count();
+    eprintln!("[LC-05] S4 open transactions during the wait: {open:?}");
+    let (status, elapsed) = post.await.unwrap();
+    let t = tally(&w, &flow.client_id).await;
+    eprintln!(
+        "[LC-05] S4 timeout: status={status} answered_after={:.1}s (client timeout 10s, proxy delay 14s) \
+         db_connections_in_a_transaction_during_the_wait={waiting_in_transaction}",
+        elapsed.as_secs_f64()
+    );
+    record("S4 late answer", status, t, &proxy);
+    assert!(status >= 500);
+    assert!(
+        (Duration::from_secs(9)..Duration::from_secs(13)).contains(&elapsed),
+        "{elapsed:?}"
+    );
+    assert_eq!(
+        waiting_in_transaction, 0,
+        "no DB connection is held during the Hydra call"
+    );
+    assert_eq!(t, (1, 1, 1, 0));
+    assert_eq!(
+        (proxy.seen() - seen0, proxy.forwarded() - forwarded0),
+        (1, 1)
+    );
+    proxy.set(Fault::Pass);
+    let (status, body) = flow.post(&emumet, &selection).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(tally(&w, &flow.client_id).await, (1, 1, 0, 1));
+
+    // ---- S5: verifier stored, the browser lost the answer ------------------------------
+    let (_, screen_resume) = flow.get(&emumet).await;
+    assert_eq!(screen_resume["type"], "link_consent_committed");
+    let mut flow5 = LinkFlow::start(&user.email, &home(4)).await;
+    let (_, screen) = flow5.get(&emumet).await;
+    let choice = LinkFlow::choice(&screen, &profile).unwrap();
+    let selection = flow5.selection(&choice, "t1-s5-0001", true);
+    let (seen0, forwarded0) = (proxy.seen(), proxy.forwarded());
+    let (status, first) = flow5.post(&emumet, &selection).await;
+    assert_eq!(status, 200);
+    let (status, again) = flow5.post(&emumet, &selection).await;
+    assert_eq!(
+        (status, &again),
+        (200, &first),
+        "the stored answer is repeated"
+    );
+    let (_, view) = flow5.get(&emumet).await;
+    assert_eq!(view["type"], "link_consent_committed");
+    let (status, resumed) = flow5
+        .post(
+            &emumet,
+            &json!({"consent_challenge": flow5.challenge, "resume_token": view["resume_token"]}),
+        )
+        .await;
+    assert_eq!((status, &resumed), (200, &first));
+    let t = tally(&w, &flow5.client_id).await;
+    record(
+        "S5 stored answer repeated (resend, resume)",
+        status,
+        t,
+        &proxy,
+    );
+    assert_eq!(t, (1, 1, 0, 1));
+    assert_eq!(
+        (proxy.seen() - seen0, proxy.forwarded() - forwarded0),
+        (1, 1),
+        "Hydra is called once for the three answers"
+    );
+    let tokens = flow5.finish(first["redirect_to"].as_str().unwrap()).await;
+    assert!(!tokens.grant_id().is_empty());
+
+    // ---- S6: another service moves the collection after the commit ----------------------
+    let mut flow6 = LinkFlow::start(&user.email, &home(5)).await;
+    let (_, screen) = flow6.get(&emumet).await;
+    let choice = LinkFlow::choice(&screen, &profile).unwrap();
+    let selection = flow6.selection(&choice, "t1-s6-0001", true);
+    let (seen0, forwarded0) = (proxy.seen(), proxy.forwarded());
+    proxy.set(Fault::FailBefore);
+    let (status, _) = flow6.post(&emumet, &selection).await;
+    assert!(status >= 500);
+    proxy.set(Fault::Pass);
+    let (moved, _, _) = consent_tokens(&emumet, &user.email, &profile, &home(6), true).await;
+    assert!(!moved.grant_id().is_empty());
+    let holder: String = text(
+        &w,
+        "SELECT client_id FROM profile_links WHERE profile_id = (SELECT id FROM profiles WHERE nanoid = $1) AND perm_collection AND state = 'active'",
+        &profile,
+    )
+    .await;
+    assert_eq!(
+        holder,
+        ory::client_id_of(&home(6)).await,
+        "the later service holds the collection"
+    );
+    let (status, body) = flow6.post(&emumet, &selection).await;
+    assert_eq!(
+        status, 200,
+        "a later move is not a conflict of this consent: {body}"
+    );
+    let t = tally(&w, &flow6.client_id).await;
+    record(
+        "S6 collection moved by another service after the commit",
+        status,
+        t,
+        &proxy,
+    );
+    assert_eq!(t, (1, 1, 0, 1));
+    assert_eq!(
+        proxy.forwarded() - forwarded0,
+        2,
+        "this consent's accept plus the other service's accept"
+    );
+    let _ = seen0;
+    let tokens = flow6.finish(body["redirect_to"].as_str().unwrap()).await;
+    assert!(!tokens.grant_id().is_empty());
+
+    // ---- S7: the challenge expires at the real Hydra (ttl.login_consent_request = 60s) --
+    let flow7 = LinkFlow::start(&user.email, &home(7)).await;
+    let started7 = Instant::now();
+    let (_, screen) = flow7.get(&emumet).await;
+    let choice = LinkFlow::choice(&screen, &profile).unwrap();
+    let selection = flow7.selection(&choice, "t1-s7-0001", true);
+    proxy.set(Fault::FailBefore);
+    let (status, _) = flow7.post(&emumet, &selection).await;
+    assert!(status >= 500);
+    // A second challenge that was shown but never committed.
+    let flow7c = LinkFlow::start(&user.email, "https://93.184.216.99").await;
+    let (_, screen_c) = flow7c.get(&emumet).await;
+    let choice_c = LinkFlow::choice(&screen_c, &profile).unwrap();
+    let selection_c = flow7c.selection(&choice_c, "t1-s7c-0001", true);
+    proxy.set(Fault::Pass);
+    let wait = Duration::from_secs(66).saturating_sub(started7.elapsed());
+    tokio::time::sleep(wait).await;
+
+    let (status, body) = flow7.post(&emumet, &selection).await;
+    let t = tally(&w, &flow7.client_id).await;
+    record(
+        "S7 committed, then the challenge expired",
+        status,
+        t,
+        &proxy,
+    );
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (410, Some("consent_restart_required")),
+        "{body}"
+    );
+    assert_eq!(body["return_origin"], home(7));
+    assert_eq!(
+        t,
+        (1, 1, 1, 0),
+        "the business change stays, nothing is rolled back"
+    );
+
+    let (status, body) = flow7c.get(&emumet).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (410, Some("consent_expired")),
+        "{body}"
+    );
+    assert_eq!(body["return_origin"], "https://93.184.216.99");
+    let (status, body) = flow7c.post(&emumet, &selection_c).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (410, Some("consent_expired")),
+        "{body}"
+    );
+    let t = tally(&w, &flow7c.client_id).await;
+    record(
+        "S7 shown but never committed, then expired",
+        status,
+        t,
+        &proxy,
+    );
+    assert_eq!(t, (0, 0, 0, 0));
+}
+
+/// LC-04: a re-consent replaces only the link's grant. No Hydra revocation: the old refresh token
+/// still exchanges, but its access token carries the OLD grant_id (the signing API rejects it).
+/// The sibling Profile of the same subject and the previous granter's other link keep working.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the T1 stack: bash e2e/post-relay/run.sh"]
+async fn case41_reconsent_replaces_the_grant_only_and_siblings_keep_refreshing() {
+    let w = World::setup().await;
+    let emumet = w.server.base.clone();
+    let user = w.user("c41").await;
+    let (_, p1) = w
+        .server
+        .create_account(&user.jwt, &format!("t1_c41a_{}", short()))
+        .await;
+    let (_, p2) = w
+        .server
+        .create_account(&user.jwt, &format!("t1_c41b_{}", short()))
+        .await;
+    let origin = home(2);
+    let client = ory::client_id_of(&origin).await;
+    let db_grant = |profile: &str| {
+        let profile = profile.to_string();
+        let client = client.clone();
+        let pool = w.db.iso.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT grant_id FROM profile_links l JOIN profiles p ON p.id = l.profile_id \
+                 WHERE p.nanoid = $1 AND l.client_id = $2 AND l.state = 'active'",
+            )
+            .bind(profile)
+            .bind(client)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    let (first, first_body, _) = consent_tokens(&emumet, &user.email, &p1, &origin, true).await;
+    let (sibling, _, _) = consent_tokens(&emumet, &user.email, &p2, &origin, true).await;
+    assert_eq!(first_body["mode"], "new");
+    assert_ne!(first.grant_id(), sibling.grant_id());
+    assert_eq!(first.grant_id(), db_grant(&p1).await);
+    assert_eq!(sibling.grant_id(), db_grant(&p2).await);
+
+    let (second, second_body, _) = consent_tokens(&emumet, &user.email, &p1, &origin, true).await;
+    assert_eq!(second_body["mode"], "skip", "{second_body}");
+    assert_ne!(second.grant_id(), first.grant_id());
+    assert_eq!(second.grant_id(), db_grant(&p1).await);
+    assert_eq!(
+        second.link_id(),
+        first.link_id(),
+        "the same link is re-used"
+    );
+
+    // No (subject, client) revocation: the old refresh token still exchanges ...
+    let old = ory::refresh(&client, &first.refresh)
+        .await
+        .expect("the old refresh token is not revoked at Hydra");
+    // ... but what it yields carries the old grant, which no longer matches the link.
+    assert_eq!(old.grant_id(), first.grant_id());
+    assert_ne!(old.grant_id(), db_grant(&p1).await);
+    eprintln!(
+        "[LC-04] re-consent: old grant {} (refresh exchanged at Hydra), current grant {}",
+        old.grant_id(),
+        db_grant(&p1).await
+    );
+    // The sibling Profile's refresh succeeds and still matches its own link.
+    let sibling_again = ory::refresh(&client, &sibling.refresh)
+        .await
+        .expect("the sibling is untouched");
+    assert_eq!(sibling_again.grant_id(), db_grant(&p2).await);
+    // The new grant refreshes and matches.
+    let current = ory::refresh(&client, &second.refresh)
+        .await
+        .expect("the new grant refreshes");
+    assert_eq!(current.grant_id(), db_grant(&p1).await);
+    assert_eq!(
+        w.db.count("link_audits").await,
+        3,
+        "three consents, three audit rows"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the T1 stack: bash e2e/post-relay/run.sh"]
+async fn case42_an_organization_reconsent_by_another_admin_keeps_the_previous_granters_other_link()
+{
+    let w = World::setup().await;
+    let emumet = w.server.base.clone();
+    let owner = w.user("c42o").await;
+    let admin = w.user("c42a").await;
+    let (_, _) = w
+        .server
+        .create_account(&owner.jwt, &format!("t1_c42o_{}", short()))
+        .await;
+    let (admin_account, _) = w
+        .server
+        .create_account(&admin.jwt, &format!("t1_c42a_{}", short()))
+        .await;
+    let (status, org) = w
+        .server
+        .api(
+            "POST",
+            "/api/v1/organizations",
+            &owner.jwt,
+            Some(json!({"name": format!("t1org{}", short())})),
+        )
+        .await;
+    assert_eq!(status, 201, "{org}");
+    let org_id = org["id"].as_str().unwrap().to_string();
+    let (status, profile) = w
+        .server
+        .api_org(
+            "POST",
+            "/api/v1/profiles",
+            &owner.jwt,
+            Some(&org_id),
+            Some(json!({"username": format!("t1_c42p_{}", short())})),
+        )
+        .await;
+    assert_eq!(status, 201, "{profile}");
+    let profile = profile["id"].as_str().unwrap().to_string();
+    let (status, body) = w
+        .server
+        .api(
+            "POST",
+            &format!("/api/v1/organizations/{org_id}/invites"),
+            &owner.jwt,
+            Some(json!({"account_id": admin_account, "role": "admin"})),
+        )
+        .await;
+    assert_eq!(status, 204, "{body}");
+    let (status, body) = w
+        .server
+        .api(
+            "POST",
+            &format!("/api/v1/organizations/{org_id}/invites/{admin_account}/accept"),
+            &admin.jwt,
+            None,
+        )
+        .await;
+    assert_eq!(status, 204, "{body}");
+
+    let (x, y) = (home(0), home(1));
+    let (client_x, client_y) = (ory::client_id_of(&x).await, ory::client_id_of(&y).await);
+    let (admin_x, _, _) = consent_tokens(&emumet, &admin.email, &profile, &x, true).await;
+    let (admin_y, _, _) = consent_tokens(&emumet, &admin.email, &profile, &y, true).await;
+    let grant = |client: &str| {
+        let client = client.to_string();
+        let pool = w.db.iso.pool.clone();
+        async move {
+            sqlx::query_as::<_, (String, String)>(
+                "SELECT grant_id, grant_subject FROM profile_links WHERE client_id = $1 AND state = 'active'",
+            )
+            .bind(client)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let (_, admin_subject) = grant(&client_x).await;
+
+    // The owner consents again for X: the granter of that link becomes the owner.
+    let (owner_x, body, _) = consent_tokens(&emumet, &owner.email, &profile, &x, true).await;
+    assert_eq!(
+        body["mode"], "required",
+        "Y took the collection from X, so X is asked again: {body}"
+    );
+    let (new_grant_x, new_subject) = grant(&client_x).await;
+    assert_ne!(new_subject, admin_subject, "the granter changed");
+    assert_eq!(owner_x.grant_id(), new_grant_x);
+    assert_ne!(admin_x.grant_id(), new_grant_x);
+
+    // The previous granter's OTHER link (Y) is untouched: refresh works and still matches.
+    let refreshed = ory::refresh(&client_y, &admin_y.refresh)
+        .await
+        .expect("the previous granter's other link keeps refreshing");
+    assert_eq!(refreshed.grant_id(), grant(&client_y).await.0);
+    // The replaced grant is not revoked at Hydra, its tokens just carry the old grant.
+    let old = ory::refresh(&client_x, &admin_x.refresh)
+        .await
+        .expect("no Hydra revocation");
+    assert_eq!(old.grant_id(), admin_x.grant_id());
+    assert_ne!(old.grant_id(), new_grant_x);
+    eprintln!(
+        "[LC-04] organization: granter {admin_subject} -> {new_subject}; other link refreshed with its own grant {}",
+        refreshed.grant_id()
+    );
+}
+
+/// The c2 (private) gate with real deliveries: with the private setting off the relay forwards a
+/// body only when the ACTIVITY ITSELF is addressed to Public, even though this link holds the
+/// collection; no addressing, an embedded object's Public and a DM stay home.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the T1 stack: bash e2e/post-relay/run.sh"]
+async fn case43_with_the_private_setting_off_only_an_activity_addressed_to_public_is_relayed() {
+    let w = World::setup().await;
+    let user = w.user("c43").await;
+    let (_, profile) = w
+        .server
+        .create_account(&user.jwt, &format!("t1_c43_{}", short()))
+        .await;
+    let (tokens, body, _) =
+        consent_tokens(&w.server.base, &user.email, &profile, &home(0), false).await;
+    assert_eq!(body["mode"], "new");
+    let link = tokens.link_id();
+    w.db.point_link_at(&link, &w.receiver.origin).await;
+    let private: bool =
+        sqlx::query_scalar("SELECT perm_receive_private FROM profile_links WHERE id = $1")
+            .bind(&link)
+            .fetch_one(&w.db.iso.pool)
+            .await
+            .unwrap();
+    let collection: bool =
+        sqlx::query_scalar("SELECT perm_collection FROM profile_links WHERE id = $1")
+            .bind(&link)
+            .fetch_one(&w.db.iso.pool)
+            .await
+            .unwrap();
+    assert!(
+        !private && collection,
+        "c2 off, but it holds the collection"
+    );
+    w.receiver.set_default(Behavior::Accept);
+
+    let public = "https://www.w3.org/ns/activitystreams#Public";
+    let actor = w.peer.actor.clone();
+    let make = |extra: Value, object: Value| {
+        let mut activity = json!({
+            "type": "Create", "id": w.peer.activity_id(), "actor": actor, "object": object,
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            activity[k] = v.clone();
+        }
+        activity
+    };
+    let held_back = [
+        (
+            "no addressing",
+            make(json!({}), json!({"type": "Note", "content": "x"})),
+        ),
+        (
+            "embedded object only",
+            make(
+                json!({}),
+                json!({"type": "Note", "to": [public], "cc": [public]}),
+            ),
+        ),
+        (
+            "direct message",
+            make(
+                json!({"to": [format!("{}/ap/profiles/{profile}", PUBLIC)]}),
+                json!({"type": "Note", "content": "dm"}),
+            ),
+        ),
+        (
+            "followers only",
+            make(
+                json!({"to": ["https://remote.example/followers"], "cc": []}),
+                json!({"type": "Note"}),
+            ),
+        ),
+    ];
+    for (name, activity) in &held_back {
+        let status = w
+            .peer
+            .deliver_json(&w.server, &profile, activity)
+            .await
+            .status();
+        eprintln!("[LC-08] {name}: inbox status {status}");
+    }
+    let sent = make(
+        json!({"to": [public], "cc": []}),
+        json!({"type": "Note", "content": "public"}),
+    );
+    assert_eq!(
+        w.peer
+            .deliver_json(&w.server, &profile, &sent)
+            .await
+            .status(),
+        202
+    );
+    let got = w.receiver.wait_accepted(1, Duration::from_secs(40)).await;
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].raw_body, serde_json::to_vec(&sent).unwrap());
+    // Nothing else is stored or sent, whatever the retry timers do.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    eventually(
+        "only the public body exists",
+        Duration::from_secs(20),
+        || async { w.db.count("post_relay_bodies").await <= 1 },
+    )
+    .await;
+    assert_eq!(w.receiver.accepted().len(), 1);
+    eprintln!(
+        "[LC-08] bodies stored: {}, delivered: {}",
+        w.db.count("post_relay_bodies").await,
+        w.receiver.accepted().len()
+    );
+}

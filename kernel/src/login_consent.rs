@@ -159,6 +159,7 @@ pub enum UpstreamErrorKind {
 pub struct UpstreamError {
     kind: UpstreamErrorKind,
     detail: String,
+    identifier: Option<String>,
 }
 
 impl UpstreamError {
@@ -166,7 +167,19 @@ impl UpstreamError {
         Self {
             kind,
             detail: detail.into(),
+            identifier: None,
         }
+    }
+
+    /// Adds the provider's error identifier (the `error` member of its error body).
+    pub fn with_identifier(mut self, identifier: impl Into<String>) -> Self {
+        self.identifier = Some(identifier.into());
+        self
+    }
+
+    /// The provider's error identifier of a non-success answer, when it sent one.
+    pub fn identifier(&self) -> Option<&str> {
+        self.identifier.as_deref()
     }
 
     pub fn kind(&self) -> UpstreamErrorKind {

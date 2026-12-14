@@ -99,6 +99,7 @@ CREATE TABLE link_consent_attempts (
     state text NOT NULL CHECK (state IN ('committed', 'verified')),
     redirect_to text,
     accept_lease_until timestamptz,
+    accept_lease_owner text,
     committed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     verified_at timestamptz,
     CHECK ((state = 'verified') = (redirect_to IS NOT NULL)),
@@ -122,50 +123,43 @@ CREATE TABLE link_consent_submissions (
 
 -- ---------------------------------------------------------------------------------------------
 -- 4. post_relay_bodies.audience_private (S1). NULL = not classified, treated as private.
---    private  : the activity (or its embedded object) is addressed (to/cc) and none is Public.
---    public   : some to/cc is Public, or no addressing at all (control activities such as Undo).
---    NULL     : the stored body cannot be parsed.
+--    public   : the ACTIVITY ITSELF has a Public address in its own to/cc (nothing else counts: not
+--               an embedded object, not an activity without addressing).
+--    private  : any other readable body (no Public address on the activity).
+--    NULL     : the stored body cannot be read (unparseable, no raw_body, not a JSON object).
 -- ---------------------------------------------------------------------------------------------
 ALTER TABLE post_relay_bodies ADD COLUMN audience_private boolean;
 
 CREATE FUNCTION pg_temp.classify_relay_audience(env bytea) RETURNS boolean LANGUAGE plpgsql AS $$
 DECLARE
     act jsonb;
-    holder jsonb;
-    addressed boolean := false;
-    public_seen boolean := false;
     k text;
     v jsonb;
     e jsonb;
 BEGIN
     act := convert_from(decode(convert_from(env, 'UTF8')::jsonb -> 'activity' ->> 'raw_body', 'base64'), 'UTF8')::jsonb;
-    IF jsonb_typeof(act) <> 'object' THEN
+    IF act IS NULL OR jsonb_typeof(act) IS DISTINCT FROM 'object' THEN
         RETURN NULL;
     END IF;
-    FOR holder IN SELECT x FROM (VALUES (act),
-            (CASE WHEN jsonb_typeof(act -> 'object') = 'object' THEN act -> 'object' END)) AS t(x)
-            WHERE x IS NOT NULL LOOP
-        FOREACH k IN ARRAY ARRAY['to', 'cc'] LOOP
-            v := holder -> k;
-            IF v IS NULL OR jsonb_typeof(v) = 'null' THEN
-                CONTINUE;
+    FOREACH k IN ARRAY ARRAY['to', 'cc'] LOOP
+        v := act -> k;
+        IF v IS NULL THEN
+            CONTINUE;
+        END IF;
+        IF jsonb_typeof(v) = 'string' THEN
+            IF (v #>> '{}') IN ('https://www.w3.org/ns/activitystreams#Public', 'as:Public', 'Public') THEN
+                RETURN false;
             END IF;
-            addressed := true;
-            IF jsonb_typeof(v) = 'string' THEN
-                IF (v #>> '{}') IN ('https://www.w3.org/ns/activitystreams#Public', 'as:Public', 'Public') THEN
-                    public_seen := true;
+        ELSIF jsonb_typeof(v) = 'array' THEN
+            FOR e IN SELECT jsonb_array_elements(v) LOOP
+                IF jsonb_typeof(e) = 'string'
+                   AND (e #>> '{}') IN ('https://www.w3.org/ns/activitystreams#Public', 'as:Public', 'Public') THEN
+                    RETURN false;
                 END IF;
-            ELSIF jsonb_typeof(v) = 'array' THEN
-                FOR e IN SELECT jsonb_array_elements(v) LOOP
-                    IF jsonb_typeof(e) = 'string'
-                       AND (e #>> '{}') IN ('https://www.w3.org/ns/activitystreams#Public', 'as:Public', 'Public') THEN
-                        public_seen := true;
-                    END IF;
-                END LOOP;
-            END IF;
-        END LOOP;
+            END LOOP;
+        END IF;
     END LOOP;
-    RETURN addressed AND NOT public_seen;
+    RETURN true;
 EXCEPTION WHEN others THEN
     RETURN NULL;
 END $$;

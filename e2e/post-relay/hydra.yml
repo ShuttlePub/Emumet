@@ -32,3 +32,5 @@ log:
 ttl:
   access_token: 1h
   refresh_token: 720h
+  # The consent expiry is exercised against the real Hydra (case40): short, but far above any flow.
+  login_consent_request: 60s
