@@ -264,14 +264,16 @@ impl Emumet {
             body["profile_id"].as_str().unwrap().into(),
         )
     }
-    pub async fn register_link(&self, jwt: &str, profile: &str, origin: &str) -> (u16, Value) {
-        self.api(
-            "POST",
-            &format!("/api/v1/profiles/{profile}/links"),
-            jwt,
-            Some(json!({"origin": origin, "trust_mode": 3})),
-        )
-        .await
+    /// Creates a link the way a connecting service does: a real Hydra authorization with the link
+    /// scopes, the consent screen and selection of this server, then the code exchange.
+    /// `200` carries `id` (the link id from the access token claims) and the token `claims`;
+    /// a Profile this user may not select answers `403`.
+    pub async fn register_link(&self, email: &str, profile: &str, origin: &str) -> (u16, Value) {
+        let (status, mut body) = super::ory::consent_link(&self.base, email, profile, origin).await;
+        if status == 200 {
+            body["id"] = body["claims"]["ext"]["link_id"].clone();
+        }
+        (status, body)
     }
     pub async fn unlink(&self, jwt: &str, profile: &str, link: &str) -> (u16, Value) {
         self.api(

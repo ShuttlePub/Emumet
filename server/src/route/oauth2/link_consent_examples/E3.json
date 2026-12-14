@@ -1,0 +1,101 @@
+{
+  "id": "E3",
+  "title": "同じ client の link が必須の 3 つを持つ・非公開は保存値でオン (skip / same_client)",
+  "premise": {
+    "same_client_link": {
+      "id": "lnk_E3",
+      "permissions": {
+        "sign": true,
+        "receive": true,
+        "collection": true,
+        "receive_private": true
+      },
+      "private_requested": true
+    },
+    "collection_holder": "same_client",
+    "client_requests_private": true
+  },
+  "get": {
+    "status": 200,
+    "body": {
+      "type": "show_link_consent",
+      "client": {
+        "client_id": "client-a",
+        "name": "Shuttle A",
+        "logo_uri": "https://shuttle-a.example/logo.png",
+        "origin": "https://shuttle-a.example",
+        "official": false
+      },
+      "requested": {
+        "required": [
+          "emumet:sign",
+          "emumet:receive.inbox",
+          "emumet:forward.outbox"
+        ],
+        "private": true
+      },
+      "groups": [
+        {
+          "kind": "personal",
+          "profiles": [
+            {
+              "profile_id": "p_E3",
+              "display_name": "Alice",
+              "username": "alice",
+              "icon_url": "https://emumet.example/icons/alice.png",
+              "selectable": true,
+              "reason": null,
+              "mode": "skip",
+              "same_client_link_id": "lnk_E3",
+              "collection": {
+                "holder": "same_client"
+              },
+              "private_initial": null,
+              "selection_token": "st_E3"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "post": {
+    "body": {
+      "consent_challenge": "ch_E3",
+      "submission_id": "sub_E3",
+      "profile_id": "p_E3",
+      "selection_token": "st_E3"
+    }
+  },
+  "success": {
+    "status": 200,
+    "body": {
+      "redirect_to": "<redirect_to:E>",
+      "mode": "skip"
+    },
+    "committed": {
+      "link": {
+        "reused": true,
+        "id": "lnk_E3",
+        "permissions": {
+          "sign": true,
+          "receive": true,
+          "collection": true,
+          "receive_private": true
+        },
+        "private_requested": true
+      },
+      "grant_id": "switched",
+      "collection_holder_after": "lnk_E3",
+      "audit": [
+        "link_consented"
+      ]
+    }
+  },
+  "stale": {
+    "change": "表示の後に、その link が解除された (同じ client の active な link がなくなった)",
+    "status": 409,
+    "problem": {
+      "code": "selection_stale"
+    }
+  }
+}

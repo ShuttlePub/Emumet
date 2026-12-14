@@ -3,6 +3,7 @@ mod admission;
 mod delivery;
 pub(super) mod maintenance;
 mod operator;
+pub(in crate::database::postgres) mod private;
 #[cfg(test)]
 mod tests;
 use super::home_link::PostgresHomeLinkStore;
@@ -68,9 +69,16 @@ struct Job {
     operation_id: Option<String>,
     total_attempts: i64,
     quarantine_expires_at: Option<OffsetDateTime>,
+    audience_private: Option<bool>,
 }
-const JOB_SELECT:&str="SELECT b.receipt,b.profile_id,b.link_id,b.generation,b.origin,b.logical_bytes,b.automatic_expires_at,j.token,j.lease_until,j.authorized_at,j.send_deadline,j.attempt_id,j.operation_id,j.total_attempts,d.expires_at AS quarantine_expires_at FROM post_relay_bodies b JOIN post_relay_jobs j USING(receipt) LEFT JOIN post_relay_dead_letters d USING(receipt)";
+const JOB_SELECT:&str="SELECT b.receipt,b.profile_id,b.link_id,b.generation,b.origin,b.logical_bytes,b.automatic_expires_at,j.token,j.lease_until,j.authorized_at,j.send_deadline,j.attempt_id,j.operation_id,j.total_attempts,d.expires_at AS quarantine_expires_at,b.audience_private FROM post_relay_bodies b JOIN post_relay_jobs j USING(receipt) LEFT JOIN post_relay_dead_letters d USING(receipt)";
 impl Job {
+    fn may_send_private(&self, g: &Gate) -> bool {
+        self.audience_private == Some(false)
+            || g.links
+                .iter()
+                .any(|l| l.id == self.link_id && l.perm_receive_private)
+    }
     fn expires(&self) -> OffsetDateTime {
         if self.operation_id.is_some() {
             self.quarantine_expires_at
@@ -83,6 +91,7 @@ impl Job {
         g.links
             .iter()
             .any(|l| l.id == self.link_id && l.generation == self.generation && l.state == "active")
+            && self.may_send_private(g)
     }
 }
 fn tx(c: &PostgresConnection) -> error_stack::Result<(), KernelError> {

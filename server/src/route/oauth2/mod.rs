@@ -1,7 +1,9 @@
 mod consent;
+mod link_consent;
 mod login;
 
 pub(crate) use consent::{__path_get_consent, __path_post_consent, get_consent, post_consent};
+pub(crate) use link_consent::{__path_post_link_consent, post_link_consent};
 pub(crate) use login::{__path_login, login};
 
 use crate::handler::AppModule;
@@ -15,7 +17,9 @@ use axum::Router;
 pub(super) fn status_of(error: LoginConsentError) -> StatusCode {
     match error {
         LoginConsentError::Upstream(_) => StatusCode::BAD_GATEWAY,
-        LoginConsentError::ScopeNotRequested(_) => StatusCode::BAD_REQUEST,
+        LoginConsentError::ScopeNotRequested(_) | LoginConsentError::LinkConsentRequired => {
+            StatusCode::BAD_REQUEST
+        }
     }
 }
 
@@ -32,6 +36,7 @@ impl OAuth2Router for Router<AppModule> {
         self.route("/oauth2/login", get(login))
             .route("/oauth2/consent", get(get_consent))
             .route("/oauth2/consent", post(post_consent))
+            .route("/oauth2/consent/link", post(post_link_consent))
     }
 }
 

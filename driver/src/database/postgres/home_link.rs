@@ -33,17 +33,29 @@ impl LinkCancellationParticipant for PostgresLinkCancellation {
 }
 
 #[derive(sqlx::FromRow)]
-struct LinkRow {
+pub(super) struct LinkRow {
     id: String,
     profile_id: i64,
     actor_snapshot: String,
     origin: String,
-    trust_mode: i16,
     generation: i64,
     state: String,
     created_at: OffsetDateTime,
     unlinked_at: Option<OffsetDateTime>,
     unlink_reason: Option<String>,
+    client_id: Option<String>,
+    connect_url: Option<String>,
+    client_name: Option<String>,
+    client_official: bool,
+    private_requested: bool,
+    perm_sign: bool,
+    perm_receive: bool,
+    perm_receive_private: bool,
+    perm_collection: bool,
+    grant_id: Option<String>,
+    grant_seq: i64,
+    grant_subject: Option<String>,
+    grant_consent_id: Option<String>,
 }
 impl From<LinkRow> for HomeLink {
     fn from(r: LinkRow) -> Self {
@@ -52,12 +64,24 @@ impl From<LinkRow> for HomeLink {
             profile_id: ProfileId::new(r.profile_id),
             actor: r.actor_snapshot,
             origin: r.origin,
-            trust_mode: r.trust_mode,
             generation: r.generation,
             state: r.state,
             created_at: r.created_at,
             unlinked_at: r.unlinked_at,
             unlink_reason: r.unlink_reason,
+            client_id: r.client_id,
+            connect_url: r.connect_url,
+            client_name: r.client_name,
+            client_official: r.client_official,
+            private_requested: r.private_requested,
+            perm_sign: r.perm_sign,
+            perm_receive: r.perm_receive,
+            perm_receive_private: r.perm_receive_private,
+            perm_collection: r.perm_collection,
+            grant_id: r.grant_id,
+            grant_seq: r.grant_seq,
+            grant_subject: r.grant_subject,
+            grant_consent_id: r.grant_consent_id,
         }
     }
 }
@@ -295,7 +319,7 @@ impl HomeLinkStore for PostgresHomeLinkStore {
                     .attach_printable("another home is active"))
             };
         }
-        let row = sqlx::query_as::<_,LinkRow>("INSERT INTO profile_links (id,profile_id,owner_account_id,registered_account_version,actor_snapshot,origin,trust_mode,state) VALUES ($1,$2,$3,$4,$5,$6,3,'active') RETURNING *")
+        let row = sqlx::query_as::<_,LinkRow>("INSERT INTO profile_links (id,profile_id,owner_account_id,registered_account_version,actor_snapshot,origin,state,perm_sign,perm_receive,perm_collection) VALUES ($1,$2,$3,$4,$5,$6,'active',true,true,true) RETURNING *")
             .bind(kernel::prelude::entity::Nanoid::<kernel::prelude::entity::Profile>::default().as_ref().to_owned()).bind(owner.profile_id.as_ref()).bind(owner.account_id.as_ref())
             .bind(owner.account_version.as_ref()).bind(actor).bind(origin).fetch_one(&mut **c).await.convert_error()?;
         Ok((row.into(), true))

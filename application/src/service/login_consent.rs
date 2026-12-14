@@ -6,7 +6,7 @@
 //! unit runs against fakes and can move to another service as it is.
 
 mod consent;
-mod login;
+pub(crate) mod login;
 
 #[cfg(test)]
 mod ory_tests;
@@ -28,6 +28,8 @@ pub enum LoginConsentError {
     Upstream(UpstreamError),
     /// The consent grants a scope that the client never requested.
     ScopeNotRequested(String),
+    /// The request is a link consent: only `/oauth2/consent/link` may accept it.
+    LinkConsentRequired,
 }
 
 impl Display for LoginConsentError {
@@ -37,6 +39,7 @@ impl Display for LoginConsentError {
             LoginConsentError::ScopeNotRequested(scope) => {
                 write!(f, "scope was not requested: {scope}")
             }
+            LoginConsentError::LinkConsentRequired => write!(f, "link consent required"),
         }
     }
 }

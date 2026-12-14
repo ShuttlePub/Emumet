@@ -11,12 +11,29 @@ pub struct HomeLink {
     pub profile_id: ProfileId,
     pub actor: String,
     pub origin: String,
-    pub trust_mode: i16,
     pub generation: i64,
     pub state: String,
     pub created_at: OffsetDateTime,
     pub unlinked_at: Option<OffsetDateTime>,
     pub unlink_reason: Option<String>,
+    /// `None` only for a pre-consent link (migrated `trust_mode = 3`); never "the same client".
+    pub client_id: Option<String>,
+    /// Snapshots of the client at the last consent (D106); never refreshed from Hydra.
+    pub connect_url: Option<String>,
+    pub client_name: Option<String>,
+    pub client_official: bool,
+    /// Whether the last consent request asked for `emumet:receive.inbox.private`.
+    pub private_requested: bool,
+    /// The four permissions: the only authority for what the link may do (D103).
+    pub perm_sign: bool,
+    pub perm_receive: bool,
+    pub perm_receive_private: bool,
+    pub perm_collection: bool,
+    /// The consent that issued the current tokens (D110).
+    pub grant_id: Option<String>,
+    pub grant_seq: i64,
+    pub grant_subject: Option<String>,
+    pub grant_consent_id: Option<String>,
 }
 
 /// One authoritative, gate-protected write-side owner snapshot.

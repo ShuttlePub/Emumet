@@ -1,9 +1,9 @@
 use super::status_of;
 use crate::api::OAuth2Api;
 use crate::schema::oauth2::{ConsentDecision, ConsentQuery, OAuth2Response};
-use application::service::login_consent::{ConsentDecision as Decision, ConsentOutcome};
+use application::service::login_consent::{ConsentDecision as Decision, LoginConsentError};
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kernel::interfaces::login_consent::ConsentChallenge;
@@ -27,23 +27,18 @@ use kernel::interfaces::login_consent::ConsentChallenge;
 pub(crate) async fn get_consent(
     State(api): State<OAuth2Api>,
     Query(ConsentQuery { consent_challenge }): Query<ConsentQuery>,
-) -> Result<Response, StatusCode> {
-    let outcome = api
-        .begin_consent(&ConsentChallenge::new(consent_challenge))
+    headers: HeaderMap,
+) -> Response {
+    match api
+        .begin_link_consent(
+            &ConsentChallenge::new(consent_challenge),
+            super::link_consent::cookie_of(&headers),
+        )
         .await
-        .map_err(status_of)?;
-
-    Ok(match outcome {
-        ConsentOutcome::Redirect(redirect) => OAuth2Response::Redirect {
-            redirect_to: redirect.into_string(),
-        },
-        ConsentOutcome::Prompt(prompt) => OAuth2Response::ShowConsent {
-            consent_challenge: prompt.consent_challenge.as_str().to_string(),
-            client_name: prompt.client_name,
-            requested_scope: prompt.requested_scope,
-        },
+    {
+        Ok(begin) => super::link_consent::begin_response(begin),
+        Err(error) => super::link_consent::error_response(error),
     }
-    .into_response())
 }
 
 // ---------------------------------------------------------------------------
@@ -62,10 +57,11 @@ pub(crate) async fn get_consent(
     ),
     tag = "OAuth2",
 )]
+#[allow(clippy::result_large_err)]
 pub(crate) async fn post_consent(
     State(api): State<OAuth2Api>,
     Json(decision): Json<ConsentDecision>,
-) -> Result<Response, StatusCode> {
+) -> Result<Response, Response> {
     let redirect = api
         .decide_consent(Decision {
             challenge: ConsentChallenge::new(decision.consent_challenge),
@@ -73,7 +69,10 @@ pub(crate) async fn post_consent(
             grant_scope: decision.grant_scope,
         })
         .await
-        .map_err(status_of)?;
+        .map_err(|error| match error {
+            LoginConsentError::LinkConsentRequired => super::link_consent::link_consent_required(),
+            other => status_of(other).into_response(),
+        })?;
 
     Ok(OAuth2Response::Redirect {
         redirect_to: redirect.into_string(),

@@ -243,7 +243,8 @@ async fn admit_payload(
                     receipt: receipt.into(),
                     received_at: now,
                     recipient,
-                    envelope
+                    envelope,
+                    audience_private: Some(false)
                 }
             )
             .await

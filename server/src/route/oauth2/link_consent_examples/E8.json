@@ -1,0 +1,94 @@
+{
+  "id": "E8",
+  "title": "client_id のない旧 link が保持 (new / other(旧 origin))。E4・E5 の形 (同じ client の link あり) でも、保持者の表示は同じ",
+  "premise": {
+    "same_client_link": null,
+    "collection_holder": "legacy link (client_id なし, origin https://legacy.example)",
+    "client_requests_private": true
+  },
+  "get": {
+    "status": 200,
+    "body": {
+      "type": "show_link_consent",
+      "client": {
+        "client_id": "client-a",
+        "name": "Shuttle A",
+        "logo_uri": "https://shuttle-a.example/logo.png",
+        "origin": "https://shuttle-a.example",
+        "official": false
+      },
+      "requested": {
+        "required": [
+          "emumet:sign",
+          "emumet:receive.inbox",
+          "emumet:forward.outbox"
+        ],
+        "private": true
+      },
+      "groups": [
+        {
+          "kind": "personal",
+          "profiles": [
+            {
+              "profile_id": "p_E8",
+              "display_name": "Alice",
+              "username": "alice",
+              "icon_url": "https://emumet.example/icons/alice.png",
+              "selectable": true,
+              "reason": null,
+              "mode": "new",
+              "same_client_link_id": null,
+              "collection": {
+                "holder": "other",
+                "host": "https://legacy.example"
+              },
+              "private_initial": true,
+              "selection_token": "st_E8"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "post": {
+    "body": {
+      "consent_challenge": "ch_E8",
+      "submission_id": "sub_E8",
+      "profile_id": "p_E8",
+      "selection_token": "st_E8",
+      "include_private": true
+    }
+  },
+  "success": {
+    "status": 200,
+    "body": {
+      "redirect_to": "<redirect_to:E>",
+      "mode": "new"
+    },
+    "committed": {
+      "link": {
+        "created": true,
+        "permissions": {
+          "sign": true,
+          "receive": true,
+          "collection": true,
+          "receive_private": true
+        },
+        "private_requested": true
+      },
+      "legacy_link": "コレクションを手放すが、再利用しない (client_id がないので同じ client の link とみなさない)",
+      "grant_id": "switched",
+      "collection_holder_after": "new link",
+      "audit": [
+        "link_consented"
+      ]
+    }
+  },
+  "stale": {
+    "change": "表示の後に、旧 link が解除され、誰も引き継がなかった (other(旧 origin) → none)",
+    "status": 409,
+    "problem": {
+      "code": "selection_stale"
+    }
+  }
+}

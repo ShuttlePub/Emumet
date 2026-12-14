@@ -9,6 +9,7 @@ use driver::http_signing::{HttpSignatureVerifierImpl, HttpSignerImpl};
 use driver::hydra::HydraAdminClient;
 use driver::keto::KetoClient;
 use driver::kratos::KratosSessionClient;
+use driver::link_consent_seal::HmacLinkConsentSealer;
 use driver::profile_delivery::{HttpProfileDeliverySender, HttpRemoteActorResolver};
 #[cfg(test)]
 use driver::registration_protection::SmtpSettings;
@@ -21,6 +22,7 @@ use kernel::interfaces::crypto::{
     DependOnRawKeyGenerator, DependOnSignatureVerifier, DependOnSigner,
 };
 use kernel::interfaces::http_signing::{DependOnHttpSignatureVerifier, DependOnHttpSigner};
+use kernel::interfaces::link_consent::DependOnLinkConsentSealer;
 use kernel::interfaces::login_consent::{
     DependOnIdentitySessionVerifier, DependOnOAuth2FlowGateway,
 };
@@ -45,6 +47,7 @@ pub struct AppModule {
     post_relay_inbox_database: PostgresDatabase,
     home_origin_policy: driver::home_origin::HomeOriginAllowlist,
     password_provider: FilePasswordProvider,
+    link_consent_sealer: HmacLinkConsentSealer<FilePasswordProvider>,
     raw_key_generator: Rsa2048RawGenerator,
     key_encryptor: Argon2Encryptor,
     signer: Rsa2048Signer,
@@ -197,6 +200,7 @@ impl AppModule {
             post_relay_inbox_database: pgpool.inbox_intake_pool(),
             pgpool,
             password_provider: FilePasswordProvider::new(),
+            link_consent_sealer: HmacLinkConsentSealer::new(FilePasswordProvider::new()),
             raw_key_generator: Rsa2048RawGenerator,
             key_encryptor: Argon2Encryptor::default(),
             signer: Rsa2048Signer,
@@ -263,6 +267,7 @@ impl AppModule {
             post_relay_inbox_database: pgpool.inbox_intake_pool(),
             pgpool,
             password_provider: FilePasswordProvider::new(),
+            link_consent_sealer: HmacLinkConsentSealer::new(FilePasswordProvider::new()),
             raw_key_generator: Rsa2048RawGenerator,
             key_encryptor: Argon2Encryptor::default(),
             signer: Rsa2048Signer,
@@ -370,6 +375,7 @@ impl AppModule {
         mut self,
         password_provider: FilePasswordProvider,
     ) -> Self {
+        self.link_consent_sealer = HmacLinkConsentSealer::new(password_provider.clone());
         self.password_provider = password_provider;
         self
     }
@@ -595,6 +601,26 @@ impl AppModule {
         policy: driver::home_origin::HomeOriginAllowlist,
     ) -> Self {
         self.home_origin_policy = policy;
+        self
+    }
+}
+
+impl DependOnLinkConsentSealer for AppModule {
+    type LinkConsentSealer = HmacLinkConsentSealer<FilePasswordProvider>;
+    fn link_consent_sealer(&self) -> &Self::LinkConsentSealer {
+        &self.link_consent_sealer
+    }
+}
+
+#[cfg(test)]
+impl AppModule {
+    pub(crate) fn with_oauth2_endpoints(
+        mut self,
+        hydra_admin_url: String,
+        kratos_public_url: String,
+    ) -> Self {
+        self.hydra_admin_client = HydraAdminClient::new(hydra_admin_url);
+        self.kratos_session_client = KratosSessionClient::new(kratos_public_url);
         self
     }
 }

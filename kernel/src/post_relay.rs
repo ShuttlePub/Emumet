@@ -45,6 +45,8 @@ pub struct RelayRecipient {
     pub link_id: String,
     pub generation: i64,
     pub origin: String,
+    /// The link's private setting at the time of the decision (S1).
+    pub receive_private: bool,
 }
 /// Final v1 envelope. Deliberately no Debug/Serialize: never log payloads.
 pub struct RelayAdmission {
@@ -53,6 +55,8 @@ pub struct RelayAdmission {
     pub received_at: OffsetDateTime,
     pub recipient: Option<RelayRecipient>,
     pub envelope: Vec<u8>,
+    /// `Some(true)`: addressed (to/cc) without Public; `None`: not classified (treated as private).
+    pub audience_private: Option<bool>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LimitScope {

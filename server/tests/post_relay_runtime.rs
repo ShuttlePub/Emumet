@@ -190,7 +190,8 @@ async fn enqueue(db: &IsolatedDatabase, profile: &Profile, receipt: &str) {
                     receipt: receipt.into(),
                     received_at: OffsetDateTime::now_utc(),
                     recipient,
-                    envelope: br#"{"b1":"immutable process test"}"#.to_vec()
+                    envelope: br#"{"b1":"immutable process test"}"#.to_vec(),
+                    audience_private: Some(false),
                 }
             )
             .await

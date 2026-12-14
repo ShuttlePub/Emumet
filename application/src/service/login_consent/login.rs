@@ -19,7 +19,7 @@ fn session_cookie(cookie_header: &str) -> Option<&str> {
 /// The verified session behind the request, or `None` for every way of not having one: no cookie
 /// at all, no identity session cookie, a session the provider does not accept, and a provider that
 /// cannot answer (the last one is logged as an error, not treated differently).
-async fn verified_session<V: IdentitySessionVerifier>(
+pub(crate) async fn verified_session<V: IdentitySessionVerifier>(
     verifier: &V,
     cookie_header: &str,
 ) -> Option<VerifiedSession> {

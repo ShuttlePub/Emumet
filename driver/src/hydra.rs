@@ -10,6 +10,11 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+/// Upper bound of one Hydra admin call. A link-consent accept is sent only after its DB commit and
+/// holds no DB connection; the accept lease (`link_consent_attempts.accept_lease_until`) must
+/// outlive this value.
+pub const ACCEPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 #[derive(Clone)]
 pub struct HydraAdminClient {
     admin_url: String,
@@ -25,7 +30,10 @@ impl HydraAdminClient {
             .unwrap_or_else(|e| panic!("HYDRA_ADMIN_URL is not a valid URL ({admin_url}): {e}"));
         Self {
             admin_url,
-            http_client: Client::new(),
+            http_client: Client::builder()
+                .timeout(ACCEPT_TIMEOUT)
+                .build()
+                .expect("reqwest client with a request timeout"),
         }
     }
 
@@ -154,9 +162,28 @@ impl OAuth2FlowGateway for HydraAdminClient {
             .await?;
         Ok(ConsentRequest {
             skip: request.skip,
+            subject: request.subject,
             client: request.client.map(|client| ConsentClient {
+                client_id: client.client_id,
                 client_name: client.client_name,
+                logo_uri: client.logo_uri,
                 skip_consent: client.skip_consent,
+                grant_types: client.grant_types,
+                metadata_origin: client
+                    .metadata
+                    .get("origin")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                metadata_connect_url: client
+                    .metadata
+                    .get("connect_url")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                metadata_official: client
+                    .metadata
+                    .get("official")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
             }),
             requested_scope: request.requested_scope,
             requested_access_token_audience: request.requested_access_token_audience,
@@ -180,12 +207,7 @@ impl OAuth2FlowGateway for HydraAdminClient {
             grant_access_token_audience: &accept.grant_access_token_audience,
             remember: Some(accept.remember),
             remember_for: Some(accept.remember_for_secs),
-            session: accept
-                .id_token_email
-                .as_ref()
-                .map(|email| WireConsentSession {
-                    id_token: serde_json::json!({ "email": email }),
-                }),
+            session: consent_session(accept),
         };
         self.put(
             "/admin/oauth2/auth/requests/consent/accept",
@@ -249,7 +271,12 @@ struct WireConsentRequest {
 struct WireClient {
     client_id: Option<String>,
     client_name: Option<String>,
+    logo_uri: Option<String>,
     skip_consent: Option<bool>,
+    #[serde(default)]
+    grant_types: Vec<String>,
+    #[serde(default)]
+    metadata: serde_json::Value,
 }
 
 #[derive(Debug, Serialize)]
@@ -277,7 +304,30 @@ struct WireAcceptConsent<'a> {
 
 #[derive(Debug, Serialize)]
 struct WireConsentSession {
-    id_token: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id_token: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    access_token: Option<serde_json::Value>,
+}
+
+fn consent_session(accept: &AcceptConsent) -> Option<WireConsentSession> {
+    let id_token = accept
+        .id_token_email
+        .as_ref()
+        .map(|email| serde_json::json!({ "email": email }));
+    let access_token = (!accept.access_token_claims.is_empty()).then(|| {
+        serde_json::Value::Object(
+            accept
+                .access_token_claims
+                .iter()
+                .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+                .collect(),
+        )
+    });
+    (id_token.is_some() || access_token.is_some()).then_some(WireConsentSession {
+        id_token,
+        access_token,
+    })
 }
 
 #[derive(Debug, Serialize)]

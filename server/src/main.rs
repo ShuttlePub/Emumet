@@ -11,6 +11,7 @@ mod post_relay_cli;
 mod post_relay_operator;
 mod post_relay_refusals;
 mod post_relay_worker;
+mod problem;
 mod projection_worker;
 mod registration_guard;
 mod root_router;

@@ -1,0 +1,103 @@
+{
+  "id": "E6",
+  "title": "E3 と同じだが非公開の保存値がオフ。client は非公開 (c2) を要求している (skip / same_client)",
+  "premise": {
+    "same_client_link": {
+      "id": "lnk_E6",
+      "permissions": {
+        "sign": true,
+        "receive": true,
+        "collection": true,
+        "receive_private": false
+      },
+      "private_requested": true
+    },
+    "collection_holder": "same_client",
+    "client_requests_private": true
+  },
+  "get": {
+    "status": 200,
+    "body": {
+      "type": "show_link_consent",
+      "client": {
+        "client_id": "client-a",
+        "name": "Shuttle A",
+        "logo_uri": "https://shuttle-a.example/logo.png",
+        "origin": "https://shuttle-a.example",
+        "official": false
+      },
+      "requested": {
+        "required": [
+          "emumet:sign",
+          "emumet:receive.inbox",
+          "emumet:forward.outbox"
+        ],
+        "private": true
+      },
+      "groups": [
+        {
+          "kind": "personal",
+          "profiles": [
+            {
+              "profile_id": "p_E6",
+              "display_name": "Alice",
+              "username": "alice",
+              "icon_url": "https://emumet.example/icons/alice.png",
+              "selectable": true,
+              "reason": null,
+              "mode": "skip",
+              "same_client_link_id": "lnk_E6",
+              "collection": {
+                "holder": "same_client"
+              },
+              "private_initial": null,
+              "selection_token": "st_E6"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "post": {
+    "body": {
+      "consent_challenge": "ch_E6",
+      "submission_id": "sub_E6",
+      "profile_id": "p_E6",
+      "selection_token": "st_E6",
+      "include_private": true
+    }
+  },
+  "success": {
+    "status": 200,
+    "body": {
+      "redirect_to": "<redirect_to:E>",
+      "mode": "skip"
+    },
+    "committed": {
+      "link": {
+        "reused": true,
+        "id": "lnk_E6",
+        "permissions": {
+          "sign": true,
+          "receive": true,
+          "collection": true,
+          "receive_private": false
+        },
+        "private_requested": true
+      },
+      "note": "skip では include_private を無視し、保存値 (オフ) のまま。オフをオンにしない",
+      "grant_id": "switched",
+      "collection_holder_after": "lnk_E6",
+      "audit": [
+        "link_consented"
+      ]
+    }
+  },
+  "stale": {
+    "change": "表示の後に、その link が解除された",
+    "status": 409,
+    "problem": {
+      "code": "selection_stale"
+    }
+  }
+}

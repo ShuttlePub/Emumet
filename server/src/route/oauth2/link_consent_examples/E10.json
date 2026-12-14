@@ -1,0 +1,579 @@
+{
+  "id": "E10",
+  "title": "提出・再送・再開・確定後の障害。効果は累積で書く: business_commits は業務変更のコミット回数、hydra_accept_puts は Hydra への accept の送信回数 (失敗を含む)",
+  "subject": "user-0001",
+  "scenarios": {
+    "a": {
+      "title": "確定前の競合 → 取り直し → 新しい提出で成功",
+      "steps": [
+        {
+          "n": 1,
+          "do": "GET",
+          "expect": {
+            "status": 200,
+            "type": "show_link_consent",
+            "profile": {
+              "mode": "new",
+              "collection": {
+                "holder": "other",
+                "host": "https://shuttle-x.example"
+              }
+            }
+          }
+        },
+        {
+          "n": 2,
+          "do": "collection holder moves X -> Y (another client)",
+          "expect": {}
+        },
+        {
+          "n": 3,
+          "do": "POST",
+          "body": {
+            "consent_challenge": "ch_E10",
+            "submission_id": "sub_a1",
+            "profile_id": "p_E10",
+            "selection_token": "st_E10_sub_a1",
+            "include_private": true
+          },
+          "expect": {
+            "status": 409,
+            "problem": {
+              "code": "collection_moved",
+              "profile_name": "Alice"
+            },
+            "effects": {
+              "business_commits": 0,
+              "hydra_accept_puts": 0
+            }
+          }
+        },
+        {
+          "n": 4,
+          "do": "GET the same challenge again (new submission id for the screen)",
+          "expect": {
+            "status": 200,
+            "type": "show_link_consent",
+            "profile": {
+              "collection": {
+                "holder": "other",
+                "host": "https://shuttle-y.example"
+              },
+              "selection_token": "st_E10_new"
+            },
+            "note": "challenge は消費されていない。FE は未選択で描く"
+          }
+        },
+        {
+          "n": 5,
+          "do": "POST (new submission)",
+          "body": {
+            "consent_challenge": "ch_E10",
+            "submission_id": "sub_a2",
+            "profile_id": "p_E10",
+            "selection_token": "st_E10_new",
+            "include_private": true
+          },
+          "expect": {
+            "status": 200,
+            "body": {
+              "redirect_to": "<redirect_to>",
+              "mode": "new"
+            },
+            "effects": {
+              "business_commits": 1,
+              "hydra_accept_puts": 1
+            }
+          }
+        }
+      ]
+    },
+    "b": {
+      "title": "409 の応答喪失 → 再送 → 選び直し → 確定後に元の提出を再送 (R1)",
+      "steps": [
+        {
+          "n": 1,
+          "do": "POST sub_b1 (holder has moved to Y; the 409 response is lost on the way)",
+          "body": {
+            "consent_challenge": "ch_E10",
+            "submission_id": "sub_b1",
+            "profile_id": "p_E10",
+            "selection_token": "st_E10_sub_b1",
+            "include_private": true
+          },
+          "expect": {
+            "status": 409,
+            "problem": {
+              "code": "collection_moved",
+              "profile_name": "Alice"
+            },
+            "effects": {
+              "business_commits": 0,
+              "hydra_accept_puts": 0
+            }
+          }
+        },
+        {
+          "n": 2,
+          "do": "holder returns to X",
+          "expect": {}
+        },
+        {
+          "n": 3,
+          "do": "resend sub_b1 (same body)",
+          "body": {
+            "consent_challenge": "ch_E10",
+            "submission_id": "sub_b1",
+            "profile_id": "p_E10",
+            "selection_token": "st_E10_sub_b1",
+            "include_private": true
+          },
+          "expect": {
+            "status": 409,
+            "problem": {
+              "code": "collection_moved",
+              "profile_name": "Alice"
+            },
+            "note": "記録した結果をそのまま返す。判定し直さず、何も書かず、Hydra にも送らない",
+            "effects": {
+              "business_commits": 0,
+              "hydra_accept_puts": 0
+            }
+          }
+        },
+        {
+          "n": 4,
+          "do": "GET again, POST a new submission sub_b2 (fresh selection_token)",
+          "body": {
+            "consent_challenge": "ch_E10",
+            "submission_id": "sub_b2",
+            "profile_id": "p_E10",
+            "selection_token": "st_E10_b2",
+            "include_private": true
+          },
+          "expect": {
+            "status": 200,
+            "body": {
+              "redirect_to": "<redirect_to>",
+              "mode": "new"
+            },
+            "effects": {
+              "business_commits": 1,
+              "hydra_accept_puts": 1
+            }
+          }
+        },
+        {
+          "n": 5,
+          "do": "resend the original sub_b1 after sub_b2 committed",
+          "body": {
+            "consent_challenge": "ch_E10",
+            "submission_id": "sub_b1",
+            "profile_id": "p_E10",
+            "selection_token": "st_E10_sub_b1",
+            "include_private": true
+          },
+          "expect": {
+            "status": 409,
+            "problem": {
+              "code": "collection_moved",
+              "profile_name": "Alice"
+            },
+            "note": "challenge が別の提出で確定していても、記録済みの提出には記録した結果 (consent_committed ではない)",
+            "effects": {
+              "business_commits": 1,
+              "hydra_accept_puts": 1
+            }
+          }
+        }
+      ]
+    },
+    "c": {
+      "title": "確定後の障害 → 再試行 (D105。常に保存内容で accept をやり直す)",
+      "steps": [
+        {
+          "n": 1,
+          "do": "POST sub_c1; the commit succeeds, then Hydra is stopped before the accept is answered",
+          "body": {
+            "consent_challenge": "ch_E10",
+            "submission_id": "sub_c1",
+            "profile_id": "p_E10",
+            "selection_token": "st_E10_sub_c1",
+            "include_private": true
+          },
+          "expect": {
+            "status_class": "5xx",
+            "effects": {
+              "business_commits": 1,
+              "hydra_accept_puts": 1
+            },
+            "note": "行は committed のまま。業務変更は戻さない"
+          }
+        },
+        {
+          "n": 2,
+          "do": "resend sub_c1 while Hydra is still down",
+          "body": {
+            "consent_challenge": "ch_E10",
+            "submission_id": "sub_c1",
+            "profile_id": "p_E10",
+            "selection_token": "st_E10_sub_c1",
+            "include_private": true
+          },
+          "expect": {
+            "status_class": "5xx",
+            "effects": {
+              "business_commits": 1,
+              "hydra_accept_puts": 2
+            }
+          }
+        },
+        {
+          "n": 3,
+          "do": "Hydra recovers; resend sub_c1",
+          "body": {
+            "consent_challenge": "ch_E10",
+            "submission_id": "sub_c1",
+            "profile_id": "p_E10",
+            "selection_token": "st_E10_sub_c1",
+            "include_private": true
+          },
+          "expect": {
+            "status": 200,
+            "body": {
+              "redirect_to": "<redirect_to>",
+              "mode": "new"
+            },
+            "effects": {
+              "business_commits": 1,
+              "hydra_accept_puts": 3
+            },
+            "note": "Hydra が 200 を返す。redirect_to を 1 回だけ保存して verified"
+          }
+        },
+        {
+          "n": 4,
+          "do": "resend sub_c1 once more",
+          "body": {
+            "consent_challenge": "ch_E10",
+            "submission_id": "sub_c1",
+            "profile_id": "p_E10",
+            "selection_token": "st_E10_sub_c1",
+            "include_private": true
+          },
+          "expect": {
+            "status": 200,
+            "body": {
+              "redirect_to": "<same redirect_to as step 3>",
+              "mode": "new"
+            },
+            "effects": {
+              "business_commits": 1,
+              "hydra_accept_puts": 3
+            },
+            "note": "verified。保存済みの値を返し、上書きしない。Hydra には送らない"
+          }
+        }
+      ],
+      "expired_branch": {
+        "title": "確定後、受付期限 (約 30 分) が過ぎてから再試行する",
+        "steps": [
+          {
+            "n": 1,
+            "do": "resend sub_c1 after the acceptance deadline (Hydra answers 401 request_unauthorized)",
+            "body": {
+              "consent_challenge": "ch_E10",
+              "submission_id": "sub_c1",
+              "profile_id": "p_E10",
+              "selection_token": "st_E10_sub_c1",
+              "include_private": true
+            },
+            "expect": {
+              "status": 410,
+              "problem": {
+                "code": "consent_restart_required",
+                "return_origin": "https://shuttle-a.example"
+              },
+              "effects": {
+                "business_commits": 1
+              },
+              "note": "410 はこのときだけ。業務変更は戻さない"
+            }
+          }
+        ]
+      }
+    },
+    "d": {
+      "title": "再開 (resume_token)。元の POST を持たない画面から、別の選択で確定済みと知らされた画面から",
+      "steps": [
+        {
+          "n": 1,
+          "do": "POST sub_d1 commits (mode new); Hydra is stopped, so the answer is a failure and the browser gets no redirect",
+          "body": {
+            "consent_challenge": "ch_E10",
+            "submission_id": "sub_d1",
+            "profile_id": "p_E10",
+            "selection_token": "st_E10_sub_d1",
+            "include_private": true
+          },
+          "expect": {
+            "status_class": "5xx",
+            "effects": {
+              "business_commits": 1,
+              "hydra_accept_puts": 1
+            }
+          }
+        },
+        {
+          "n": 2,
+          "do": "GET the same challenge from another tab (same subject)",
+          "expect": {
+            "status": 200,
+            "body": {
+              "type": "link_consent_committed",
+              "profile_name": "Alice",
+              "include_private": true,
+              "resume_token": "<resume_token:1>"
+            }
+          }
+        },
+        {
+          "n": 3,
+          "do": "POST {consent_challenge, resume_token}",
+          "body": {
+            "consent_challenge": "ch_E10",
+            "resume_token": "<resume_token:1>"
+          },
+          "expect": {
+            "status": 200,
+            "body": {
+              "redirect_to": "<redirect_to>",
+              "mode": "new"
+            },
+            "effects": {
+              "business_commits": 1,
+              "hydra_accept_puts": 2
+            },
+            "note": "Hydra は復旧済み。保存した内容で accept をやり直す。mode は確定時に保存した値。Profile も本文も受け取らない"
+          }
+        },
+        {
+          "n": 4,
+          "do": "POST an unrecorded submission sub_d2 (a different selection) to the committed challenge",
+          "body": {
+            "consent_challenge": "ch_E10",
+            "submission_id": "sub_d2",
+            "profile_id": "p_other",
+            "selection_token": "st_E10_sub_d2",
+            "include_private": true
+          },
+          "expect": {
+            "status": 409,
+            "problem": {
+              "code": "consent_committed",
+              "profile_name": "Alice",
+              "include_private": true,
+              "resume_token": "<resume_token:2>"
+            },
+            "effects": {
+              "business_commits": 1,
+              "hydra_accept_puts": 2
+            },
+            "note": "別の本文で結び付け直さない。何も書かず accept も送らない"
+          }
+        },
+        {
+          "n": 5,
+          "do": "POST {consent_challenge, resume_token: <resume_token:2>}",
+          "body": {
+            "consent_challenge": "ch_E10",
+            "resume_token": "<resume_token:2>"
+          },
+          "expect": {
+            "status": 200,
+            "body": {
+              "redirect_to": "<same redirect_to as step 3>",
+              "mode": "new"
+            },
+            "effects": {
+              "business_commits": 1,
+              "hydra_accept_puts": 2
+            }
+          }
+        },
+        {
+          "n": 6,
+          "do": "the same flow (steps 1-3) for a committed consent of the E3 shape (skip)",
+          "expect": {
+            "status": 200,
+            "body": {
+              "redirect_to": "<redirect_to>",
+              "mode": "skip"
+            },
+            "note": "new と skip の両方で、保存した mode を返す"
+          }
+        },
+        {
+          "n": 7,
+          "do": "GET and POST (resume_token or any submission) by another subject",
+          "expect": {
+            "status": 403,
+            "problem": {
+              "code": "not_permitted"
+            },
+            "forbidden_members": [
+              "resume_token",
+              "profile_name",
+              "include_private",
+              "redirect_to"
+            ],
+            "effects": {
+              "business_commits": 1,
+              "hydra_accept_puts": "unchanged"
+            },
+            "note": "確定内容も resume_token も verifier も含めず、何も書かず、accept も送らない。subject の一致が、再送・再開・未記録の別の提出のすべての前提"
+          }
+        }
+      ]
+    },
+    "f": {
+      "title": "表示のとき保持者なし (none) → 照合のとき別の client Y の link が保持: 実際に別の client の link へ移った場合なので collection_moved (A2 の規則)",
+      "steps": [
+        {
+          "n": 1,
+          "do": "GET",
+          "expect": {
+            "status": 200,
+            "type": "show_link_consent",
+            "profile": {
+              "mode": "new",
+              "collection": {
+                "holder": "none"
+              }
+            }
+          }
+        },
+        {
+          "n": 2,
+          "do": "a link of another client Y takes the collection",
+          "expect": {}
+        },
+        {
+          "n": 3,
+          "do": "POST sub_f1",
+          "body": {
+            "consent_challenge": "ch_E10",
+            "submission_id": "sub_f1",
+            "profile_id": "p_E10",
+            "selection_token": "st_E10_sub_f1",
+            "include_private": true
+          },
+          "expect": {
+            "status": 409,
+            "problem": {
+              "code": "collection_moved",
+              "profile_name": "Alice"
+            },
+            "effects": {
+              "business_commits": 0,
+              "hydra_accept_puts": 0
+            },
+            "note": "確定も accept もない。challenge は消費されない"
+          }
+        },
+        {
+          "n": 4,
+          "do": "resend sub_f1",
+          "body": {
+            "consent_challenge": "ch_E10",
+            "submission_id": "sub_f1",
+            "profile_id": "p_E10",
+            "selection_token": "st_E10_sub_f1",
+            "include_private": true
+          },
+          "expect": {
+            "status": 409,
+            "problem": {
+              "code": "collection_moved",
+              "profile_name": "Alice"
+            },
+            "effects": {
+              "business_commits": 0,
+              "hydra_accept_puts": 0
+            },
+            "note": "記録した結果をそのまま返す。判定し直さない"
+          }
+        }
+      ]
+    },
+    "e": {
+      "title": "負例 other(X) -> none (A2)",
+      "steps": [
+        {
+          "n": 1,
+          "do": "GET",
+          "expect": {
+            "status": 200,
+            "type": "show_link_consent",
+            "profile": {
+              "mode": "new",
+              "collection": {
+                "holder": "other",
+                "host": "https://shuttle-x.example"
+              }
+            }
+          }
+        },
+        {
+          "n": 2,
+          "do": "X is unlinked by the owner; no other link takes the collection",
+          "expect": {}
+        },
+        {
+          "n": 3,
+          "do": "POST sub_e1",
+          "body": {
+            "consent_challenge": "ch_E10",
+            "submission_id": "sub_e1",
+            "profile_id": "p_E10",
+            "selection_token": "st_E10_sub_e1",
+            "include_private": true
+          },
+          "expect": {
+            "status": 409,
+            "problem": {
+              "code": "selection_stale"
+            },
+            "effects": {
+              "business_commits": 0,
+              "hydra_accept_puts": 0
+            },
+            "note": "保持者が別の client の link に移ったのではないので collection_moved ではない"
+          }
+        },
+        {
+          "n": 4,
+          "do": "resend sub_e1",
+          "body": {
+            "consent_challenge": "ch_E10",
+            "submission_id": "sub_e1",
+            "profile_id": "p_E10",
+            "selection_token": "st_E10_sub_e1",
+            "include_private": true
+          },
+          "expect": {
+            "status": 409,
+            "problem": {
+              "code": "selection_stale"
+            },
+            "effects": {
+              "business_commits": 0,
+              "hydra_accept_puts": 0
+            },
+            "note": "記録した結果をそのまま返す"
+          }
+        }
+      ]
+    }
+  }
+}

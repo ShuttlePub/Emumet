@@ -80,17 +80,19 @@ async fn request(
     (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
 }
 async fn register(w: &GraphWorld, u: &User, p: &LocalProfile) -> Value {
-    let (s, l) = request(
-        w,
-        Some(u),
-        "POST",
-        &format!("/api/v1/profiles/{}/links", p.nanoid),
-        Some(json!({"origin":"https://HOME.example:443/","trust_mode":3})),
-        None,
-    )
-    .await;
-    assert_eq!(s, StatusCode::CREATED);
-    l
+    let (link, created) = w
+        .module
+        .register_home_link(
+            &u.auth_account_id,
+            None,
+            &p.nanoid,
+            "https://HOME.example:443/",
+            3,
+        )
+        .await
+        .unwrap();
+    assert!(created);
+    serde_json::to_value(crate::schema::profile_link::ProfileLinkResponse::from(link)).unwrap()
 }
 async fn owner(w: &GraphWorld, p: &LocalProfile) -> AccountId {
     AccountId::new(
@@ -129,55 +131,45 @@ async fn home_link_api_auth_origin_modes_and_idempotency_including_non_actor_pro
     let l = register(&w, &u, &p).await;
     assert_eq!(l["origin"], "https://home.example");
     assert_eq!(l["generation"], 1);
+    // POST /links no longer exists: a link is created only by a consent (U1).
     assert_eq!(
         request(
             &w,
             Some(&u),
             "POST",
             &base,
-            Some(json!({"origin":"https://home.example","trust_mode":3})),
+            Some(json!({"origin":"https://home.example"})),
             None
         )
         .await
         .0,
-        StatusCode::OK
+        StatusCode::METHOD_NOT_ALLOWED
     );
-    for (payload, status) in [
-        (
-            json!({"origin":"https://home.example","trust_mode":3,"client_id":"not-supported"}),
-            StatusCode::BAD_REQUEST,
-        ),
-        (
-            json!({"origin":"https://home.example"}),
-            StatusCode::BAD_REQUEST,
-        ),
-        (
-            json!({"origin":"https://other.example","trust_mode":3}),
-            StatusCode::CONFLICT,
-        ),
-        (
-            json!({"origin":"https://home.example","trust_mode":1}),
-            StatusCode::UNPROCESSABLE_ENTITY,
-        ),
-        (
-            json!({"origin":"http://home.example","trust_mode":3}),
-            StatusCode::BAD_REQUEST,
-        ),
-        (
-            json!({"origin":"https://not-allowed.example","trust_mode":3}),
-            StatusCode::BAD_REQUEST,
-        ),
-        (
-            json!({"origin":"https://127.0.0.1","trust_mode":3}),
-            StatusCode::BAD_REQUEST,
-        ),
+    let (again, created) = w
+        .module
+        .register_home_link(
+            &u.auth_account_id,
+            None,
+            &p.nanoid,
+            "https://home.example",
+            3,
+        )
+        .await
+        .unwrap();
+    assert!(!created);
+    assert_eq!(again.id, l["id"].as_str().unwrap());
+    for (origin, mode) in [
+        ("https://other.example", 3),
+        ("https://home.example", 1),
+        ("http://home.example", 3),
+        ("https://not-allowed.example", 3),
+        ("https://127.0.0.1", 3),
     ] {
-        assert_eq!(
-            request(&w, Some(&u), "POST", &base, Some(payload), None)
-                .await
-                .0,
-            status
-        );
+        assert!(w
+            .module
+            .register_home_link(&u.auth_account_id, None, &p.nanoid, origin, mode)
+            .await
+            .is_err());
     }
     assert_eq!(
         request(&w, Some(&stranger), "GET", &base, None, None)
@@ -249,11 +241,6 @@ async fn home_link_transfer_preserves_identity_and_old_owner_cannot_list_registe
     let base = format!("/api/v1/profiles/{}/links", p.nanoid);
     for (method, path, body) in [
         ("GET", base.clone(), None),
-        (
-            "POST",
-            base.clone(),
-            Some(json!({"origin":"https://home.example","trust_mode":3})),
-        ),
         (
             "DELETE",
             format!("{base}/{}", l["id"].as_str().unwrap()),
@@ -773,19 +760,17 @@ async fn home_link_held_owner_can_inspect_and_unlink_but_cannot_register() {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(list["items"][0]["state"], "active");
         assert_eq!(list["items"][0]["generation"], 1);
-        assert_eq!(
-            request(
-                &w,
-                Some(&u),
-                "POST",
-                &base,
-                Some(json!({"origin":"https://home.example","trust_mode":3})),
-                None
+        assert!(w
+            .module
+            .register_home_link(
+                &u.auth_account_id,
+                None,
+                &p.nanoid,
+                "https://home.example",
+                3
             )
             .await
-            .0,
-            StatusCode::FORBIDDEN
-        );
+            .is_err());
         assert_eq!(
             request(&w, Some(&stranger), "DELETE", &delete, None, None)
                 .await
@@ -1305,7 +1290,8 @@ async fn queue_post_relay(w: &GraphWorld, p: &LocalProfile, receipt: &str) {
                     receipt: receipt.into(),
                     received_at: now,
                     recipient,
-                    envelope: b" original bytes ".to_vec()
+                    envelope: b" original bytes ".to_vec(),
+                    audience_private: Some(false)
                 }
             )
             .await

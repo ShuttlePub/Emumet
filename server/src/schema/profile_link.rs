@@ -1,17 +1,10 @@
 use kernel::interfaces::home_link::HomeLink;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use utoipa::ToSchema;
-#[derive(Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct RegisterProfileLink {
-    pub origin: String,
-    pub trust_mode: i16,
-}
 #[derive(Serialize, ToSchema)]
 pub struct ProfileLinkResponse {
     pub id: String,
     pub origin: String,
-    pub trust_mode: i16,
     pub generation: i64,
     pub state: String,
     pub actor: String,
@@ -24,7 +17,6 @@ impl From<HomeLink> for ProfileLinkResponse {
         Self {
             id: l.id,
             origin: l.origin,
-            trust_mode: l.trust_mode,
             generation: l.generation,
             state: l.state,
             actor: l.actor,

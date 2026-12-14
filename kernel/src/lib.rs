@@ -9,6 +9,7 @@ mod event_store;
 mod home_link;
 mod http_signing;
 pub mod id;
+mod link_consent;
 mod login_consent;
 mod permission;
 mod post_relay;
@@ -38,6 +39,9 @@ pub mod interfaces {
     }
     pub mod home_link {
         pub use crate::home_link::*;
+    }
+    pub mod link_consent {
+        pub use crate::link_consent::*;
     }
     pub mod crypto {
         pub use crate::crypto::*;
@@ -226,6 +230,34 @@ macro_rules! impl_database_delegation {
             type HomeLinkStore = <$db_type as $crate::interfaces::home_link::DependOnHomeLinkStore>::HomeLinkStore;
             fn home_link_store(&self) -> &Self::HomeLinkStore {
                 $crate::interfaces::home_link::DependOnHomeLinkStore::home_link_store(&self.$field)
+            }
+        }
+
+        impl $crate::interfaces::link_consent::DependOnLinkConsentStore for $impl_type {
+            type LinkConsentStore = <$db_type as $crate::interfaces::link_consent::DependOnLinkConsentStore>::LinkConsentStore;
+            fn link_consent_store(&self) -> &Self::LinkConsentStore {
+                $crate::interfaces::link_consent::DependOnLinkConsentStore::link_consent_store(&self.$field)
+            }
+        }
+
+        impl $crate::interfaces::link_consent::DependOnLinkPrivateSetting for $impl_type {
+            type LinkPrivateSetting = <$db_type as $crate::interfaces::link_consent::DependOnLinkPrivateSetting>::LinkPrivateSetting;
+            fn link_private_setting(&self) -> &Self::LinkPrivateSetting {
+                $crate::interfaces::link_consent::DependOnLinkPrivateSetting::link_private_setting(&self.$field)
+            }
+        }
+
+        impl $crate::interfaces::link_consent::DependOnOrganizationRoleLock for $impl_type {
+            type OrganizationRoleLock = <$db_type as $crate::interfaces::link_consent::DependOnOrganizationRoleLock>::OrganizationRoleLock;
+            fn organization_role_lock(&self) -> &Self::OrganizationRoleLock {
+                $crate::interfaces::link_consent::DependOnOrganizationRoleLock::organization_role_lock(&self.$field)
+            }
+        }
+
+        impl $crate::interfaces::link_consent::DependOnLinkAuditStore for $impl_type {
+            type LinkAuditStore = <$db_type as $crate::interfaces::link_consent::DependOnLinkAuditStore>::LinkAuditStore;
+            fn link_audit_store(&self) -> &Self::LinkAuditStore {
+                $crate::interfaces::link_consent::DependOnLinkAuditStore::link_audit_store(&self.$field)
             }
         }
 

@@ -36,6 +36,7 @@ fn accept_consent(id_token_email: Option<&str>) -> AcceptConsent {
         remember: true,
         remember_for_secs: 3600,
         id_token_email: id_token_email.map(String::from),
+        access_token_claims: Vec::new(),
     }
 }
 
@@ -379,9 +380,16 @@ async fn consent_request_is_mapped_with_client_and_login_email() {
         request,
         ConsentRequest {
             skip: false,
+            subject: "user-uuid".to_string(),
             client: Some(ConsentClient {
+                client_id: Some("my-app".to_string()),
                 client_name: Some("My App".to_string()),
+                logo_uri: None,
                 skip_consent: Some(true),
+                grant_types: vec![],
+                metadata_origin: None,
+                metadata_connect_url: None,
+                metadata_official: false,
             }),
             requested_scope: vec!["openid".to_string(), "email".to_string()],
             requested_access_token_audience: vec!["account".to_string()],

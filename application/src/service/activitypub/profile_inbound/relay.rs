@@ -35,6 +35,40 @@ pub trait ProfileRelayInboxUseCase: ProfileInboxUseCase + DependOnPostRelayStore
 }
 impl<T: ProfileInboxUseCase + DependOnPostRelayStore> ProfileRelayInboxUseCase for T {}
 
+const PUBLIC_ADDRESSES: [&str; 3] = [
+    "https://www.w3.org/ns/activitystreams#Public",
+    "as:Public",
+    "Public",
+];
+
+/// S1 classification of a raw activity body, the same rule as the migration's backfill:
+/// `Some(true)` when it is addressed (`to`/`cc` of the activity or of its embedded object) and no
+/// address is Public, `Some(false)` otherwise, `None` when the body cannot be read.
+pub(crate) fn classify_audience(raw_body: &[u8]) -> Option<bool> {
+    let activity: Value = serde_json::from_slice(raw_body).ok()?;
+    let activity = activity.as_object()?;
+    let mut addressed = false;
+    let mut public = false;
+    let mut scan = |holder: &serde_json::Map<String, Value>| {
+        for key in ["to", "cc"] {
+            let Some(value) = holder.get(key).filter(|v| !v.is_null()) else {
+                continue;
+            };
+            addressed = true;
+            let is_public = |v: &Value| v.as_str().is_some_and(|s| PUBLIC_ADDRESSES.contains(&s));
+            match value {
+                Value::Array(items) => public |= items.iter().any(is_public),
+                other => public |= is_public(other),
+            }
+        }
+    };
+    scan(activity);
+    if let Some(object) = activity.get("object").and_then(Value::as_object) {
+        scan(object);
+    }
+    Some(addressed && !public)
+}
+
 async fn certain<T: ProfileRelayInboxUseCase>(
     deps: &T,
     c: &mut Conn<T>,
@@ -243,6 +277,7 @@ async fn admit<T: ProfileRelayInboxUseCase>(
                             received_at: at,
                             recipient,
                             envelope: bytes,
+                            audience_private: classify_audience(&dto.raw_body),
                         },
                     )
                     .await?

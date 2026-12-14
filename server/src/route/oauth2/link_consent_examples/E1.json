@@ -1,0 +1,92 @@
+{
+  "id": "E1",
+  "title": "同じ client の link なし・コレクションの保持者なし (new / none)",
+  "premise": {
+    "same_client_link": null,
+    "collection_holder": null,
+    "client_requests_private": true
+  },
+  "get": {
+    "status": 200,
+    "body": {
+      "type": "show_link_consent",
+      "client": {
+        "client_id": "client-a",
+        "name": "Shuttle A",
+        "logo_uri": "https://shuttle-a.example/logo.png",
+        "origin": "https://shuttle-a.example",
+        "official": false
+      },
+      "requested": {
+        "required": [
+          "emumet:sign",
+          "emumet:receive.inbox",
+          "emumet:forward.outbox"
+        ],
+        "private": true
+      },
+      "groups": [
+        {
+          "kind": "personal",
+          "profiles": [
+            {
+              "profile_id": "p_E1",
+              "display_name": "Alice",
+              "username": "alice",
+              "icon_url": "https://emumet.example/icons/alice.png",
+              "selectable": true,
+              "reason": null,
+              "mode": "new",
+              "same_client_link_id": null,
+              "collection": {
+                "holder": "none"
+              },
+              "private_initial": true,
+              "selection_token": "st_E1"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "post": {
+    "body": {
+      "consent_challenge": "ch_E1",
+      "submission_id": "sub_E1",
+      "profile_id": "p_E1",
+      "selection_token": "st_E1",
+      "include_private": true
+    }
+  },
+  "success": {
+    "status": 200,
+    "body": {
+      "redirect_to": "<redirect_to:E>",
+      "mode": "new"
+    },
+    "committed": {
+      "link": {
+        "created": true,
+        "permissions": {
+          "sign": true,
+          "receive": true,
+          "collection": true,
+          "receive_private": true
+        },
+        "private_requested": true
+      },
+      "grant_id": "switched",
+      "collection_holder_after": "new link",
+      "audit": [
+        "link_consented"
+      ]
+    }
+  },
+  "stale": {
+    "change": "表示の後に、同じ client の active な link が別の同意で作られた",
+    "status": 409,
+    "problem": {
+      "code": "selection_stale"
+    }
+  }
+}

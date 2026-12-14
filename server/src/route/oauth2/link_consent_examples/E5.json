@@ -1,0 +1,103 @@
+{
+  "id": "E5",
+  "title": "同じ client の link あり (署名と受け取りだけ)・保持者なし・非公開は保存値でオフ (required / none)",
+  "premise": {
+    "same_client_link": {
+      "id": "lnk_E5",
+      "permissions": {
+        "sign": true,
+        "receive": true,
+        "collection": false,
+        "receive_private": false
+      },
+      "private_requested": true
+    },
+    "collection_holder": null,
+    "client_requests_private": true
+  },
+  "get": {
+    "status": 200,
+    "body": {
+      "type": "show_link_consent",
+      "client": {
+        "client_id": "client-a",
+        "name": "Shuttle A",
+        "logo_uri": "https://shuttle-a.example/logo.png",
+        "origin": "https://shuttle-a.example",
+        "official": false
+      },
+      "requested": {
+        "required": [
+          "emumet:sign",
+          "emumet:receive.inbox",
+          "emumet:forward.outbox"
+        ],
+        "private": true
+      },
+      "groups": [
+        {
+          "kind": "personal",
+          "profiles": [
+            {
+              "profile_id": "p_E5",
+              "display_name": "Alice",
+              "username": "alice",
+              "icon_url": "https://emumet.example/icons/alice.png",
+              "selectable": true,
+              "reason": null,
+              "mode": "required",
+              "same_client_link_id": "lnk_E5",
+              "collection": {
+                "holder": "none"
+              },
+              "private_initial": false,
+              "selection_token": "st_E5"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "post": {
+    "body": {
+      "consent_challenge": "ch_E5",
+      "submission_id": "sub_E5",
+      "profile_id": "p_E5",
+      "selection_token": "st_E5",
+      "include_private": true
+    }
+  },
+  "success": {
+    "status": 200,
+    "body": {
+      "redirect_to": "<redirect_to:E>",
+      "mode": "required"
+    },
+    "committed": {
+      "link": {
+        "reused": true,
+        "id": "lnk_E5",
+        "permissions": {
+          "sign": true,
+          "receive": true,
+          "collection": true,
+          "receive_private": true
+        },
+        "private_requested": true
+      },
+      "note": "receive_private は POST の include_private (本人の選択) に従う",
+      "grant_id": "switched",
+      "collection_holder_after": "lnk_E5",
+      "audit": [
+        "link_consented"
+      ]
+    }
+  },
+  "stale": {
+    "change": "表示の後に、同じ client の link が別の同意で再同意された (grant_seq が進んだ)",
+    "status": 409,
+    "problem": {
+      "code": "selection_stale"
+    }
+  }
+}

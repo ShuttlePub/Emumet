@@ -1,0 +1,95 @@
+{
+  "id": "E2",
+  "title": "同じ client の link なし・別の client X が保持 (new / other(X))",
+  "premise": {
+    "same_client_link": null,
+    "collection_holder": "link of client-x (https://shuttle-x.example)",
+    "client_requests_private": true
+  },
+  "get": {
+    "status": 200,
+    "body": {
+      "type": "show_link_consent",
+      "client": {
+        "client_id": "client-a",
+        "name": "Shuttle A",
+        "logo_uri": "https://shuttle-a.example/logo.png",
+        "origin": "https://shuttle-a.example",
+        "official": false
+      },
+      "requested": {
+        "required": [
+          "emumet:sign",
+          "emumet:receive.inbox",
+          "emumet:forward.outbox"
+        ],
+        "private": true
+      },
+      "groups": [
+        {
+          "kind": "personal",
+          "profiles": [
+            {
+              "profile_id": "p_E2",
+              "display_name": "Alice",
+              "username": "alice",
+              "icon_url": "https://emumet.example/icons/alice.png",
+              "selectable": true,
+              "reason": null,
+              "mode": "new",
+              "same_client_link_id": null,
+              "collection": {
+                "holder": "other",
+                "host": "https://shuttle-x.example"
+              },
+              "private_initial": true,
+              "selection_token": "st_E2"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "post": {
+    "body": {
+      "consent_challenge": "ch_E2",
+      "submission_id": "sub_E2",
+      "profile_id": "p_E2",
+      "selection_token": "st_E2",
+      "include_private": true
+    }
+  },
+  "success": {
+    "status": 200,
+    "body": {
+      "redirect_to": "<redirect_to:E>",
+      "mode": "new"
+    },
+    "committed": {
+      "link": {
+        "created": true,
+        "permissions": {
+          "sign": true,
+          "receive": true,
+          "collection": true,
+          "receive_private": true
+        },
+        "private_requested": true
+      },
+      "grant_id": "switched",
+      "collection_holder_after": "new link",
+      "collection_released_from": "link of client-x",
+      "audit": [
+        "link_consented"
+      ]
+    }
+  },
+  "stale": {
+    "change": "表示の後に、保持者が X から別の client Y の link に移った",
+    "status": 409,
+    "problem": {
+      "code": "collection_moved",
+      "profile_name": "Alice"
+    }
+  }
+}

@@ -1,0 +1,83 @@
+{
+  "id": "E9",
+  "title": "発行条件の負例: client は登録上 refresh を許すが、今回の要求が offline_access を含まない",
+  "behavior": "利用者には同意画面を出さず、Hydra の reject を通じて接続元に OAuth エラー (error=invalid_scope など) で戻す。その実装の方式は任せる",
+  "premise": {
+    "client_registration": {
+      "grant_types": [
+        "authorization_code",
+        "refresh_token"
+      ],
+      "scope_allows_offline_access": true
+    },
+    "request": {
+      "scope": [
+        "emumet:sign",
+        "emumet:receive.inbox",
+        "emumet:forward.outbox",
+        "emumet:receive.inbox.private"
+      ],
+      "offline_access": false
+    }
+  },
+  "get": {
+    "status": 400,
+    "problem": {
+      "code": "invalid_scope"
+    },
+    "effects": {
+      "screen": "none",
+      "business_commits": 0,
+      "hydra_accept_puts": 0
+    }
+  },
+  "post": {
+    "body": {
+      "consent_challenge": "ch_E9",
+      "submission_id": "sub_E9",
+      "profile_id": "p_E9",
+      "selection_token": "st_E9",
+      "include_private": true
+    }
+  },
+  "post_result": {
+    "status": 400,
+    "problem": {
+      "code": "invalid_scope"
+    },
+    "effects": {
+      "business_commits": 0,
+      "hydra_accept_puts": 0
+    }
+  },
+  "variants": [
+    {
+      "id": "E9-new",
+      "title": "新規 (同じ client の link なし)",
+      "unchanged": [
+        "link は作られない",
+        "監査は増えない"
+      ]
+    },
+    {
+      "id": "E9-reconsent",
+      "title": "再同意 (同じ client の active な link あり)",
+      "unchanged": [
+        "link の許可",
+        "grant_id (旧 grant のトークンは有効のまま)",
+        "コレクションの保持者",
+        "監査は増えない"
+      ]
+    },
+    {
+      "id": "E9-audience",
+      "title": "署名用の audience を要求していない要求",
+      "problem": {
+        "code": "invalid_request"
+      },
+      "unchanged": [
+        "何も書かず、audience を付け足さない"
+      ]
+    }
+  ]
+}

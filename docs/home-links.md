@@ -57,8 +57,9 @@ An organization requires the existing organization context; a personal auth link
 not grant organization-context access.
 
 `profile_links` has no FK to the disposable Account/Profile projections. The immutable Profile ID,
-actor snapshot and link ID remain after Profile deletion. A partial unique index enforces one
-active mode-3 home. Registration creates generation 1; unlink increments once, repeated unlink
+actor snapshot and link ID remain after Profile deletion. Partial unique indexes enforce one
+active link per (Profile, client) and one active collection holder per Profile (see
+"Link consent" below). A link is created by a consent (generation 1); unlink increments once, repeated unlink
 never increments. Re-registration/origin change uses a new ID. Transfer preserves ID/origin/
 generation and updates ownership and the Account-version replay barrier together.
 
@@ -224,3 +225,39 @@ job rejects zero matches or ignored acceptance tests. Test names below omit thei
 
 The full S1 P2/P3/P4 send/deadline/stale-result and operator-redelivery matrix remains S1/T1
 work: no production send permit, relay job, or operator-redelivery implementation exists in L1.
+
+## Link consent (U1 `link-consent-server`)
+
+`POST /api/v1/profiles/{id}/links` and `trust_mode` are gone. A link is created or re-used only by
+the consent flow (`GET /oauth2/consent` for a request whose scope contains `emumet:*`, then
+`POST /oauth2/consent/link`); the contract and examples E1-E10 are in the host repository
+(`intents/emumet/contracts/link-consent-api/`, copied for the tests under
+`server/src/route/oauth2/link_consent_examples/`).
+
+- **Commit point.** One DB transaction (migration `20261215000001`) is the point of no return:
+  link create/re-use, snapshot (`connect_url`, `client_name`, `client_official`,
+  `private_requested`), `grant_id` switch, collection move, private setting, audit row, attempt and
+  submission record. Hydra `accept` is sent only afterwards, from the stored content, and the
+  accepted `redirect_to` is stored once. Only Hydra 401 is `410 consent_restart_required`;
+  outages and unknown answers are 5xx and are retried from the stored content. A pre-commit
+  rejection (`collection_moved`, `selection_stale`, `not_permitted`, `profile_unavailable`) is
+  recorded per submission and sends nothing to Hydra.
+- **Session.** The BFF forwards the user's `Cookie: ory_kratos_session=...`; Emumet verifies it
+  with Kratos `whoami` and compares the identity id with the Hydra subject. A missing or invalid
+  session, or another subject, is `403 not_permitted` and discloses nothing.
+- **Re-consent** switches only the link's `grant_id`; old access tokens stop verifying at the
+  signing API (that check is part of the signing API, not of this unit). Hydra's (subject, client)
+  revocation is never called.
+- **Private (DM / followers-only) posts.** `profile_links.perm_receive_private` is the source of
+  truth; the token scope is never changed by it. `post_relay_bodies.audience_private` classifies
+  each body (`NULL` = unclassified, treated as private). Admission, send authorization,
+  automatic retry and manual redelivery all require `audience_private = false` or the link's
+  `perm_receive_private`, whether or not the link holds the collection. Turning the setting off
+  (`LinkPrivateSetting::set_receive_private`, shared with the future management API) cancels the
+  link's unsent private/unclassified bodies in the same transaction. Migrated `trust_mode = 3`
+  rows keep sign/receive/collection and start with the private setting off.
+- **Shared foundations for the management API (U5).** `LinkPrivateSetting`, the organization role
+  helper (`OrganizationRole`, membership locked `FOR SHARE` until commit), the `link_audits`
+  table (`link_consented`, `link_unlinked`, `link_private_changed`), `unlink_reason` values
+  (`owner`, `account_deactivated`, `operator`; nothing here writes `operator`) and
+  `server/src/problem.rs` (problem+json with `code`).

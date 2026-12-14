@@ -1,0 +1,104 @@
+{
+  "id": "E7",
+  "title": "組織の Profile で自分は Member (選べない)",
+  "premise": {
+    "organization_role": "member"
+  },
+  "get": {
+    "status": 200,
+    "body": {
+      "type": "show_link_consent",
+      "client": {
+        "client_id": "client-a",
+        "name": "Shuttle A",
+        "logo_uri": "https://shuttle-a.example/logo.png",
+        "origin": "https://shuttle-a.example",
+        "official": false
+      },
+      "requested": {
+        "required": [
+          "emumet:sign",
+          "emumet:receive.inbox",
+          "emumet:forward.outbox"
+        ],
+        "private": true
+      },
+      "groups": [
+        {
+          "kind": "personal",
+          "profiles": [
+            {
+              "profile_id": "p_E7_personal",
+              "display_name": "Alice",
+              "username": "alice",
+              "icon_url": "https://emumet.example/icons/alice.png",
+              "selectable": true,
+              "reason": null,
+              "mode": "new",
+              "same_client_link_id": null,
+              "collection": {
+                "holder": "none"
+              },
+              "private_initial": true,
+              "selection_token": "st_E7_personal"
+            }
+          ]
+        },
+        {
+          "kind": "organization",
+          "org_name": "Example Org",
+          "role": "member",
+          "profiles": [
+            {
+              "profile_id": "p_E7_org",
+              "display_name": "Alice",
+              "username": "alice",
+              "icon_url": "https://emumet.example/icons/alice.png",
+              "selectable": false,
+              "reason": "org_role",
+              "mode": null,
+              "same_client_link_id": null,
+              "collection": null,
+              "private_initial": null,
+              "selection_token": null
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "post": {
+    "body": {
+      "consent_challenge": "ch_E7",
+      "submission_id": "sub_E7",
+      "profile_id": "p_E7_org",
+      "selection_token": "st_forged",
+      "include_private": true
+    }
+  },
+  "forbidden": {
+    "note": "権限の判定が比較値の照合より先。何も書かず、Hydra にも送らない",
+    "status": 403,
+    "problem": {
+      "code": "not_permitted"
+    }
+  },
+  "variants": [
+    {
+      "id": "E7-demoted-after-list",
+      "title": "一覧のときは Admin で選べたが、POST までの間に Member に降格された",
+      "premise": {
+        "role_at_get": "admin",
+        "role_at_post": "member"
+      },
+      "status": 403,
+      "problem": {
+        "code": "not_permitted"
+      },
+      "effects": {
+        "business_commits": 0,
+        "hydra_accept_puts": 0
+      }
+    }
+  ]
+}

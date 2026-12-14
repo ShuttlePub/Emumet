@@ -6,6 +6,7 @@ pub mod http_signing;
 pub mod hydra;
 pub mod keto;
 pub mod kratos;
+pub mod link_consent_seal;
 pub mod post_relay;
 pub mod post_relay_delivery;
 pub mod profile_cutover_recovery;
