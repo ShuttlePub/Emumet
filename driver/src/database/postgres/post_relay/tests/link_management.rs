@@ -1143,6 +1143,7 @@ async fn lm07_status_and_relink_available_for_every_kind_of_row() {
 #[test_with::env(DATABASE_URL)]
 async fn lm08_a_consent_commit_for_a_pair_waits_for_the_revocation_holding_its_lock() {
     use crate::database::postgres::link_consent::PostgresLinkConsentStore;
+    use kernel::interfaces::database::TransactionManager;
     use kernel::interfaces::link_consent::LinkConsentStore;
     let d = Arc::new(IsolatedDatabase::create().await);
     let r = roles(&d).await;
@@ -1204,7 +1205,9 @@ async fn lm08_a_consent_commit_for_a_pair_waits_for_the_revocation_holding_its_l
         .unwrap());
     late.commit().await.unwrap();
 
-    // The wait is bounded: a lock held longer than the bound is `Timeout`, nothing is written.
+    // The wait is bounded, through the production transaction manager (the 5 s budget that starts at
+    // the first gate of a transaction): a lock held longer than the bound is `Timeout` (retryable,
+    // 503 on the API), never the budget's `Internal`, and nothing is written.
     let other = new_link(&d, "s-admin", c, HOST_A, false, false, p0, "ch-h2").await;
     assert_eq!(
         do_unlink(&d, &r.admin, p0, &other).await.unwrap().revoke,
@@ -1215,6 +1218,7 @@ async fn lm08_a_consent_commit_for_a_pair_waits_for_the_revocation_holding_its_l
         do_unlink(&d, &r.admin, p1, &l1).await.unwrap().revoke,
         Some(grant.clone())
     );
+    let busy = new_link(&d, "s-admin", c, HOST_A, false, false, p0, "ch-h2b").await;
     let mut stuck = d.database.get_transaction().await.unwrap();
     PostgresLinkManagementStore
         .lock_pair(stuck.connection(), &grant)
@@ -1233,19 +1237,21 @@ async fn lm08_a_consent_commit_for_a_pair_waits_for_the_revocation_holding_its_l
         "sub-ch-h3",
     );
     let started = std::time::Instant::now();
-    let mut t = d.database.get_transaction().await.unwrap();
-    let err = PostgresLinkConsentStore
-        .commit(t.connection(), &submission)
+    let err = d
+        .database
+        .transaction({
+            let submission = submission.clone();
+            move |c| Box::pin(async move { PostgresLinkConsentStore.commit(c, &submission).await })
+        })
         .await
         .unwrap_err();
-    drop(t);
     let waited = started.elapsed();
     assert!(
         matches!(err.current_context(), kernel::KernelError::Timeout),
         "{err:?}"
     );
     assert!(
-        waited >= Duration::from_secs(11) && waited < Duration::from_secs(20),
+        waited >= Duration::from_millis(3400) && waited < Duration::from_millis(4800),
         "bounded wait: {waited:?}"
     );
     let recorded: i64 = sqlx::query_scalar(
@@ -1256,9 +1262,124 @@ async fn lm08_a_consent_commit_for_a_pair_waits_for_the_revocation_holding_its_l
     .await
     .unwrap();
     assert_eq!(recorded, 0, "a timed out commit records nothing");
-    assert!(!active_grant(&d, &grant).await);
+
+    let started = std::time::Instant::now();
+    let err = d
+        .database
+        .transaction({
+            let (who, nanoid, busy) = (r.admin.clone(), nano(p0), busy.clone());
+            move |c| {
+                Box::pin(async move {
+                    PostgresLinkManagementStore
+                        .unlink(c, &who, &nanoid, &busy)
+                        .await
+                })
+            }
+        })
+        .await
+        .unwrap_err();
+    let unlink_waited = started.elapsed();
+    assert!(
+        matches!(err.current_context(), kernel::KernelError::Timeout),
+        "{err:?}"
+    );
+    assert!(
+        unlink_waited >= Duration::from_millis(3400) && unlink_waited < Duration::from_millis(4800),
+        "bounded wait: {unlink_waited:?}"
+    );
+    assert_eq!(
+        row(&d, &busy).await.0,
+        "active",
+        "the timed out unlink wrote nothing"
+    );
+    assert_eq!(audit_count(&d, "link_unlinked", &busy).await, 0);
+
     stuck.commit().await.unwrap();
+    assert!(
+        do_unlink(&d, &r.admin, p0, &busy)
+            .await
+            .unwrap()
+            .revoke
+            .is_some(),
+        "after the release the same unlink goes through"
+    );
     committed(consent(&d, "s-admin", &cl, p0, false, "ch-h4").await);
     assert!(active_grant(&d, &grant).await);
-    eprintln!("[LM-06/serial] wait bound: Timeout after {waited:?}, nothing recorded; the same commit succeeds after the release");
+    eprintln!("[LM-06/serial] wait bound through the transaction manager: consent commit Timeout after {waited:?}, unlink Timeout after {unlink_waited:?}, nothing written; both succeed after the release");
+}
+
+/// LM-02 / CB-01, issuer boundary: the role of a caller comes from the Accounts of the AUTHENTICATED
+/// `auth_accounts` row. Another row with the same `sub` under another issuer (here with a personal
+/// Account of its own and no membership) does not inherit the Admin role of the first one: 403 on
+/// list, PATCH and DELETE, and no link change, audit or cancelled body.
+#[tokio::test]
+#[test_with::env(DATABASE_URL)]
+async fn lm09_a_same_sub_under_another_issuer_does_not_inherit_the_organization_role() {
+    let d = IsolatedDatabase::create().await;
+    physical(&d.database, clock()).await;
+    let r = roles(&d).await;
+    let org_profile = &r.profiles[0];
+    let link = new_link(
+        &d,
+        "s-owner",
+        "client-issuer",
+        "https://svc-issuer.example",
+        true,
+        true,
+        org_profile,
+        "ch-issuer",
+    )
+    .await;
+    let before = row(&d, &link).await;
+
+    // The same `sub` as the Admin, another issuer, an Account of its own that is no member.
+    let (stranger_account, _) = fixture(&d.database, 1, false).await;
+    let other_host = kernel::generate_id();
+    let other_auth = kernel::generate_id();
+    sqlx::query("INSERT INTO auth_hosts (id, url) VALUES ($1, $2)")
+        .bind(other_host)
+        .bind(format!("https://other-issuer.example/{other_host}"))
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO auth_accounts (id, host_id, client_id) VALUES ($1, $2, 's-admin')")
+        .bind(other_auth)
+        .bind(other_host)
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO auth_emumet_accounts (emumet_id, auth_id) VALUES ($1, $2)")
+        .bind(stranger_account.id().as_ref())
+        .bind(other_auth)
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    let stranger = AuthAccountId::new(other_auth);
+    assert_ne!(stranger, r.admin);
+
+    assert_eq!(
+        do_list(&d, &stranger, org_profile).await.unwrap_err(),
+        ManageDenied::NotPermitted
+    );
+    assert_eq!(
+        do_patch(&d, &stranger, org_profile, &link, false)
+            .await
+            .unwrap_err(),
+        ManageDenied::NotPermitted
+    );
+    assert_eq!(
+        do_unlink(&d, &stranger, org_profile, &link)
+            .await
+            .unwrap_err(),
+        ManageDenied::NotPermitted
+    );
+    assert_eq!(row(&d, &link).await, before, "nothing changed");
+    assert_eq!(audit_count(&d, "link_private_changed", &link).await, 0);
+    assert_eq!(audit_count(&d, "link_unlinked", &link).await, 0);
+
+    // The Admin of the first issuer is still an Admin.
+    let view = do_list(&d, &r.admin, org_profile).await.unwrap();
+    assert!(view.viewer.can_manage);
+    assert_eq!(view.viewer.org_role, Some(OrgRole::Admin));
+    eprintln!("[LM-02/issuer] same sub, other issuer: list / PATCH / DELETE = NotPermitted, link row and audits unchanged; the Admin of the first issuer still manages");
 }

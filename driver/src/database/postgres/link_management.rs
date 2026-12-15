@@ -7,8 +7,8 @@
 //! cancelled) -> audit.
 use super::home_link::{LinkRow, PostgresHomeLinkStore, PostgresLinkCancellation};
 use super::link_consent::{
-    audit_snapshot, personal_accounts, wait_pair_lock, PostgresLinkAuditStore,
-    PostgresLinkPrivateSetting, PostgresOrganizationRoleLock,
+    audit_snapshot, wait_pair_lock, PostgresLinkAuditStore, PostgresLinkPrivateSetting,
+    PostgresOrganizationRoleLock,
 };
 use super::profile_relationship_lock::PostgresProfileRelationshipLock;
 use crate::database::{PostgresConnection, PostgresDatabase};
@@ -86,9 +86,9 @@ async fn open(
             (None, true, owner.account_id.clone())
         }
         AccountKind::Organization => {
-            let actor = personal_accounts(c, &subject).await?;
+            let accounts = accounts_of_auth(c, auth).await?;
             match PostgresOrganizationRoleLock
-                .lock_active_role(c, &owner.account_id, &actor.accounts)
+                .lock_active_role(c, &owner.account_id, &accounts)
                 .await?
             {
                 Some((member, role)) => (Some(role), can_manage_links(role), member),
@@ -105,6 +105,24 @@ async fn open(
         actor_account,
         subject,
     }))
+}
+
+/// The personal Accounts of the AUTHENTICATED account (`auth_id`), never those of every
+/// `auth_accounts` row that happens to carry the same `sub` under another issuer.
+async fn accounts_of_auth(
+    c: &mut PostgresConnection,
+    auth: &AuthAccountId,
+) -> error_stack::Result<Vec<AccountId>, KernelError> {
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT ea.emumet_id FROM auth_emumet_accounts ea \
+         JOIN accounts a ON a.id = ea.emumet_id \
+         WHERE ea.auth_id = $1 AND a.kind = 'personal' AND a.deleted_at IS NULL ORDER BY 1",
+    )
+    .bind(auth.as_ref())
+    .fetch_all(&mut **c)
+    .await
+    .convert_error()?;
+    Ok(ids.into_iter().map(AccountId::new).collect())
 }
 
 async fn rows(

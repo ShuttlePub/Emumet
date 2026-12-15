@@ -311,7 +311,8 @@ process (S5k), lets a newer processing win after the lease ran out while the old
 ## Link management (U5 `link-management-server`)
 
 Authentication is the existing JWT; the `X-Organization-Id` header is **not** used. The caller's
-role is read from the committed membership inside the transaction (the U1 helper: Account gate →
+personal Accounts are those of the authenticated `auth_accounts` row (`auth_id`), never of other rows
+that carry the same `sub` under another issuer. The role is read from the committed membership inside the transaction (the U1 helper: Account gate →
 Profile gate → relationship gate → `FOR SHARE` on the active membership), so a demotion,
 deactivation or removal racing a PATCH/DELETE is serialized with it: either the operation commits
 before the change, or it answers 403 and writes nothing. Errors are `application/problem+json`
@@ -352,24 +353,29 @@ temporarily_unavailable` with `Retry-After: 1`.
 - **Serialization with the consent commit (CB-05).** Hydra v2.3.0 has no revocation of a single
   consent, so the revocation of a pair would also revoke a grant created for the pair while it is in
   flight. The consent commit of U1 therefore takes the same pair lock (after its gates and the
-  stale check, before it creates or renews the link) and waits for it for at most 12 s (the Hydra
-  timeout plus a margin; polling `pg_try_advisory_xact_lock`). So a consent commit for the pair
+  stale check, before it creates or renews the link) and waits for it for at most 3.5 s (polling
+  `pg_try_advisory_xact_lock`; below the 5 s budget the transaction manager starts at the first gate,
+  so the wait ends as `Timeout`, never as that budget's `Internal`). So a consent commit for the pair
   lands either before the re-check (the revocation is skipped) or after the Hydra call (its grant is
   newer than the revocation); never inside it. A commit that cannot get the lock in time fails with
   `KernelError::Timeout`, is rolled back (nothing recorded) and is answered with the existing
   retryable `503 temporarily_unavailable`; the unlink's own wait is bounded the same way (503). The
   revocation side that cannot get the lock in time skips the revocation (best effort, logged).
-  Remaining limit: a Hydra request that is still being processed after the client gave up (10 s)
-  is outside the lock.
+  A revocation whose Hydra call takes longer than that wait therefore makes a concurrent
+  consent commit (or last unlink) of the pair fail with the retryable 503 rather than wait for it.
+  The revocation transaction itself holds no gate, so it is not under the 5 s budget (its Hydra call
+  times out after 10 s). Remaining limit: a Hydra request that is still being processed after the
+  client gave up (10 s) is outside the lock.
 
 ### Tests (U5)
 
-`driver ... post_relay::tests::link_management` (`lm02`–`lm08`: permission table with write counts,
+`driver ... post_relay::tests::link_management` (`lm02`–`lm09`: permission table with write counts,
 role races through test-only stop points, unlink once and concurrently, private setting with the
-real relay, revocation decision, pair-lock serialization with the consent commit and its bound, status and `relink_available` table) and `server ...
+real relay, revocation decision, pair-lock serialization with the consent commit and its bound, the issuer boundary of the role lookup, status and `relink_available` table) and `server ...
 home_link_management*` (HTTP matrix, revocation call counts, ordered "unlink commit → re-link →
 revocation processing" and its reverse, Hydra failure, 503 mapping) run in the Home links
 lifecycle DB job. The stop points are `cfg(test)` (driver) and `cfg(any(test, feature =
 "test-mode"))` (`application::service::link_management::test_hooks`); production builds contain
-none. `server/tests/e2e_post_relay/link_consent.rs` cases 44–46 run the last-unlink revocation, the later grant and a consent held
-back by a revocation in flight against the real Hydra (`bash e2e/post-relay/run.sh`, `T1_FILTER=case4`).
+none. `server/tests/e2e_post_relay/link_consent.rs` cases 44–48 run, against the real Hydra, the last-unlink revocation, the later grant, a consent held
+back by a revocation in flight, the order "unlink commit, real consent, revocation resumed" (test-mode stop point
+`mgmt_before_revoke_check`) and the real deliveries after the private setting changes (`bash e2e/post-relay/run.sh`, `T1_FILTER=case4`).

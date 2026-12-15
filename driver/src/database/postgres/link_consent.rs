@@ -96,9 +96,10 @@ pub(super) struct PersonalActor {
     pub(super) accounts: Vec<AccountId>,
 }
 
-/// How long a commit waits for the pair lock held by a Hydra revocation: the Hydra client's own
-/// timeout (10 s) and a margin for the re-check.
-const PAIR_LOCK_WAIT_MS: u64 = 12_000;
+/// How long a transaction waits for the pair lock held by a Hydra revocation. It stays below the 5 s
+/// budget the transaction manager starts at the first gate of a transaction (which would end the wait
+/// as `Internal`), so that the wait always ends as the retryable `Timeout`.
+const PAIR_LOCK_WAIT_MS: u64 = 3_500;
 
 /// The transaction-scoped lock of one `(grant_subject, client_id)` pair, waited for at most
 /// [`PAIR_LOCK_WAIT_MS`]; a longer wait is `Timeout` (the commit is rolled back, the caller answers

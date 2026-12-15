@@ -153,6 +153,8 @@ async fn revoke_if_not_regranted<T: LinkManagementUseCase>(
 ) {
     #[cfg(any(test, feature = "test-mode"))]
     test_hooks::at(link_id, "before_revoke_check").await;
+    #[cfg(feature = "test-mode")]
+    super::link_consent::test_stop("mgmt_before_revoke_check").await;
     let outcome = {
         let worker = deps.clone();
         let pair = pair.clone();
