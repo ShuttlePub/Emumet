@@ -36,6 +36,9 @@ jobs:
           cargo test -p server cutover::lifecycle_tests -- --test-threads=4 | tee home-link-lifecycle.log
           cargo test -p driver post_relay::tests::consent -- --test-threads=4 | tee home-link-consent-driver.log
           cargo test -p server --bin server link_consent -- --test-threads=4 | tee home-link-consent-server.log
+          cargo test -p driver post_relay::tests::link_management -- --test-threads=4 | tee home-link-management-driver.log
+          cargo test -p server --bin server home_link_management -- --test-threads=4 | tee home-link-management-server.log
+          cargo test -p kernel link_management | tee home-link-management-kernel.log
           test -z "$(grep -L -E 'test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;' home-link-*.log)"
           ! grep -E 'test result: .* [1-9][0-9]* ignored;' home-link-*.log
       - uses: actions/upload-artifact@v4

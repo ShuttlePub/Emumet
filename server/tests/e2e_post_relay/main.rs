@@ -44,7 +44,7 @@ async fn case01_real_auth_profile_link_signed_inbox_to_relay() {
     let (status, me) = w.server.api("GET", "/api/v1/me", &a.user.jwt, None).await;
     assert_eq!(status, 200, "{me}");
     let links = w.server.links(&a.user.jwt, &a.profile).await;
-    assert_eq!(links["items"][0]["state"], "active");
+    assert_eq!(links["items"][0]["status"], "active");
     assert_eq!(links["items"][0]["generation"], 1);
 
     let activity = w.peer.note("hello relay");

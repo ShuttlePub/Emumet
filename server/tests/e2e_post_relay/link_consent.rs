@@ -1049,3 +1049,151 @@ async fn case43_with_the_private_setting_off_only_an_activity_addressed_to_publi
         w.receiver.accepted().len()
     );
 }
+
+async fn grant_of(w: &World, link: &str) -> String {
+    sqlx::query_scalar("SELECT grant_id FROM profile_links WHERE id = $1")
+        .bind(link)
+        .fetch_one(&w.db.iso.pool)
+        .await
+        .unwrap()
+}
+
+/// U5 against the real Hydra: the private setting changes only the setting (the refresh token of
+/// the grant still exchanges and keeps its `grant_id`); an unlink that leaves the pair another
+/// active link does not revoke; the unlink that leaves none revokes the `(subject, client)` pair at
+/// Hydra, so that the refresh tokens of the pair stop exchanging; an unlink repeated is a 409.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the T1 stack: bash e2e/post-relay/run.sh"]
+async fn case44_the_management_api_revokes_at_the_real_hydra_only_after_the_last_unlink_of_the_pair(
+) {
+    let w = World::setup().await;
+    let emumet = w.server.base.clone();
+    let user = w.user("c44").await;
+    let (_, p1) = w
+        .server
+        .create_account(&user.jwt, &format!("t1_c44a_{}", short()))
+        .await;
+    let (_, p2) = w
+        .server
+        .create_account(&user.jwt, &format!("t1_c44b_{}", short()))
+        .await;
+    let origin = home(3);
+    let client = ory::client_id_of(&origin).await;
+    let (first, _, _) = consent_tokens(&emumet, &user.email, &p1, &origin, true).await;
+    let (sibling, _, _) = consent_tokens(&emumet, &user.email, &p2, &origin, true).await;
+    let (l1, l2) = (first.link_id(), sibling.link_id());
+
+    // The private setting off: only the setting changes. The grant and the token are the consent's.
+    let (status, body) = w
+        .server
+        .api(
+            "PATCH",
+            &format!("/api/v1/profiles/{p1}/links/{l1}"),
+            &user.jwt,
+            Some(json!({"receive_private": false})),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["permissions"]["receive_private"], false);
+    assert_eq!(grant_of(&w, &l1).await, first.grant_id());
+    let first = ory::refresh(&client, &first.refresh)
+        .await
+        .expect("a PATCH revokes nothing at Hydra");
+    assert_eq!(first.grant_id(), grant_of(&w, &l1).await);
+
+    // One of the two links of the pair: unlinked, the pair still has an active link, nothing is
+    // revoked: both refresh tokens still exchange.
+    let (status, body) = w.server.unlink(&user.jwt, &p1, &l1).await;
+    assert_eq!(status, 204, "{body}");
+    let first = ory::refresh(&client, &first.refresh)
+        .await
+        .expect("not the last link of the pair: no revocation");
+    let sibling = ory::refresh(&client, &sibling.refresh)
+        .await
+        .expect("the sibling is untouched");
+    // Unlinking again is a 409 and revokes nothing.
+    let (status, body) = w.server.unlink(&user.jwt, &p1, &l1).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["code"], "link_already_unlinked");
+    let sibling = ory::refresh(&client, &sibling.refresh)
+        .await
+        .expect("a 409 revokes nothing");
+
+    // The last link of the pair: the pair is revoked at Hydra after the commit.
+    let (status, body) = w.server.unlink(&user.jwt, &p2, &l2).await;
+    assert_eq!(status, 204, "{body}");
+    for (what, token) in [("first", &first.refresh), ("sibling", &sibling.refresh)] {
+        let refused = ory::refresh(&client, token)
+            .await
+            .expect_err("the pair was revoked at Hydra");
+        eprintln!(
+            "[LM-06/e2e] {what} refresh after the last unlink: HTTP {} {}",
+            refused.0, refused.1
+        );
+        assert!(
+            refused.0 == 400 || refused.0 == 401,
+            "{what}: {} {}",
+            refused.0,
+            refused.1
+        );
+    }
+    for (kind, expected) in [
+        ("link_consented", 2_i64),
+        ("link_private_changed", 1),
+        ("link_unlinked", 2),
+    ] {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM link_audits a JOIN profile_links l ON l.id = a.link_id WHERE l.client_id = $1 AND a.kind = $2",
+        )
+        .bind(&client)
+        .bind(kind)
+        .fetch_one(&w.db.iso.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            n, expected,
+            "{kind} audits (the repeated unlink wrote none)"
+        );
+    }
+}
+
+/// U5, the order "the revocation is processed -> the pair is linked again": the later grant is
+/// outside the revocation and refreshes; the revoked grant does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the T1 stack: bash e2e/post-relay/run.sh"]
+async fn case45_a_pair_linked_again_after_its_revocation_refreshes() {
+    let w = World::setup().await;
+    let emumet = w.server.base.clone();
+    let user = w.user("c45").await;
+    let (_, profile) = w
+        .server
+        .create_account(&user.jwt, &format!("t1_c45_{}", short()))
+        .await;
+    let origin = home(4);
+    let client = ory::client_id_of(&origin).await;
+
+    let (old, body, _) = consent_tokens(&emumet, &user.email, &profile, &origin, true).await;
+    assert_eq!(body["mode"], "new");
+    let (status, body) = w.server.unlink(&user.jwt, &profile, &old.link_id()).await;
+    assert_eq!(status, 204, "{body}");
+    ory::refresh(&client, &old.refresh)
+        .await
+        .expect_err("the last unlink revoked the pair");
+
+    let (later, body, _) = consent_tokens(&emumet, &user.email, &profile, &origin, true).await;
+    assert_eq!(
+        body["mode"], "new",
+        "an unlinked link is not reused: {body}"
+    );
+    assert_ne!(later.link_id(), old.link_id());
+    let refreshed = ory::refresh(&client, &later.refresh)
+        .await
+        .expect("the grant created after the revocation refreshes");
+    assert_eq!(refreshed.grant_id(), grant_of(&w, &later.link_id()).await);
+    assert_eq!(refreshed.link_id(), later.link_id());
+    eprintln!(
+        "[LM-06/e2e] re-linked after the revocation: new link {} refreshes, grant {}",
+        later.link_id(),
+        refreshed.grant_id()
+    );
+}

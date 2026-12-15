@@ -11,10 +11,9 @@ JWT and the existing optional `X-Organization-Id` context protect:
 - `POST /api/v1/profiles/{profile_nanoid}/links`: `{ "origin": "https://home.example", "trust_mode": 3 }`.
   201 new, 200 same normalized active home, 409 another active home/ownership conflict.
   Only mode 3 is supported (other modes: 422); malformed/non-allowed origins: 400.
-- `GET /api/v1/profiles/{profile_nanoid}/links`: `{ "items": [...] }`, current owner only,
-  including unlinked ledger entries.
-- `DELETE /api/v1/profiles/{profile_nanoid}/links/{link_id}`: 204, also for an already-unlinked
-  ID. An old ID never targets a newly registered home. Failed DB work never returns 204.
+- `GET`, `PATCH` and `DELETE` of `/api/v1/profiles/{profile_nanoid}/links[/{link_id}]` are the link
+  management API of U5 (see "Link management" below). `POST` and `trust_mode` were removed by U1.
+  An old ID never targets a newly registered home. Failed DB work never returns 204.
 
 `POST_RELAY_ALLOWED_ORIGINS` is a JSON string array, e.g.
 `["https://home.example","https://other.example:8443"]`. Unset/[] denies registration;
@@ -308,3 +307,56 @@ Case 40 also uses test-mode-only stop points of the accept path (`application/..
 and after an accept failure before the lease is released. With them case 40 kills and restarts the
 process (S5k), lets a newer processing win after the lease ran out while the old failure arrives late
 (S4b) and holds a Hydra answer in flight while the same submission is sent again (S8).
+
+## Link management (U5 `link-management-server`)
+
+Authentication is the existing JWT; the `X-Organization-Id` header is **not** used. The caller's
+role is read from the committed membership inside the transaction (the U1 helper: Account gate →
+Profile gate → relationship gate → `FOR SHARE` on the active membership), so a demotion,
+deactivation or removal racing a PATCH/DELETE is serialized with it: either the operation commits
+before the change, or it answers 403 and writes nothing. Errors are `application/problem+json`
+with a `code`; retryable failures (lock/statement timeout, serialization) are `503
+temporarily_unavailable` with `Retry-After: 1`.
+
+| Request | Who | Answers |
+| --- | --- | --- |
+| `GET /api/v1/profiles/{id}/links` | personal owner; active members of the organization | 200 `{viewer:{can_manage,org_role}, collection:null\|{link_id,origin}, items:[...]}`; 403 `not_permitted`; 404 `not_found`; 503 |
+| `PATCH .../links/{link_id}` `{"receive_private": bool}` (unknown fields: 400 `invalid_request`) | personal owner; organization Owner/Admin | 200 with the row (same value: 200, nothing written); 403; 404; 409 `link_already_unlinked`; 422 `private_not_requested`; 503 |
+| `DELETE .../links/{link_id}` | personal owner; organization Owner/Admin | 204 (this request unlinked it); 403; 404; 409 `link_already_unlinked` (was an idempotent 204 in L1); 503 |
+
+- **Items.** `status` is `active`, `stopped` (`unlink_reason='operator'`, reserved and read only:
+  nothing writes it yet) or `unlinked` (`owner`, `account_deactivated`). One function
+  (`kernel::link_management::is_listed`) decides which rows are listed; until the object proxy
+  exists every row stays. `service_name`/`official`/`connect_url`/`private_requested` are the
+  snapshot of the last consent; the list never calls Hydra. `relink_available` is true only for
+  an unlinked (not stopped) row, for a viewer who can manage, when the Profile has no active link of
+  the same client (by origin when `client_id` is null).
+- **Private setting.** `receive_private` is the link's own setting; PATCH changes only it (token,
+  `grant_id` and Hydra are untouched, the peer is not told). Turning it on needs `private_requested`
+  and `perm_receive`, otherwise 422. Turning it off cancels unsent private and unclassified bodies of
+  that link in the same transaction (U1's `LinkPrivateSetting`); turning it on again does not
+  restore them. One `link_private_changed` audit per real change.
+- **Unlink.** One `link_unlinked` audit, `generation + 1`, unsent bodies cancelled, the row,
+  `client_id` and origin stay. The collection is never handed to another link (`collection` is
+  `null`, the outbox is empty). A non-active row answers 409 and nothing is written.
+- **Hydra revocation (spec 2.5).** Only the unlink that takes the active links of the link's
+  `(grant_subject, client_id)` from one to zero decides to revoke. The decision is made in the
+  unlink transaction under a `pg_advisory_xact_lock` of the pair, so two concurrent last unlinks of
+  different Profiles give exactly one decision. After the commit (outside any business transaction,
+  at most 10 s) the use case checks once more that the pair still has no active link and then calls
+  `DELETE /admin/oauth2/auth/sessions/consent?subject=&client=`. A Hydra failure is logged and the
+  answer stays 204. Residual window: a re-link that commits **and** is exchanged for tokens between
+  that last check and the arrival of the Hydra request would be revoked too; U1's consent flow
+  would have to cooperate (a consent-scoped revocation) to close it. Not shown to the UI.
+
+### Tests (U5)
+
+`driver ... post_relay::tests::link_management` (`lm02`–`lm07`: permission table with write counts,
+role races through test-only stop points, unlink once and concurrently, private setting with the
+real relay, revocation decision, status and `relink_available` table) and `server ...
+home_link_management*` (HTTP matrix, revocation call counts, ordered "unlink commit → re-link →
+revocation processing" and its reverse, Hydra failure, 503 mapping) run in the Home links
+lifecycle DB job. The stop points are `cfg(test)` (driver) and `cfg(any(test, feature =
+"test-mode"))` (`application::service::link_management::test_hooks`); production builds contain
+none. `server/tests/e2e_post_relay/link_consent.rs` cases 44–45 run the last-unlink revocation and
+the later grant against the real Hydra (`bash e2e/post-relay/run.sh`, `T1_FILTER=case4`).
