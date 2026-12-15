@@ -241,29 +241,41 @@ async fn prior_of(
     submission_id: &str,
     body_digest: &str,
 ) -> error_stack::Result<Prior, KernelError> {
-    let attempt = attempt_by_digest(c, digest).await?;
-    let submission = sqlx::query(
-        "SELECT subject, body_digest, result, profile_name, attempt_id FROM link_consent_submissions \
-         WHERE challenge_digest = $1 AND submission_id = $2",
+    // The attempt and the submission are read by ONE statement, i.e. from one snapshot: a commit that
+    // lands between two separate reads would show a committed submission without its attempt.
+    #[cfg(test)]
+    stop::at(digest, "prior_between").await;
+    let row = sqlx::query(
+        "SELECT a.*, s.subject AS s_subject, s.body_digest AS s_body_digest, s.result AS s_result, \
+                s.profile_name AS s_profile_name, (s.submission_id IS NOT NULL) AS s_present \
+           FROM (SELECT 1) one \
+           LEFT JOIN link_consent_attempts a ON a.challenge_digest = $1 \
+           LEFT JOIN link_consent_submissions s ON s.challenge_digest = $1 AND s.submission_id = $2",
     )
     .bind(digest)
     .bind(submission_id)
-    .fetch_optional(&mut **c)
+    .fetch_one(&mut **c)
     .await
     .convert_error()?;
-    let recorded_subject = match (&attempt, &submission) {
+    let attempt = if row.get::<Option<String>, _>("id").is_some() {
+        Some(attempt_from_row(&row)?)
+    } else {
+        None
+    };
+    let submission = row.get::<bool, _>("s_present").then_some(&row);
+    let recorded_subject = match (&attempt, submission) {
         (Some(a), _) => Some(a.subject.clone()),
-        (None, Some(s)) => Some(s.get::<String, _>("subject")),
+        (None, Some(s)) => Some(s.get::<String, _>("s_subject")),
         (None, None) => None,
     };
     if recorded_subject.is_some_and(|s| s != session_subject) {
         return Ok(Prior::SubjectMismatch);
     }
     if let Some(s) = submission {
-        if s.get::<String, _>("body_digest") != body_digest {
+        if s.get::<String, _>("s_body_digest") != body_digest {
             return Ok(Prior::BodyMismatch);
         }
-        let result: String = s.get("result");
+        let result: String = s.get("s_result");
         if result == "committed" {
             let attempt = attempt.ok_or_else(|| {
                 Report::new(KernelError::Internal)
@@ -275,7 +287,7 @@ async fn prior_of(
             .ok_or_else(|| Report::new(KernelError::Internal).attach_printable("bad result"))?;
         return Ok(Prior::Recorded(RecordedResult {
             kind,
-            profile_name: s.get("profile_name"),
+            profile_name: s.get("s_profile_name"),
         }));
     }
     Ok(match attempt {

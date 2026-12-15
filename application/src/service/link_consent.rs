@@ -803,6 +803,8 @@ pub trait LinkConsentUseCase:
                 return stored_answer(&attempt);
             }
             let id = attempt.id.clone();
+            #[cfg(feature = "test-mode")]
+            test_stop("after_commit_before_accept").await;
             let lease = {
                 let id = id.clone();
                 this.read(move |c, w| {
@@ -882,6 +884,8 @@ pub trait LinkConsentUseCase:
                             })
                         })
                         .await?;
+                    #[cfg(feature = "test-mode")]
+                    test_stop("after_verifier_stored").await;
                     stored_answer(&stored)
                 }
                 // Only Hydra's `request_unauthorized` (the challenge is expired or already handled)
@@ -897,6 +901,8 @@ pub trait LinkConsentUseCase:
                 }
                 Err(e) => {
                     tracing::error!("Failed to accept a committed link consent: {e}");
+                    #[cfg(feature = "test-mode")]
+                    test_stop("before_release_after_failure").await;
                     release(this.clone(), id, lease_owner).await;
                     Err(LinkConsentError::Login(LoginConsentError::Upstream(e)))
                 }
@@ -915,6 +921,29 @@ impl<T> LinkConsentUseCase for T where
         + Clone
         + 'static
 {
+}
+
+/// Test-mode only (never in a production build): a one-shot stop point in the accept path. The test
+/// arms it by creating `<point>.arm` in the directory named by `EMUMET_TEST_LINK_CONSENT_STOPS`; the
+/// process then writes `<point>.reached` and waits (at most 120 s) for `<point>.go`. The test may also
+/// kill the process while it waits.
+#[cfg(feature = "test-mode")]
+async fn test_stop(point: &str) {
+    let Some(dir) = std::env::var_os("EMUMET_TEST_LINK_CONSENT_STOPS") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    if std::fs::remove_file(dir.join(format!("{point}.arm"))).is_err() {
+        return;
+    }
+    let _ = std::fs::write(dir.join(format!("{point}.reached")), b"");
+    let go = dir.join(format!("{point}.go"));
+    for _ in 0..2400 {
+        if go.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
 }
 
 /// A continuation URL the user agent can follow: an absolute http(s) URL with a host.

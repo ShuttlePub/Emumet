@@ -268,13 +268,28 @@ the consent flow (`GET /oauth2/consent` for a request whose scope contains `emum
 
 ### Migration and rehearsal of `20261215000001`
 
-Read-only checks to run on every environment before and after deploying:
-[`link-consent-migration-precheck.sql`](link-consent-migration-precheck.sql) (link and body counts, rows that
-would violate the new CHECKs, current `post_relay_counters.cancelled`) and
-[`link-consent-migration-postcheck.sql`](link-consent-migration-postcheck.sql) (classification counts of the
-remaining bodies, migrated link permissions, bodies cancelled = counter after - before). The precheck is
-executed against the pre-migration schema by the A1 migration test. Real-environment numbers are not part of
-the repository: record them in the release notes of the deployment.
+Release procedure for every environment (LC-01; the acceptance for existing rows is a release-time
+comparison, decided by the lead for this scope - real-environment numbers are not part of the repository):
+
+1. BEFORE deploying: `psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f docs/link-consent-migration-precheck.sql`
+   ([`link-consent-migration-precheck.sql`](link-consent-migration-precheck.sql)). It only SELECTs and creates
+   one function in `pg_temp` (so it cannot run in a READ ONLY transaction). The function is the
+   migration's own classifier (a test compares the two texts). Keep the output.
+2. Deploy (the migration runs).
+3. Right AFTER, before new consents or relay traffic: the same with
+   [`link-consent-migration-postcheck.sql`](link-consent-migration-postcheck.sql). Keep the output.
+4. Pass criteria (every one must hold; otherwise stop and report):
+   - precheck `links/other_trust_mode` = 0 and `links/unlink_reason_violations` = 0;
+   - `links/total` equal before and after; postcheck `links/migrated_rows_with_the_three_permissions_and_private_off`
+     = precheck `links/trust_mode_3`;
+   - `bodies/other/*` (public, private, unclassified) equal before and after;
+   - `bodies/active_link_current_generation/public` equal before and after;
+   - postcheck `bodies/active_link_current_generation/private` = 0 and `.../unclassified` = 0;
+   - postcheck `misc/counter_cancelled` - precheck `misc/counter_cancelled` = precheck
+     `bodies/active_link_current_generation/private` + `.../unclassified`.
+
+The A1 migration test runs both files against a populated old-schema database and asserts these
+criteria (and prints both tables as `[LC-01]` lines).
 
 ### Tests against the real Ory stack
 
@@ -286,3 +301,10 @@ exchanges but carries the old `grant_id`), an organization granter change, and t
 real deliveries. The driver test `a_membership_change_racing_the_commit_is_serialized_either_way` uses
 test-only stop points inside the commit (`driver::...::link_consent::stop`, compiled into the driver test
 build only).
+
+Case 40 also uses test-mode-only stop points of the accept path (`application/.../link_consent.rs`
+`test_stop`, compiled only with the `test-mode` feature; armed by files in the directory named by
+`EMUMET_TEST_LINK_CONSENT_STOPS`): after the commit before the accept, after the verifier was stored,
+and after an accept failure before the lease is released. With them case 40 kills and restarts the
+process (S5k), lets a newer processing win after the lease ran out while the old failure arrives late
+(S4b) and holds a Hydra answer in flight while the same submission is sent again (S8).

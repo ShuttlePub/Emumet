@@ -1309,13 +1309,39 @@ async fn seed_old(
     t.commit().await.unwrap();
 }
 
+type CheckRow = (String, String, String, i64);
+
+/// Runs a documented check file (one connection: it may create a pg_temp function).
+async fn run_check(d: &IsolatedDatabase, sql: &str) -> Vec<CheckRow> {
+    use sqlx::{Executor, Row};
+    let mut c = d.pool.acquire().await.unwrap();
+    let rows = (&mut *c).fetch_all(sql).await.unwrap();
+    rows.iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+        .collect()
+}
+
+fn value(rows: &[CheckRow], section: &str, k1: &str, k2: &str) -> i64 {
+    rows.iter()
+        .find(|r| r.0 == section && r.1 == k1 && r.2 == k2)
+        .unwrap_or_else(|| panic!("no row {section}/{k1}/{k2}"))
+        .3
+}
+
+fn render(rows: &[CheckRow]) -> String {
+    rows.iter()
+        .map(|r| format!("  {:<7} {:<56} {:<13} {}", r.0, r.1, r.2, r.3))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[tokio::test]
 #[test_with::env(DATABASE_URL)]
 async fn a1_old_links_migrate_with_private_off_and_unsent_private_bodies_are_cancelled() {
     let d = IsolatedDatabase::create_before_migration(MIGRATION).await;
     let db = &d.database;
-    let (_, ps) = fixture(db, 2, true).await;
-    let (kept, unlinked) = (&ps[0], &ps[1]);
+    let (_, ps) = fixture(db, 3, true).await;
+    let (kept, unlinked, retired) = (&ps[0], &ps[1], &ps[2]);
     let now = clock();
     // The second Profile's link is already unlinked (a migrated, unlinked row keeps its history).
     sqlx::query("UPDATE profile_links SET state='unlinked', unlinked_at=now(), unlink_reason='owner', generation=generation+1 WHERE profile_id=$1")
@@ -1323,7 +1349,7 @@ async fn a1_old_links_migrate_with_private_off_and_unsent_private_bodies_are_can
         .execute(&d.pool)
         .await
         .unwrap();
-    assert_eq!(number(&d, "SELECT count(*) FROM profile_links").await, 2);
+    assert_eq!(number(&d, "SELECT count(*) FROM profile_links").await, 3);
     let trust_before: Vec<i16> = sqlx::query_scalar("SELECT trust_mode FROM profile_links")
         .fetch_all(&d.pool)
         .await
@@ -1390,6 +1416,53 @@ async fn a1_old_links_migrate_with_private_off_and_unsent_private_bodies_are_can
     )
     .await;
     seed_old_body(&d, kept, "no-raw-body", "<no raw_body>", now).await;
+    // Bodies of a link that is no longer active at their generation (scope "other" in the checks):
+    // the migration keeps them as they are.
+    seed_old_body(
+        &d,
+        retired,
+        "o-public",
+        r#"{"type":"Create","to":["as:Public"]}"#,
+        now,
+    )
+    .await;
+    seed_old_body(
+        &d,
+        retired,
+        "o-dm",
+        r#"{"type":"Create","to":["https://a.example/u/bob"]}"#,
+        now,
+    )
+    .await;
+    seed_old_body(&d, retired, "o-garbage", "<unparseable>", now).await;
+    // The link is retired the way an unlink does it (state, generation, logical release of its usage);
+    // the bodies stay until a purge removes them.
+    let (retired_link, retired_generation, retired_owner): (String, i64, i64) = sqlx::query_as(
+        "SELECT id, generation, owner_account_id FROM profile_links WHERE profile_id = $1",
+    )
+    .bind(retired.id().as_ref())
+    .fetch_one(&d.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE profile_links SET state='unlinked', unlinked_at=now(), unlink_reason='owner', generation=generation+1 WHERE id=$1")
+        .bind(&retired_link)
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    {
+        let mut t = db.get_transaction().await.unwrap();
+        let home = PostgresHomeLinkStore;
+        home.lock_accounts(t.connection(), &[AccountId::new(retired_owner)])
+            .await
+            .unwrap();
+        home.lock_profiles(t.connection(), &[retired.id().clone()])
+            .await
+            .unwrap();
+        super::super::maintenance::cancel(t.connection(), &retired_link, retired_generation)
+            .await
+            .unwrap();
+        t.commit().await.unwrap();
+    }
     // Quarantined (dead-lettered, waiting for a manual redelivery).
     seed_old_quarantined(
         &d,
@@ -1410,25 +1483,44 @@ async fn a1_old_links_migrate_with_private_off_and_unsent_private_bodies_are_can
     .await;
     assert_eq!(
         number(&d, "SELECT count(*) FROM post_relay_bodies").await,
-        12
+        15
     );
     consistent(db, now).await;
 
-    // The documented read-only pre-migration check works on the old schema and counts what is there.
-    let pre: (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(&format!(
-        "SELECT * FROM ({}) t",
-        include_str!("../../../../../../docs/link-consent-migration-precheck.sql")
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("--"))
-            .collect::<Vec<_>>()
-            .join("\n")
-            .trim_end_matches(';')
-    ))
-    .fetch_one(&d.pool)
-    .await
-    .unwrap();
-    // links total / active / unlinked / trust_mode 3 / other / reason violations / bodies / bodies of active links / jobs / dead letters / counter
-    assert_eq!(pre, (2, 1, 1, 2, 0, 0, 12, 12, 9, 3, pre.10));
+    // The documented pre-migration check (LC-01) runs on the old schema; it classifies with the
+    // migration's own classifier.
+    let pre = run_check(
+        &d,
+        include_str!("../../../../../../docs/link-consent-migration-precheck.sql"),
+    )
+    .await;
+    eprintln!("[LC-01] precheck (old schema):\n{}", render(&pre));
+    let bodies = |rows: &[CheckRow], scope: &str, class: &str| value(rows, "bodies", scope, class);
+    assert_eq!(value(&pre, "links", "total", ""), 3);
+    assert_eq!(value(&pre, "links", "active", ""), 1);
+    assert_eq!(value(&pre, "links", "unlinked", ""), 2);
+    assert_eq!(value(&pre, "links", "trust_mode_3", ""), 3);
+    assert_eq!(value(&pre, "links", "other_trust_mode", ""), 0);
+    assert_eq!(value(&pre, "links", "unlink_reason_violations", ""), 0);
+    let active = "active_link_current_generation";
+    assert_eq!(
+        [
+            bodies(&pre, active, "public"),
+            bodies(&pre, active, "private"),
+            bodies(&pre, active, "unclassified")
+        ],
+        [3, 6, 3]
+    );
+    assert_eq!(
+        [
+            bodies(&pre, "other", "public"),
+            bodies(&pre, "other", "private"),
+            bodies(&pre, "other", "unclassified")
+        ],
+        [1, 1, 1]
+    );
+    assert_eq!(value(&pre, "misc", "jobs", ""), 12);
+    assert_eq!(value(&pre, "misc", "dead_letters", ""), 3);
 
     d.apply_reset().await;
 
@@ -1440,7 +1532,7 @@ async fn a1_old_links_migrate_with_private_off_and_unsent_private_bodies_are_can
     .fetch_all(&d.pool)
     .await
     .unwrap();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 3);
     for (_, sign, receive, collection, private, requested, client_id, _) in &rows {
         assert!(*sign && *receive && *collection);
         assert!(!*private && !*requested);
@@ -1453,6 +1545,58 @@ async fn a1_old_links_migrate_with_private_off_and_unsent_private_bodies_are_can
     let column: i64 = number(&d, "SELECT count(*) FROM information_schema.columns WHERE table_name='profile_links' AND column_name='trust_mode'").await;
     assert_eq!(column, 0);
 
+    // The documented post-migration check and its comparison with the precheck (LC-01 pass criteria).
+    let post = run_check(
+        &d,
+        include_str!("../../../../../../docs/link-consent-migration-postcheck.sql"),
+    )
+    .await;
+    eprintln!("[LC-01] postcheck (migrated schema):\n{}", render(&post));
+    for class in ["public", "private", "unclassified"] {
+        assert_eq!(
+            bodies(&post, "other", class),
+            bodies(&pre, "other", class),
+            "bodies outside active links are untouched: {class}"
+        );
+    }
+    assert_eq!(
+        bodies(&post, active, "public"),
+        bodies(&pre, active, "public"),
+        "public bodies are kept"
+    );
+    assert_eq!(
+        bodies(&post, active, "private"),
+        0,
+        "unsent private bodies of active links are cancelled"
+    );
+    assert_eq!(
+        bodies(&post, active, "unclassified"),
+        0,
+        "unclassified bodies of active links are cancelled"
+    );
+    let cancelled = bodies(&pre, active, "private") + bodies(&pre, active, "unclassified");
+    assert_eq!(
+        value(&post, "misc", "counter_cancelled", "")
+            - value(&pre, "misc", "counter_cancelled", ""),
+        cancelled,
+        "the cancelled counter grows by the cancelled bodies"
+    );
+    assert_eq!(
+        value(&post, "links", "total", ""),
+        value(&pre, "links", "total", "")
+    );
+    assert_eq!(
+        value(
+            &post,
+            "links",
+            "migrated_rows_with_the_three_permissions_and_private_off",
+            ""
+        ),
+        value(&pre, "links", "trust_mode_3", "")
+    );
+    assert_eq!(value(&post, "misc", "jobs", ""), 5);
+    assert_eq!(value(&post, "misc", "dead_letters", ""), 1);
+
     // The unsent private / unclassified bodies are gone and the accounting is consistent.
     let remaining: Vec<String> =
         sqlx::query_scalar("SELECT receipt FROM post_relay_bodies ORDER BY receipt")
@@ -1461,14 +1605,27 @@ async fn a1_old_links_migrate_with_private_off_and_unsent_private_bodies_are_can
             .unwrap();
     // Only an activity with its own Public address survives; no-addressing, control, embedded-only
     // and unreadable bodies are private or unclassified and were cancelled, quarantined ones too.
-    assert_eq!(remaining, ["public", "public-cc", "q-public"]);
+    assert_eq!(
+        remaining,
+        [
+            "o-dm",
+            "o-garbage",
+            "o-public",
+            "public",
+            "public-cc",
+            "q-public"
+        ]
+    );
     let classes: Vec<(String, Option<bool>)> =
         sqlx::query_as("SELECT receipt, audience_private FROM post_relay_bodies ORDER BY receipt")
             .fetch_all(&d.pool)
             .await
             .unwrap();
-    assert!(classes.iter().all(|(_, c)| *c == Some(false)));
-    assert_eq!(number(&d, "SELECT count(*) FROM post_relay_jobs").await, 2);
+    assert!(classes
+        .iter()
+        .filter(|(r, _)| !r.starts_with("o-"))
+        .all(|(_, c)| *c == Some(false)));
+    assert_eq!(number(&d, "SELECT count(*) FROM post_relay_jobs").await, 5);
     assert_eq!(
         number(&d, "SELECT count(*) FROM post_relay_dead_letters").await,
         1
@@ -1712,4 +1869,64 @@ async fn a_membership_change_racing_the_commit_is_serialized_either_way() {
             assert_eq!(audits(&d).await, 1);
         }
     }
+}
+
+/// The read-only look-up (`prior`) sees the attempt and the submission of one moment: a commit that
+/// lands between its two reads must not turn into an internal error.
+#[tokio::test]
+#[test_with::env(DATABASE_URL)]
+async fn the_read_only_lookup_is_one_snapshot_when_a_commit_lands_in_the_middle() {
+    let d = std::sync::Arc::new(IsolatedDatabase::create().await);
+    let (_, p) = person(&d, "subject-1").await;
+    let a = client("client-a", HOST_A, false);
+    let (shown, _) = choice(&d, "subject-1", &a, &p).await.unwrap();
+    let req = request(
+        "subject-1",
+        &a,
+        &p,
+        &shown.state,
+        false,
+        "ch-prior",
+        "sub-prior",
+    );
+    let (reached, proceed) =
+        super::super::super::link_consent::stop::arm(&req.challenge_digest, "prior_between");
+    let reader = {
+        let d = d.clone();
+        let req = req.clone();
+        tokio::spawn(async move {
+            let mut c = d.database.connection().await.unwrap();
+            PostgresLinkConsentStore
+                .prior(
+                    &mut c,
+                    &req.challenge_digest,
+                    &req.subject,
+                    &req.submission_id,
+                    &req.body_digest,
+                )
+                .await
+        })
+    };
+    reached.notified().await;
+    committed(run_commit(&d, &req).await);
+    proceed.notify_one();
+    let seen = reader.await.unwrap();
+    assert!(seen.is_ok(), "{seen:?}");
+}
+
+/// LC-01: the classifier in the documented precheck is the migration's own function, character for
+/// character, so the precheck counts exactly what the migration will classify.
+#[test]
+fn the_precheck_classifier_is_the_migrations_classifier() {
+    fn classifier(sql: &str) -> &str {
+        let start = sql
+            .find("CREATE FUNCTION pg_temp.classify_relay_audience")
+            .expect("classifier present");
+        let end = start + sql[start..].find("END $$;").expect("classifier end") + "END $$;".len();
+        &sql[start..end]
+    }
+    let migration = include_str!("../../../../../../migrations/20261215000001_link_consent.sql");
+    let precheck = include_str!("../../../../../../docs/link-consent-migration-precheck.sql");
+    assert_eq!(classifier(migration), classifier(precheck));
+    assert!(classifier(migration).len() > 500);
 }

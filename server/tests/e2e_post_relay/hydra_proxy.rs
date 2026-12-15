@@ -19,6 +19,8 @@ pub enum Fault {
     DropResponse,
     /// Hydra accepts, the answer arrives only after the delay (a late answer).
     Delay(Duration),
+    /// Hydra accepts, the answer is held until `release()` (a response in flight).
+    HoldResponse,
 }
 
 pub struct HydraProxy {
@@ -27,6 +29,7 @@ pub struct HydraProxy {
     /// Accept PUTs that reached the proxy / that were forwarded to Hydra.
     pub accepts_seen: AtomicUsize,
     pub accepts_forwarded: AtomicUsize,
+    held: tokio::sync::Notify,
 }
 
 impl HydraProxy {
@@ -38,6 +41,7 @@ impl HydraProxy {
             mode: Mutex::new(Fault::Pass),
             accepts_seen: AtomicUsize::new(0),
             accepts_forwarded: AtomicUsize::new(0),
+            held: tokio::sync::Notify::new(),
         });
         let app = Router::new().fallback(handle).with_state(proxy.clone());
         tokio::spawn(async move {
@@ -48,6 +52,11 @@ impl HydraProxy {
 
     pub fn set(&self, fault: Fault) {
         *self.mode.lock().unwrap() = fault;
+    }
+
+    /// Lets the held answer of `Fault::HoldResponse` go (a permit is kept if none waits yet).
+    pub fn release(&self) {
+        self.held.notify_one();
     }
 
     pub fn seen(&self) -> usize {
@@ -116,6 +125,12 @@ async fn handle(State(proxy): State<Arc<HydraProxy>>, request: Request<Body>) ->
                 .status(StatusCode::BAD_GATEWAY)
                 .body(Body::empty())
                 .unwrap()
+        }
+        Fault::HoldResponse => {
+            proxy.accepts_forwarded.fetch_add(1, Ordering::SeqCst);
+            let response = forward(request).await;
+            proxy.held.notified().await;
+            response
         }
         Fault::Delay(delay) => {
             proxy.accepts_forwarded.fetch_add(1, Ordering::SeqCst);

@@ -102,6 +102,62 @@ impl Drop for RestartHydra {
     }
 }
 
+/// link, issued grant and generation of one client: these never change once committed.
+async fn identity(w: &World, client_id: &str) -> String {
+    text(
+        w,
+        "SELECT concat_ws('|', a.link_id, a.new_grant_id, l.grant_id, l.grant_seq::text) \
+           FROM link_consent_attempts a JOIN profile_links l ON l.id = a.link_id WHERE a.client_id = $1",
+        client_id,
+    )
+    .await
+}
+
+/// The identity plus the stored state and verifier of the attempt.
+async fn stored(w: &World, client_id: &str) -> String {
+    let rest = text(
+        w,
+        "SELECT concat_ws('|', state, coalesce(redirect_to, '')) FROM link_consent_attempts WHERE client_id = $1",
+        client_id,
+    )
+    .await;
+    format!("{}|{rest}", identity(w, client_id).await)
+}
+
+async fn wait_for(path: &std::path::Path) {
+    let started = Instant::now();
+    while !path.exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "stop point never reached: {path:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A POST that is answered in the background; `None` when no HTTP answer ever arrives.
+fn spawn_post(
+    emumet: &str,
+    cookie: String,
+    body: Value,
+) -> tokio::task::JoinHandle<Option<(u16, Value)>> {
+    let url = format!("{emumet}/oauth2/consent/link");
+    tokio::spawn(async move {
+        let response = reqwest::Client::builder()
+            .timeout(Duration::from_secs(90))
+            .build()
+            .unwrap()
+            .post(url)
+            .header("cookie", cookie)
+            .json(&body)
+            .send()
+            .await
+            .ok()?;
+        let status = response.status().as_u16();
+        Some((status, response.json().await.unwrap_or_default()))
+    })
+}
+
 /// LC-05 / LC-07: stops at the commit and at the accept, with the real Hydra behind the proxy.
 /// Every scenario records (links, audits, committed, verified attempts) and the accept PUTs that
 /// reached the proxy and Hydra; the business change happens once per challenge.
@@ -470,6 +526,228 @@ async fn case40_fault_injection_at_the_commit_and_accept_stops_with_the_real_hyd
         &proxy,
     );
     assert_eq!(t, (0, 0, 0, 0));
+
+    // ---- Stop-point instance: a third Emumet on the same database whose accept path stops at the
+    // test-mode stop points (EMUMET_TEST_LINK_CONSENT_STOPS) --------------------------------------
+    let stops = super::emumet::working_dir();
+    let stops_dir = stops.path().to_path_buf();
+    let arm = |point: &str| std::fs::write(stops_dir.join(format!("{point}.arm")), b"").unwrap();
+    let go = |point: &str| std::fs::write(stops_dir.join(format!("{point}.go")), b"").unwrap();
+    let reached = |point: &str| stops_dir.join(format!("{point}.reached"));
+    let mut stop_config = config.clone().env(
+        "EMUMET_TEST_LINK_CONSENT_STOPS",
+        stops_dir.to_str().unwrap(),
+    );
+    stop_config.worker_id = 3;
+    let mut stopper = Emumet::start(&stop_config).await;
+    let stopper_port: u16 = stopper.address.rsplit(':').next().unwrap().parse().unwrap();
+    let stopper_url = stopper.base.clone();
+
+    // ---- S4b: the old processing fails only after its lease ran out and a newer one succeeded ---
+    {
+        let mut flow = LinkFlow::start(&user.email, &home(8)).await;
+        let (_, screen) = flow.get(&stopper_url).await;
+        let choice = LinkFlow::choice(&screen, &profile).unwrap();
+        let selection = flow.selection(&choice, "t1-s4b-0001", true);
+        let (seen0, forwarded0) = (proxy.seen(), proxy.forwarded());
+        proxy.set(Fault::DropResponse);
+        arm("before_release_after_failure");
+        let old = spawn_post(&stopper_url, flow.cookie(), selection.clone());
+        wait_for(&reached("before_release_after_failure")).await;
+        proxy.set(Fault::Pass);
+        let t = tally(&w, &flow.client_id).await;
+        assert_eq!(t, (1, 1, 1, 0), "the old processing failed, nothing stored");
+        // Its lease is still held: the same submission is told to wait.
+        let (status, body) = flow.post(&stopper_url, &selection).await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (409, Some("consent_in_progress")),
+            "{body}"
+        );
+        let mut newer = (0, json!(null));
+        for _ in 0..90 {
+            newer = flow.post(&stopper_url, &selection).await;
+            if newer.0 != 409 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert_eq!(newer.0, 200, "after the lease ran out: {}", newer.1);
+        let before = stored(&w, &flow.client_id).await;
+        let t = tally(&w, &flow.client_id).await;
+        record("S4b newer processing succeeded", newer.0, t, &proxy);
+        assert_eq!(t, (1, 1, 0, 1));
+        go("before_release_after_failure");
+        let (old_status, _) = old.await.unwrap().expect("the old request is answered");
+        let t = tally(&w, &flow.client_id).await;
+        record("S4b old failure arrived late", old_status, t, &proxy);
+        assert!(old_status >= 500, "{old_status}");
+        assert_eq!(
+            stored(&w, &flow.client_id).await,
+            before,
+            "verified, redirect_to, grant and link are unchanged by the late failure"
+        );
+        assert_eq!(t, (1, 1, 0, 1));
+        assert_eq!(
+            (proxy.seen() - seen0, proxy.forwarded() - forwarded0),
+            (2, 2),
+            "the old accept and the newer accept"
+        );
+        let (status, again) = flow.post(&stopper_url, &selection).await;
+        assert_eq!((status, &again), (200, &newer.1), "the stored answer");
+        let tokens = flow.finish(newer.1["redirect_to"].as_str().unwrap()).await;
+        assert_eq!(
+            tokens.grant_id(),
+            text(
+                &w,
+                "SELECT grant_id FROM profile_links WHERE client_id = $1",
+                &flow.client_id
+            )
+            .await
+        );
+    }
+
+    // ---- S5k: the process dies after the commit / after the verifier was stored, before the HTTP
+    // answer; the restarted process answers the same submission and the resume the same way -----
+    for (n, point) in [
+        (9u8, "after_commit_before_accept"),
+        (10, "after_verifier_stored"),
+    ] {
+        let mut flow = LinkFlow::start(&user.email, &home(n)).await;
+        let (_, screen) = flow.get(&stopper_url).await;
+        let choice = LinkFlow::choice(&screen, &profile).unwrap();
+        let selection = flow.selection(&choice, &format!("t1-s5k-{n}"), true);
+        proxy.set(Fault::Pass);
+        let (seen0, forwarded0) = (proxy.seen(), proxy.forwarded());
+        arm(point);
+        let first = spawn_post(&stopper_url, flow.cookie(), selection.clone());
+        wait_for(&reached(point)).await;
+        let t = tally(&w, &flow.client_id).await;
+        let stored_before = stored(&w, &flow.client_id).await;
+        let identity_before = identity(&w, &flow.client_id).await;
+        if point == "after_commit_before_accept" {
+            assert_eq!(t, (1, 1, 1, 0), "committed, no accept yet");
+            assert_eq!(proxy.seen() - seen0, 0);
+        } else {
+            assert_eq!(t, (1, 1, 0, 1), "the verifier is stored");
+            assert_eq!(
+                (proxy.seen() - seen0, proxy.forwarded() - forwarded0),
+                (1, 1)
+            );
+        }
+        stopper.kill().await;
+        assert!(
+            first.await.unwrap().is_none(),
+            "the killed process sent no HTTP answer"
+        );
+        let mut restarted = stop_config.clone();
+        restarted.port = Some(stopper_port);
+        stopper = Emumet::start(&restarted).await;
+        let (status, answer) = flow.post(&stopper_url, &selection).await;
+        assert_eq!(status, 200, "{point}: {answer}");
+        let t = tally(&w, &flow.client_id).await;
+        record(
+            &format!("S5k {point}: kill, restart, resend"),
+            status,
+            t,
+            &proxy,
+        );
+        assert_eq!(t, (1, 1, 0, 1), "one business change");
+        assert_eq!(
+            identity(&w, &flow.client_id).await,
+            identity_before,
+            "link, grant_id and grant_seq are the committed ones"
+        );
+        assert_eq!(
+            (proxy.seen() - seen0, proxy.forwarded() - forwarded0),
+            (1, 1),
+            "Hydra is asked to accept exactly once"
+        );
+        if point == "after_verifier_stored" {
+            assert_eq!(
+                stored(&w, &flow.client_id).await,
+                stored_before,
+                "the stored verifier is what the restarted process returns"
+            );
+        }
+        let stored_redirect: String = text(
+            &w,
+            "SELECT redirect_to FROM link_consent_attempts WHERE client_id = $1",
+            &flow.client_id,
+        )
+        .await;
+        assert_eq!(answer["redirect_to"], stored_redirect);
+        let (_, view) = flow.get(&stopper_url).await;
+        assert_eq!(view["type"], "link_consent_committed");
+        let (status, resumed) = flow
+            .post(
+                &stopper_url,
+                &json!({"consent_challenge": flow.challenge, "resume_token": view["resume_token"]}),
+            )
+            .await;
+        assert_eq!((status, &resumed), (200, &answer), "resume");
+        let (status, again) = flow.post(&stopper_url, &selection).await;
+        assert_eq!((status, &again), (200, &answer), "resend");
+        assert_eq!(
+            (proxy.seen() - seen0, proxy.forwarded() - forwarded0),
+            (1, 1)
+        );
+        let tokens = flow.finish(answer["redirect_to"].as_str().unwrap()).await;
+        assert_eq!(
+            tokens.grant_id(),
+            text(
+                &w,
+                "SELECT grant_id FROM profile_links WHERE client_id = $1",
+                &flow.client_id
+            )
+            .await
+        );
+    }
+
+    // ---- S8: the same submission twice at once, the first answer held in flight ---------------
+    {
+        let mut flow = LinkFlow::start(&user.email, &home(11)).await;
+        let (_, screen) = flow.get(&stopper_url).await;
+        let choice = LinkFlow::choice(&screen, &profile).unwrap();
+        let selection = flow.selection(&choice, "t1-s8-0001", true);
+        let (seen0, forwarded0) = (proxy.seen(), proxy.forwarded());
+        proxy.set(Fault::HoldResponse);
+        let first = spawn_post(&stopper_url, flow.cookie(), selection.clone());
+        let started = Instant::now();
+        while proxy.forwarded() - forwarded0 < 1 {
+            assert!(started.elapsed() < Duration::from_secs(30), "no accept");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let (status, body) = flow.post(&stopper_url, &selection).await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (409, Some("consent_in_progress")),
+            "{body}"
+        );
+        let t = tally(&w, &flow.client_id).await;
+        record("S8 concurrent second submission", status, t, &proxy);
+        assert_eq!(t, (1, 1, 1, 0));
+        assert_eq!(
+            (proxy.seen() - seen0, proxy.forwarded() - forwarded0),
+            (1, 1),
+            "the second request sent no accept"
+        );
+        proxy.set(Fault::Pass);
+        proxy.release();
+        let (status, answer) = first.await.unwrap().expect("the first request is answered");
+        assert_eq!(status, 200, "{answer}");
+        let t = tally(&w, &flow.client_id).await;
+        record("S8 first request answered", status, t, &proxy);
+        assert_eq!(t, (1, 1, 0, 1));
+        assert_eq!(
+            (proxy.seen() - seen0, proxy.forwarded() - forwarded0),
+            (1, 1)
+        );
+        let (status, again) = flow.post(&stopper_url, &selection).await;
+        assert_eq!((status, &again), (200, &answer));
+        let tokens = flow.finish(answer["redirect_to"].as_str().unwrap()).await;
+        assert!(!tokens.grant_id().is_empty());
+    }
 }
 
 /// LC-04: a re-consent replaces only the link's grant. No Hydra revocation: the old refresh token
