@@ -108,7 +108,7 @@ impl World {
     pub async fn register(&self, user: &User, profile: &str, home_index: u8) -> String {
         let (status, link) = self
             .server
-            .register_link(&user.jwt, profile, &home(home_index))
+            .register_link(&user.email, profile, &home(home_index))
             .await;
         assert!(
             status == 201 || status == 200,
@@ -127,7 +127,7 @@ impl World {
     ) -> String {
         let (status, link) = self
             .server
-            .register_link(&user.jwt, profile, &home(home_index))
+            .register_link(&user.email, profile, &home(home_index))
             .await;
         assert!(
             status == 201 || status == 200,

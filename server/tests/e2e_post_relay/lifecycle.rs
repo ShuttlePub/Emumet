@@ -177,7 +177,7 @@ async fn case17_transfer_keeps_the_link_and_only_the_new_owner_can_operate_it() 
     );
     let (status, _) = w
         .server
-        .register_link(&a.user.jwt, &a.profile, &home(3))
+        .register_link(&a.user.email, &a.profile, &home(3))
         .await;
     assert!(
         status == 403 || status == 404,

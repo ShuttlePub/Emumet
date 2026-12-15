@@ -96,14 +96,25 @@ pub struct Rejection {
 /// The client the consent is requested for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConsentClient {
+    pub client_id: Option<String>,
     pub client_name: Option<String>,
+    pub logo_uri: Option<String>,
     pub skip_consent: Option<bool>,
+    pub grant_types: Vec<String>,
+    /// `metadata.origin`: the registered origin, the source of a link's origin (D83).
+    pub metadata_origin: Option<String>,
+    /// `metadata.connect_url`: the service's entry point for starting a link (D106).
+    pub metadata_connect_url: Option<String>,
+    /// `metadata.official`: the operator-registered "official" mark.
+    pub metadata_official: bool,
 }
 
 /// A consent request as the provider describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsentRequest {
     pub skip: bool,
+    /// The subject the provider authenticated for this request.
+    pub subject: String,
     pub client: Option<ConsentClient>,
     pub requested_scope: Vec<String>,
     pub requested_access_token_audience: Vec<String>,
@@ -121,6 +132,8 @@ pub struct AcceptConsent {
     pub remember_for_secs: i64,
     /// `email` claim of the ID token; `None` adds no session claims.
     pub id_token_email: Option<String>,
+    /// Claims set on `session.access_token` (string values); empty adds none.
+    pub access_token_claims: Vec<(String, String)>,
 }
 
 /// An identity session that the identity provider confirmed as active.
@@ -146,6 +159,7 @@ pub enum UpstreamErrorKind {
 pub struct UpstreamError {
     kind: UpstreamErrorKind,
     detail: String,
+    identifier: Option<String>,
 }
 
 impl UpstreamError {
@@ -153,7 +167,19 @@ impl UpstreamError {
         Self {
             kind,
             detail: detail.into(),
+            identifier: None,
         }
+    }
+
+    /// Adds the provider's error identifier (the `error` member of its error body).
+    pub fn with_identifier(mut self, identifier: impl Into<String>) -> Self {
+        self.identifier = Some(identifier.into());
+        self
+    }
+
+    /// The provider's error identifier of a non-success answer, when it sent one.
+    pub fn identifier(&self) -> Option<&str> {
+        self.identifier.as_deref()
     }
 
     pub fn kind(&self) -> UpstreamErrorKind {

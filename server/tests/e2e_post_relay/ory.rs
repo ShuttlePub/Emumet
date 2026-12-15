@@ -240,3 +240,342 @@ async fn exchange(code: &str) -> String {
         .expect("access_token")
         .to_string()
 }
+
+/// The signing audience the Emumet under test advertises; a link consent has to request it.
+const SIGN_AUDIENCE: &str = "https://emumet.e2e.example/internal/emumet/sign";
+const LINK_SCOPE: &str = "openid offline_access emumet:sign emumet:receive.inbox emumet:forward.outbox emumet:receive.inbox.private";
+
+type Jar = HashMap<String, Vec<String>>;
+
+fn no_redirect() -> Client {
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .unwrap()
+}
+
+/// Follows redirects by hand (with a per-host cookie jar and the Kratos session on the Emumet
+/// login/consent host) until `stop` accepts a URL; returns that URL without requesting it.
+async fn walk(session: &str, start: &str, jar: &mut Jar, stop: impl Fn(&Url) -> bool) -> Url {
+    let client = no_redirect();
+    let mut next = start.to_string();
+    for _ in 0..12 {
+        let url = Url::parse(&next).unwrap();
+        if stop(&url) {
+            return url;
+        }
+        let host = format!(
+            "{}:{}",
+            url.host_str().unwrap(),
+            url.port_or_known_default().unwrap()
+        );
+        let mut cookies = jar.get(&host).cloned().unwrap_or_default();
+        if host == LOGIN_ADDR {
+            cookies.push(format!("ory_kratos_session={session}"));
+        }
+        let mut request = client.get(&next);
+        if !cookies.is_empty() {
+            request = request.header(COOKIE, cookies.join("; "));
+        }
+        let response = request.send().await.expect("oauth2 hop failed");
+        for set in response.headers().get_all(SET_COOKIE).iter() {
+            if let Ok(value) = set.to_str() {
+                let pair = value.split(';').next().unwrap().to_string();
+                let name = pair.split('=').next().unwrap().to_string();
+                let cookies = jar.entry(host.clone()).or_default();
+                cookies.retain(|c| !c.starts_with(&format!("{name}=")));
+                cookies.push(pair);
+            }
+        }
+        assert!(
+            response.status().is_redirection(),
+            "oauth2 hop {next}: status {}",
+            response.status()
+        );
+        let location = response
+            .headers()
+            .get(LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        next = url.join(&location).unwrap().to_string();
+    }
+    panic!("oauth2 flow exceeded hop limit");
+}
+
+/// Registers (idempotently) the link client of one home origin at the real Hydra.
+async fn link_client(origin: &str) -> String {
+    let id = format!(
+        "t1-link-{}",
+        origin.trim_start_matches("https://").replace('.', "-")
+    );
+    let response = Client::new()
+        .post(format!("{HYDRA_ADMIN}/admin/clients"))
+        .json(&json!({
+            "client_id": id,
+            "client_name": format!("T1 home {origin}"),
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "redirect_uris": [REDIRECT_URI],
+            "scope": LINK_SCOPE,
+            "token_endpoint_auth_method": "none",
+            "audience": [SIGN_AUDIENCE],
+            "metadata": {"origin": origin}
+        }))
+        .send()
+        .await
+        .expect("Hydra admin unreachable");
+    assert!(
+        matches!(
+            response.status(),
+            StatusCode::CREATED | StatusCode::CONFLICT
+        ),
+        "Hydra link client creation failed: {}",
+        response.status()
+    );
+    id
+}
+
+fn claims_of(jwt: &str) -> serde_json::Value {
+    let payload = jwt.split('.').nth(1).expect("jwt payload");
+    serde_json::from_slice(
+        &base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, payload)
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+/// The tokens of one completed link consent (or of a refresh).
+#[derive(Clone, Debug)]
+pub struct LinkTokens {
+    pub access: String,
+    pub refresh: String,
+    pub claims: serde_json::Value,
+}
+
+impl LinkTokens {
+    pub fn grant_id(&self) -> String {
+        self.claims["ext"]["grant_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+    pub fn link_id(&self) -> String {
+        self.claims["ext"]["link_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+}
+
+/// One real consent flow as the BFF drives it: the authorization request at Hydra, login with
+/// the Kratos session of `email`, up to the consent challenge. The steps after that (GET the
+/// screen, POST a selection, follow `redirect_to`, exchange the code) are separate calls so that
+/// a test can stop, fail or repeat any of them.
+pub struct LinkFlow {
+    pub session: String,
+    pub client_id: String,
+    pub challenge: String,
+    jar: Jar,
+}
+
+impl LinkFlow {
+    pub async fn start(email: &str, origin: &str) -> Self {
+        Self::start_with(email, origin, LINK_SCOPE).await
+    }
+
+    pub async fn start_with(email: &str, origin: &str, scope: &str) -> Self {
+        let client_id = link_client(origin).await;
+        let session = kratos_login(email).await;
+        let mut jar = Jar::new();
+        let start = format!(
+            "{HYDRA_PUBLIC}/oauth2/auth?client_id={client_id}&response_type=code&scope={}&redirect_uri={REDIRECT_URI}&audience={SIGN_AUDIENCE}&state=t1-link-state",
+            scope.replace(' ', "%20")
+        );
+        let consent = walk(&session, &start, &mut jar, |u| {
+            u.port() == Some(18080) && u.path() == "/oauth2/consent"
+        })
+        .await;
+        let challenge = consent
+            .query_pairs()
+            .find(|(k, _)| k == "consent_challenge")
+            .map(|(_, v)| v.to_string())
+            .expect("consent challenge");
+        Self {
+            session,
+            client_id,
+            challenge,
+            jar,
+        }
+    }
+
+    pub fn cookie(&self) -> String {
+        format!("ory_kratos_session={}", self.session)
+    }
+
+    /// GET of the consent screen at the Emumet under `emumet`.
+    pub async fn get(&self, emumet: &str) -> (u16, serde_json::Value) {
+        let response = Client::new()
+            .get(format!(
+                "{emumet}/oauth2/consent?consent_challenge={}",
+                self.challenge
+            ))
+            .header(COOKIE, self.cookie())
+            .send()
+            .await
+            .expect("consent GET");
+        let status = response.status().as_u16();
+        (status, response.json().await.unwrap_or_default())
+    }
+
+    /// The selectable choice of `profile` on a `show_link_consent` screen.
+    pub fn choice(screen: &serde_json::Value, profile: &str) -> Option<serde_json::Value> {
+        screen["groups"]
+            .as_array()?
+            .iter()
+            .flat_map(|g| g["profiles"].as_array().into_iter().flatten())
+            .find(|p| p["profile_id"] == profile && p["selectable"] == true)
+            .cloned()
+    }
+
+    pub fn selection(
+        &self,
+        choice: &serde_json::Value,
+        submission: &str,
+        include_private: bool,
+    ) -> serde_json::Value {
+        json!({
+            "consent_challenge": self.challenge,
+            "submission_id": submission,
+            "profile_id": choice["profile_id"],
+            "selection_token": choice["selection_token"],
+            "include_private": include_private,
+        })
+    }
+
+    pub async fn post(&self, emumet: &str, body: &serde_json::Value) -> (u16, serde_json::Value) {
+        let response = Client::builder()
+            .timeout(std::time::Duration::from_secs(60))
+            .build()
+            .unwrap()
+            .post(format!("{emumet}/oauth2/consent/link"))
+            .header(COOKIE, self.cookie())
+            .json(body)
+            .send()
+            .await
+            .expect("consent POST");
+        let status = response.status().as_u16();
+        (status, response.json().await.unwrap_or_default())
+    }
+
+    /// Follows Hydra's `redirect_to` to the authorization code and exchanges it.
+    pub async fn finish(&mut self, redirect_to: &str) -> LinkTokens {
+        let done = walk(&self.session, redirect_to, &mut self.jar, |u| {
+            u.port() == Some(9999)
+        })
+        .await;
+        let code = done
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .map(|(_, v)| v.to_string())
+            .unwrap_or_else(|| panic!("no authorization code in {done}"));
+        let token: serde_json::Value = Client::new()
+            .post(format!("{HYDRA_PUBLIC}/oauth2/token"))
+            .form(&[
+                ("grant_type", "authorization_code"),
+                ("code", code.as_str()),
+                ("redirect_uri", REDIRECT_URI),
+                ("client_id", self.client_id.as_str()),
+            ])
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        tokens_of(&token)
+    }
+}
+
+fn tokens_of(token: &serde_json::Value) -> LinkTokens {
+    let access = token["access_token"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no access token: {token}"));
+    let refresh = token["refresh_token"]
+        .as_str()
+        .unwrap_or_else(|| panic!("refresh token is issued: {token}"));
+    LinkTokens {
+        access: access.to_string(),
+        refresh: refresh.to_string(),
+        claims: claims_of(access),
+    }
+}
+
+/// The refresh grant of a link client (public client, no secret). `Err` carries Hydra's answer.
+pub async fn refresh(
+    client_id: &str,
+    refresh_token: &str,
+) -> Result<LinkTokens, (u16, serde_json::Value)> {
+    let response = Client::new()
+        .post(format!("{HYDRA_PUBLIC}/oauth2/token"))
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+            ("client_id", client_id),
+        ])
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let body: serde_json::Value = response.json().await.unwrap_or_default();
+    if status == 200 {
+        Ok(tokens_of(&body))
+    } else {
+        Err((status, body))
+    }
+}
+
+/// The Hydra client id registered for the link client of `origin` (idempotent).
+pub async fn client_id_of(origin: &str) -> String {
+    link_client(origin).await
+}
+
+/// One real link consent of `email` for `profile` (a Profile nanoid) and the client of `origin`,
+/// as the BFF does it: authorization request at Hydra, login with the Kratos session, GET the
+/// consent screen, POST the selection, then the code exchange.
+///
+/// Returns `(status, body)`. A Profile that is not offered as selectable answers `403`
+/// `not_selectable` without any POST. A completed consent answers `200` with the consent result
+/// and the access token claims under `claims` (and `refresh_token`, `client_id`).
+pub async fn consent_link(
+    emumet: &str,
+    email: &str,
+    profile: &str,
+    origin: &str,
+) -> (u16, serde_json::Value) {
+    let mut flow = LinkFlow::start(email, origin).await;
+    let (status, screen) = flow.get(emumet).await;
+    assert_eq!(status, 200, "consent screen: {screen}");
+    assert_eq!(screen["type"], "show_link_consent", "{screen}");
+    let Some(choice) = LinkFlow::choice(&screen, profile) else {
+        return (403, json!({"code": "not_selectable"}));
+    };
+    let submission = format!("t1-submission-{}", uuid::Uuid::new_v4().simple());
+    let (status, mut body) = flow
+        .post(emumet, &flow.selection(&choice, &submission, true))
+        .await;
+    if status != 200 {
+        return (status, body);
+    }
+    let redirect_to = body["redirect_to"]
+        .as_str()
+        .expect("redirect_to")
+        .to_string();
+    let tokens = flow.finish(&redirect_to).await;
+    body["claims"] = tokens.claims.clone();
+    body["refresh_token"] = json!(tokens.refresh);
+    body["client_id"] = json!(flow.client_id);
+    (200, body)
+}

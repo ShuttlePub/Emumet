@@ -1,7 +1,8 @@
 use super::{LoginConsentError, REMEMBER_FOR_SECS};
+use kernel::interfaces::link_consent::is_link_consent;
 use kernel::interfaces::login_consent::{
-    AcceptConsent, ConsentChallenge, DependOnOAuth2FlowGateway, LoginContext, OAuth2FlowGateway,
-    RedirectTarget, Rejection,
+    AcceptConsent, ConsentChallenge, ConsentRequest, DependOnOAuth2FlowGateway, LoginContext,
+    OAuth2FlowGateway, RedirectTarget, Rejection,
 };
 use std::collections::HashSet;
 use std::future::Future;
@@ -50,7 +51,8 @@ fn upstream(
 pub trait ConsentUseCase: 'static + Sync + Send + DependOnOAuth2FlowGateway {
     /// Looks at the consent request. A request the provider marks `skip`, or whose client is
     /// configured with `skip_consent`, is accepted with everything that was requested; any other is
-    /// returned as a prompt.
+    /// returned as a prompt. A link consent (D105) is never settled here: it is neither accepted
+    /// automatically nor shown as a generic prompt.
     fn begin_consent<'a>(
         &'a self,
         challenge: &'a ConsentChallenge,
@@ -62,6 +64,21 @@ pub trait ConsentUseCase: 'static + Sync + Send + DependOnOAuth2FlowGateway {
                 tracing::error!("Failed to get consent request from the OAuth2 provider: {e}");
                 LoginConsentError::Upstream(e)
             })?;
+            if is_link_consent(&request.requested_scope) {
+                return Err(LoginConsentError::LinkConsentRequired);
+            }
+            self.settle_consent(challenge, request).await
+        }
+    }
+
+    /// The generic branching for a request that is not a link consent.
+    fn settle_consent<'a>(
+        &'a self,
+        challenge: &'a ConsentChallenge,
+        request: ConsentRequest,
+    ) -> impl Future<Output = Result<ConsentOutcome, LoginConsentError>> + Send + 'a {
+        async move {
+            let gateway = self.oauth2_flow_gateway();
 
             let skip_consent = request
                 .client
@@ -80,6 +97,7 @@ pub trait ConsentUseCase: 'static + Sync + Send + DependOnOAuth2FlowGateway {
                             remember: true,
                             remember_for_secs: REMEMBER_FOR_SECS,
                             id_token_email,
+                            access_token_claims: Vec::new(),
                         },
                     )
                     .await
@@ -132,6 +150,10 @@ pub trait ConsentUseCase: 'static + Sync + Send + DependOnOAuth2FlowGateway {
                 LoginConsentError::Upstream(e)
             })?;
 
+            if is_link_consent(&request.requested_scope) {
+                return Err(LoginConsentError::LinkConsentRequired);
+            }
+
             let requested: HashSet<&str> = request
                 .requested_scope
                 .iter()
@@ -154,6 +176,7 @@ pub trait ConsentUseCase: 'static + Sync + Send + DependOnOAuth2FlowGateway {
                         remember: true,
                         remember_for_secs: REMEMBER_FOR_SECS,
                         id_token_email,
+                        access_token_claims: Vec::new(),
                     },
                 )
                 .await

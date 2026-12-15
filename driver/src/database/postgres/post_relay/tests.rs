@@ -1,4 +1,5 @@
 use super::*;
+mod consent;
 mod measurement;
 mod scheduler;
 use crate::database::postgres::isolated_db::IsolatedDatabase;
@@ -91,15 +92,32 @@ async fn fixture(db: &PostgresDatabase, count: usize, linked: bool) -> (Account,
                 .owner(t.connection(), p.id(), &id)
                 .await
                 .unwrap();
-            PostgresHomeLinkStore
-                .register(
-                    t.connection(),
-                    &o,
-                    "https://emumet.example/ap/profiles/relay",
-                    "https://home.example",
-                )
-                .await
-                .unwrap();
+            let consented: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='profile_links' AND column_name='perm_sign')",
+            )
+            .fetch_one(&mut **t.connection())
+            .await
+            .unwrap();
+            if consented {
+                PostgresHomeLinkStore
+                    .register(
+                        t.connection(),
+                        &o,
+                        "https://emumet.example/ap/profiles/relay",
+                        "https://home.example",
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                sqlx::query("INSERT INTO profile_links (id,profile_id,owner_account_id,registered_account_version,actor_snapshot,origin,trust_mode,state) VALUES ($1,$2,$3,$4,'https://emumet.example/ap/profiles/relay','https://home.example',3,'active')")
+                    .bind(Nanoid::<Profile>::default().as_ref())
+                    .bind(o.profile_id.as_ref())
+                    .bind(o.account_id.as_ref())
+                    .bind(o.account_version.as_ref())
+                    .execute(&mut **t.connection())
+                    .await
+                    .unwrap();
+            }
         }
         t.commit().await.unwrap();
         profiles.push(p);
@@ -140,6 +158,7 @@ async fn admit(
                 received_at: now,
                 recipient,
                 envelope: vec![b'x'; size],
+                audience_private: Some(false),
             },
         )
         .await
@@ -251,7 +270,8 @@ async fn post_relay_atomic_receipt_reservation_rollback_and_old_receipt_is_not_d
                     receipt: "receipt".into(),
                     received_at: now,
                     recipient,
-                    envelope: b"  immutable body ".to_vec()
+                    envelope: b"  immutable body ".to_vec(),
+                    audience_private: Some(false),
                 }
             )
             .await
@@ -1173,6 +1193,7 @@ async fn process_rate_child() {
                     received_at: clock(),
                     recipient,
                     envelope: vec![b'x'],
+                    audience_private: Some(false),
                 },
             )
             .await

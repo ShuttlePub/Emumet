@@ -44,6 +44,8 @@ pub struct Config {
     pub allowed_origins: Vec<String>,
     /// Real Ory (default) or a custom URL for every Ory dependency.
     pub ory: Option<String>,
+    /// Overrides only the Hydra admin URL (a fault-injecting proxy in front of the real Hydra).
+    pub hydra_admin: Option<String>,
     pub port: Option<u16>,
     pub worker_id: u32,
     pub jwks_timeout_ms: u32,
@@ -59,6 +61,7 @@ impl Config {
             test_origins: vec![],
             allowed_origins: vec![],
             ory: None,
+            hydra_admin: None,
             port: None,
             worker_id: 1,
             jwks_timeout_ms: 5000,
@@ -119,7 +122,10 @@ impl Emumet {
             .env("PUBLIC_BASE_URL", PUBLIC)
             .env("HTTP_LISTEN_ADDR", &address)
             .env("HYDRA_ISSUER_URL", hydra_issuer)
-            .env("HYDRA_ADMIN_URL", hydra_admin)
+            .env(
+                "HYDRA_ADMIN_URL",
+                config.hydra_admin.clone().unwrap_or(hydra_admin),
+            )
             .env("KRATOS_PUBLIC_URL", kratos)
             .env("KETO_READ_URL", keto_r)
             .env("KETO_WRITE_URL", keto_w)
@@ -264,14 +270,16 @@ impl Emumet {
             body["profile_id"].as_str().unwrap().into(),
         )
     }
-    pub async fn register_link(&self, jwt: &str, profile: &str, origin: &str) -> (u16, Value) {
-        self.api(
-            "POST",
-            &format!("/api/v1/profiles/{profile}/links"),
-            jwt,
-            Some(json!({"origin": origin, "trust_mode": 3})),
-        )
-        .await
+    /// Creates a link the way a connecting service does: a real Hydra authorization with the link
+    /// scopes, the consent screen and selection of this server, then the code exchange.
+    /// `200` carries `id` (the link id from the access token claims) and the token `claims`;
+    /// a Profile this user may not select answers `403`.
+    pub async fn register_link(&self, email: &str, profile: &str, origin: &str) -> (u16, Value) {
+        let (status, mut body) = super::ory::consent_link(&self.base, email, profile, origin).await;
+        if status == 200 {
+            body["id"] = body["claims"]["ext"]["link_id"].clone();
+        }
+        (status, body)
     }
     pub async fn unlink(&self, jwt: &str, profile: &str, link: &str) -> (u16, Value) {
         self.api(

@@ -320,7 +320,8 @@ async fn post_relay_operator_preview_confirm_discard_empty_redelivery_and_exact_
                     receipt: "discard-me".into(),
                     received_at: now,
                     recipient,
-                    envelope: b"opaque-body".to_vec()
+                    envelope: b"opaque-body".to_vec(),
+                    audience_private: Some(false)
                 }
             )
             .await

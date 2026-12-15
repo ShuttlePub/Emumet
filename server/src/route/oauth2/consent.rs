@@ -1,9 +1,9 @@
 use super::status_of;
 use crate::api::OAuth2Api;
 use crate::schema::oauth2::{ConsentDecision, ConsentQuery, OAuth2Response};
-use application::service::login_consent::{ConsentDecision as Decision, ConsentOutcome};
+use application::service::login_consent::{ConsentDecision as Decision, LoginConsentError};
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kernel::interfaces::login_consent::ConsentChallenge;
@@ -15,11 +15,14 @@ use kernel::interfaces::login_consent::ConsentChallenge;
 #[utoipa::path(
     get,
     path = "/oauth2/consent",
-    description = "Retrieve consent request details or auto-accept if skip is configured.",
+    description = "Retrieve consent request details or auto-accept if skip is configured. A request whose scope contains `emumet:*` is a link consent (contract link-consent-api): it is never auto-accepted and needs the user's Kratos session cookie, which must match the Hydra subject (403 `not_permitted` otherwise, before anything is sent to Hydra).",
     params(("consent_challenge" = String, Query, description = "Hydra consent challenge")),
     responses(
-        (status = 200, description = "Consent details for user approval", body = OAuth2Response),
-        (status = 302, description = "Redirect (auto-accepted or skipped)"),
+        (status = 200, description = "Consent details for user approval (`show_consent`), or for a link consent `show_link_consent` {client, requested, groups} or `link_consent_committed` {profile_name, include_private, resume_token}", body = OAuth2Response),
+        (status = 302, description = "Redirect (auto-accepted or skipped; never for a link consent)"),
+        (status = 400, description = "Link consent that cannot be granted (problem+json code invalid_scope / invalid_request; redirect_to is present once Hydra rejected it)"),
+        (status = 403, description = "Link consent: no valid session or another subject (problem+json code not_permitted)"),
+        (status = 410, description = "Link consent: the challenge expired (code consent_expired, return_origin)"),
         (status = 502, description = "Bad gateway (Hydra error)"),
     ),
     tag = "OAuth2",
@@ -27,23 +30,18 @@ use kernel::interfaces::login_consent::ConsentChallenge;
 pub(crate) async fn get_consent(
     State(api): State<OAuth2Api>,
     Query(ConsentQuery { consent_challenge }): Query<ConsentQuery>,
-) -> Result<Response, StatusCode> {
-    let outcome = api
-        .begin_consent(&ConsentChallenge::new(consent_challenge))
+    headers: HeaderMap,
+) -> Response {
+    match api
+        .begin_link_consent(
+            &ConsentChallenge::new(consent_challenge),
+            super::link_consent::cookie_of(&headers),
+        )
         .await
-        .map_err(status_of)?;
-
-    Ok(match outcome {
-        ConsentOutcome::Redirect(redirect) => OAuth2Response::Redirect {
-            redirect_to: redirect.into_string(),
-        },
-        ConsentOutcome::Prompt(prompt) => OAuth2Response::ShowConsent {
-            consent_challenge: prompt.consent_challenge.as_str().to_string(),
-            client_name: prompt.client_name,
-            requested_scope: prompt.requested_scope,
-        },
+    {
+        Ok(begin) => super::link_consent::begin_response(begin),
+        Err(error) => super::link_consent::error_response(error),
     }
-    .into_response())
 }
 
 // ---------------------------------------------------------------------------
@@ -62,10 +60,11 @@ pub(crate) async fn get_consent(
     ),
     tag = "OAuth2",
 )]
+#[allow(clippy::result_large_err)]
 pub(crate) async fn post_consent(
     State(api): State<OAuth2Api>,
     Json(decision): Json<ConsentDecision>,
-) -> Result<Response, StatusCode> {
+) -> Result<Response, Response> {
     let redirect = api
         .decide_consent(Decision {
             challenge: ConsentChallenge::new(decision.consent_challenge),
@@ -73,7 +72,10 @@ pub(crate) async fn post_consent(
             grant_scope: decision.grant_scope,
         })
         .await
-        .map_err(status_of)?;
+        .map_err(|error| match error {
+            LoginConsentError::LinkConsentRequired => super::link_consent::link_consent_required(),
+            other => status_of(other).into_response(),
+        })?;
 
     Ok(OAuth2Response::Redirect {
         redirect_to: redirect.into_string(),

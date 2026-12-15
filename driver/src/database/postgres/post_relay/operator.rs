@@ -19,7 +19,7 @@ impl PostgresPostRelayStore {
         }
         g.links
             .iter()
-            .find(|l| l.state == "active" && l.trust_mode == 3)
+            .find(|l| l.state == "active" && l.perm_collection)
             .ok_or_else(|| Report::new(KernelError::PermissionDenied))
     }
     async fn selection(

@@ -45,9 +45,11 @@ fn login_request(skip: bool) -> LoginRequest {
 fn consent_request() -> ConsentRequest {
     ConsentRequest {
         skip: false,
+        subject: "provider-subject".to_string(),
         client: Some(ConsentClient {
             client_name: Some("My App".to_string()),
             skip_consent: Some(false),
+            ..Default::default()
         }),
         requested_scope: strings(&["openid", "email", "profile"]),
         requested_access_token_audience: strings(&["account"]),
@@ -266,6 +268,7 @@ fn accept_consent_call(scopes: &[&str], audience: &[&str], email: Option<&str>) 
             remember: true,
             remember_for_secs: 3600,
             id_token_email: email.map(String::from),
+            access_token_claims: Vec::new(),
         },
     )
 }
@@ -518,6 +521,7 @@ async fn consent_client_skip_consent_accepts_without_prompting() {
         .client = Some(ConsentClient {
         client_name: Some("My App".to_string()),
         skip_consent: Some(true),
+        ..Default::default()
     });
 
     let outcome = module.begin_consent(&consent_challenge()).await.unwrap();

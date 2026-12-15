@@ -13,19 +13,6 @@ pub struct ProfileLinkApi {
     module: Arc<AppModule>,
 }
 impl ProfileLinkApi {
-    pub async fn register(
-        &self,
-        auth: OidcAuthInfo,
-        org: Option<&OrganizationContext>,
-        profile: &str,
-        origin: &str,
-        mode: i16,
-    ) -> error_stack::Result<(HomeLink, bool), KernelError> {
-        let auth = resolve_auth_account_id(&self.module, auth).await?;
-        self.module
-            .register_home_link(&auth, org, profile, origin, mode)
-            .await
-    }
     pub async fn list(
         &self,
         auth: OidcAuthInfo,

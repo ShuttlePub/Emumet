@@ -1,6 +1,9 @@
 use crate::handler::AppModule;
+use application::service::link_consent::{
+    AcceptedConsent, LinkConsentBegin, LinkConsentError, LinkConsentUseCase, LinkSelection,
+};
 use application::service::login_consent::{
-    ConsentDecision, ConsentOutcome, ConsentUseCase, LoginConsentError, LoginUseCase,
+    ConsentDecision, ConsentUseCase, LoginConsentError, LoginUseCase,
 };
 use axum::extract::FromRef;
 use kernel::interfaces::login_consent::{ConsentChallenge, LoginChallenge, RedirectTarget};
@@ -24,13 +27,6 @@ impl OAuth2Api {
         self.module.login(challenge, cookie_header).await
     }
 
-    pub async fn begin_consent(
-        &self,
-        challenge: &ConsentChallenge,
-    ) -> Result<ConsentOutcome, LoginConsentError> {
-        self.module.begin_consent(challenge).await
-    }
-
     pub async fn decide_consent(
         &self,
         decision: ConsentDecision,
@@ -42,5 +38,38 @@ impl OAuth2Api {
 impl FromRef<AppModule> for OAuth2Api {
     fn from_ref(module: &AppModule) -> Self {
         Self::new(Arc::new(module.clone()))
+    }
+}
+
+impl OAuth2Api {
+    pub async fn begin_link_consent(
+        &self,
+        challenge: &ConsentChallenge,
+        cookie_header: &str,
+    ) -> Result<LinkConsentBegin, LinkConsentError> {
+        self.module
+            .link_consent_begin(challenge.clone(), cookie_header.to_owned())
+            .await
+    }
+
+    pub async fn select_link_consent(
+        &self,
+        selection: LinkSelection,
+        cookie_header: &str,
+    ) -> Result<AcceptedConsent, LinkConsentError> {
+        self.module
+            .link_consent_select(selection, cookie_header.to_owned())
+            .await
+    }
+
+    pub async fn resume_link_consent(
+        &self,
+        challenge: ConsentChallenge,
+        resume_token: String,
+        cookie_header: &str,
+    ) -> Result<AcceptedConsent, LinkConsentError> {
+        self.module
+            .link_consent_resume(challenge, resume_token, cookie_header.to_owned())
+            .await
     }
 }

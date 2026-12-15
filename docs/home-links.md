@@ -57,8 +57,9 @@ An organization requires the existing organization context; a personal auth link
 not grant organization-context access.
 
 `profile_links` has no FK to the disposable Account/Profile projections. The immutable Profile ID,
-actor snapshot and link ID remain after Profile deletion. A partial unique index enforces one
-active mode-3 home. Registration creates generation 1; unlink increments once, repeated unlink
+actor snapshot and link ID remain after Profile deletion. Partial unique indexes enforce one
+active link per (Profile, client) and one active collection holder per Profile (see
+"Link consent" below). A link is created by a consent (generation 1); unlink increments once, repeated unlink
 never increments. Re-registration/origin change uses a new ID. Transfer preserves ID/origin/
 generation and updates ownership and the Account-version replay barrier together.
 
@@ -224,3 +225,86 @@ job rejects zero matches or ignored acceptance tests. Test names below omit thei
 
 The full S1 P2/P3/P4 send/deadline/stale-result and operator-redelivery matrix remains S1/T1
 work: no production send permit, relay job, or operator-redelivery implementation exists in L1.
+
+## Link consent (U1 `link-consent-server`)
+
+`POST /api/v1/profiles/{id}/links` and `trust_mode` are gone. A link is created or re-used only by
+the consent flow (`GET /oauth2/consent` for a request whose scope contains `emumet:*`, then
+`POST /oauth2/consent/link`); the contract and examples E1-E10 are in the host repository
+(`intents/emumet/contracts/link-consent-api/`); a byte-for-byte copy with its base commit lives in
+`docs/contracts/link-consent-api/` (see `SOURCE.md` there) and is what the tests read.
+
+- **Commit point.** One DB transaction (migration `20261215000001`) is the point of no return:
+  link create/re-use, snapshot (`connect_url`, `client_name`, `client_official`,
+  `private_requested`), `grant_id` switch, collection move, private setting, audit row, attempt and
+  submission record. Hydra `accept` is sent only afterwards, from the stored content, and the
+  accepted `redirect_to` is stored once. Only Hydra 401 is `410 consent_restart_required`;
+  outages and unknown answers are 5xx and are retried from the stored content. A pre-commit
+  rejection (`collection_moved`, `selection_stale`, `not_permitted`, `profile_unavailable`) is
+  recorded per submission and sends nothing to Hydra.
+- **Session.** The BFF forwards the user's `Cookie: ory_kratos_session=...`; Emumet verifies it
+  with Kratos `whoami` and compares the identity id with the Hydra subject. A missing or invalid
+  session, or another subject, is `403 not_permitted` and discloses nothing.
+- **Re-consent** switches only the link's `grant_id`; old access tokens stop verifying at the
+  signing API (that check is part of the signing API, not of this unit). Hydra's (subject, client)
+  revocation is never called.
+- **Private (DM / followers-only) posts.** `profile_links.perm_receive_private` is the source of
+  truth; the token scope is never changed by it. `post_relay_bodies.audience_private` classifies
+  each body: public (`false`) only when the ACTIVITY ITSELF has a Public address in its own `to`/`cc`
+  (an embedded object's addressing and a missing addressing never make it public), private
+  (`true`) for any other readable body, `NULL` (unclassified, treated as private) when it cannot
+  be read (unparseable, no `raw_body`). The Rust `classify_audience` and the migration's SQL
+  classifier are the same rule. Admission, send authorization,
+  automatic retry and manual redelivery all require `audience_private = false` or the link's
+  `perm_receive_private`, whether or not the link holds the collection. Turning the setting off
+  (`LinkPrivateSetting::set_receive_private`, shared with the future management API) cancels the
+  link's unsent private/unclassified bodies in the same transaction. Migrated `trust_mode = 3`
+  rows keep sign/receive/collection and start with the private setting off.
+- **Shared foundations for the management API (U5).** `LinkPrivateSetting`, the organization role
+  helper (`OrganizationRole`, membership locked `FOR SHARE` until commit), the `link_audits`
+  table (`link_consented`, `link_unlinked`, `link_private_changed`), `unlink_reason` values
+  (`owner`, `account_deactivated`, `operator`; nothing here writes `operator`) and
+  `server/src/problem.rs` (problem+json with `code`).
+
+### Migration and rehearsal of `20261215000001`
+
+Release procedure for every environment (LC-01; the acceptance for existing rows is a release-time
+comparison, decided by the lead for this scope - real-environment numbers are not part of the repository):
+
+1. BEFORE deploying: `psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f docs/link-consent-migration-precheck.sql`
+   ([`link-consent-migration-precheck.sql`](link-consent-migration-precheck.sql)). It only SELECTs and creates
+   one function in `pg_temp` (so it cannot run in a READ ONLY transaction). The function is the
+   migration's own classifier (a test compares the two texts). Keep the output.
+2. Deploy (the migration runs).
+3. Right AFTER, before new consents or relay traffic: the same with
+   [`link-consent-migration-postcheck.sql`](link-consent-migration-postcheck.sql). Keep the output.
+4. Pass criteria (every one must hold; otherwise stop and report):
+   - precheck `links/other_trust_mode` = 0 and `links/unlink_reason_violations` = 0;
+   - `links/total` equal before and after; postcheck `links/migrated_rows_with_the_three_permissions_and_private_off`
+     = precheck `links/trust_mode_3`;
+   - `bodies/other/*` (public, private, unclassified) equal before and after;
+   - `bodies/active_link_current_generation/public` equal before and after;
+   - postcheck `bodies/active_link_current_generation/private` = 0 and `.../unclassified` = 0;
+   - postcheck `misc/counter_cancelled` - precheck `misc/counter_cancelled` = precheck
+     `bodies/active_link_current_generation/private` + `.../unclassified`.
+
+The A1 migration test runs both files against a populated old-schema database and asserts these
+criteria (and prints both tables as `[LC-01]` lines).
+
+### Tests against the real Ory stack
+
+`server/tests/e2e_post_relay/link_consent.rs` (cases 40-43, `bash e2e/post-relay/run.sh`, filter `T1_FILTER=case4`):
+real Hydra v2.3.0 stop/restart and consent expiry (`ttl.login_consent_request: 60s` in
+`e2e/post-relay/hydra.yml`), accept faults through `hydra_proxy.rs` (failure before Hydra, response lost,
+late response beyond the 10 s client timeout), re-consent without a Hydra revocation (old refresh still
+exchanges but carries the old `grant_id`), an organization granter change, and the private (c2) gate with
+real deliveries. The driver test `a_membership_change_racing_the_commit_is_serialized_either_way` uses
+test-only stop points inside the commit (`driver::...::link_consent::stop`, compiled into the driver test
+build only).
+
+Case 40 also uses test-mode-only stop points of the accept path (`application/.../link_consent.rs`
+`test_stop`, compiled only with the `test-mode` feature; armed by files in the directory named by
+`EMUMET_TEST_LINK_CONSENT_STOPS`): after the commit before the accept, after the verifier was stored,
+and after an accept failure before the lease is released. With them case 40 kills and restarts the
+process (S5k), lets a newer processing win after the lease ran out while the old failure arrives late
+(S4b) and holds a Hydra answer in flight while the same submission is sent again (S8).

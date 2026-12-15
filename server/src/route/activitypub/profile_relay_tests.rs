@@ -55,6 +55,7 @@ async fn capacity(w: &GraphWorld) {
 }
 async fn link(w: &GraphWorld, p: &LocalProfile) {
     let m = w.module.clone();
+    let actor_url = p.actor_url.clone();
     let p = p.clone();
     w.module
         .transaction_manager()
@@ -73,6 +74,16 @@ async fn link(w: &GraphWorld, p: &LocalProfile) {
         })
         .await
         .unwrap();
+    // These tests exercise the relay mechanics with bodies that carry no addressing (not public by
+    // the S1 rule), so the test link is one that receives private bodies as well.
+    sqlx::query(
+        "UPDATE profile_links SET private_requested = true, perm_receive_private = true \
+          WHERE actor_snapshot = $1",
+    )
+    .bind(&actor_url)
+    .execute(w.pool())
+    .await
+    .unwrap();
 }
 async fn request(
     w: &GraphWorld,

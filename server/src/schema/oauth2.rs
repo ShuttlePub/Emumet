@@ -46,3 +46,36 @@ pub struct ConsentDecision {
     pub accept: bool,
     pub grant_scope: Option<Vec<String>>,
 }
+
+impl From<application::service::login_consent::ConsentOutcome> for OAuth2Response {
+    fn from(outcome: application::service::login_consent::ConsentOutcome) -> Self {
+        use application::service::login_consent::ConsentOutcome;
+        match outcome {
+            ConsentOutcome::Redirect(redirect) => OAuth2Response::Redirect {
+                redirect_to: redirect.into_string(),
+            },
+            ConsentOutcome::Prompt(prompt) => OAuth2Response::ShowConsent {
+                consent_challenge: prompt.consent_challenge.as_str().to_string(),
+                client_name: prompt.client_name,
+                requested_scope: prompt.requested_scope,
+            },
+        }
+    }
+}
+
+/// `POST /oauth2/consent/link`: a selection or a resume.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(untagged)]
+pub enum LinkConsentPostBody {
+    Resume {
+        consent_challenge: String,
+        resume_token: String,
+    },
+    Select {
+        consent_challenge: String,
+        submission_id: String,
+        profile_id: String,
+        selection_token: String,
+        include_private: bool,
+    },
+}

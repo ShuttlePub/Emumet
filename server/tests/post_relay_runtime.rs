@@ -190,7 +190,8 @@ async fn enqueue(db: &IsolatedDatabase, profile: &Profile, receipt: &str) {
                     receipt: receipt.into(),
                     received_at: OffsetDateTime::now_utc(),
                     recipient,
-                    envelope: br#"{"b1":"immutable process test"}"#.to_vec()
+                    envelope: br#"{"b1":"immutable process test"}"#.to_vec(),
+                    audience_private: Some(false),
                 }
             )
             .await
@@ -242,7 +243,7 @@ async fn signed_inbox(
         "id":actor,"type":"Person","inbox":format!("{}/inbox",peer.uri()),"publicKey":{"id":key,"owner":actor,"publicKeyPem":keys.public_key_pem}
     }))).mount(peer).await;
     let target = format!("/ap/profiles/{}/inbox", profile.nanoid().as_ref());
-    let body=serde_json::to_vec(&serde_json::json!({"type":"Create","id":format!("{}/create/{}",peer.uri(),uuid::Uuid::new_v4()),"actor":actor,"object":{"type":"Note","content":"B1 outage"}})).unwrap();
+    let body=serde_json::to_vec(&serde_json::json!({"type":"Create","id":format!("{}/create/{}",peer.uri(),uuid::Uuid::new_v4()),"actor":actor,"to":["https://www.w3.org/ns/activitystreams#Public"],"object":{"type":"Note","content":"B1 outage"}})).unwrap();
     let digest = format!(
         "SHA-256={}",
         base64::Engine::encode(

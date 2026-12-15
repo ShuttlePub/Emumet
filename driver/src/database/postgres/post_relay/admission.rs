@@ -11,11 +11,12 @@ impl PostgresPostRelayStore {
         }
         Ok(g.links
             .iter()
-            .find(|l| l.state == "active" && l.trust_mode == 3)
+            .find(|l| l.state == "active" && l.perm_collection)
             .map(|l| RelayRecipient {
                 link_id: l.id.clone(),
                 generation: l.generation,
                 origin: l.origin.clone(),
+                receive_private: l.perm_receive_private,
             }))
     }
     pub(super) async fn admit(
@@ -34,15 +35,19 @@ impl PostgresPostRelayStore {
         let current = g
             .links
             .iter()
-            .find(|l| l.state == "active" && l.trust_mode == 3)
+            .find(|l| l.state == "active" && l.perm_collection)
             .map(|l| RelayRecipient {
                 link_id: l.id.clone(),
                 generation: l.generation,
                 origin: l.origin.clone(),
+                receive_private: l.perm_receive_private,
             });
         if current != r.recipient {
             return Err(Report::new(KernelError::Concurrency));
         }
+        // S1: a private (or unclassified) body is not admitted for a link whose private setting is
+        // off, even when it holds the collection. Decided under the gate locks, with the link row.
+        let current = current.filter(|l| l.receive_private || r.audience_private == Some(false));
         let (q, p) = match self.admission_quota(c, &g).await {
             Ok(value) => value,
             Err(e) if matches!(e.current_context(), KernelError::Rejected) => {
@@ -133,7 +138,7 @@ impl PostgresPostRelayStore {
         self.usage(c, &recipient.link_id, 1, bytes, 1).await?;
         self.delta(c, g.profile, 1, bytes, RESERVATION_ROWS, RESERVATION_BYTES)
             .await?;
-        sqlx::query("INSERT INTO post_relay_bodies(receipt,profile_id,link_id,generation,origin,received_at,automatic_expires_at,envelope,logical_bytes) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)").bind(&r.receipt).bind(g.profile).bind(&recipient.link_id).bind(recipient.generation).bind(&recipient.origin).bind(r.received_at).bind(r.received_at+AUTOMATIC_TTL).bind(&r.envelope).bind(bytes).execute(&mut **c).await.convert_error()?;
+        sqlx::query("INSERT INTO post_relay_bodies(receipt,profile_id,link_id,generation,origin,received_at,automatic_expires_at,envelope,logical_bytes,audience_private) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)").bind(&r.receipt).bind(g.profile).bind(&recipient.link_id).bind(recipient.generation).bind(&recipient.origin).bind(r.received_at).bind(r.received_at+AUTOMATIC_TTL).bind(&r.envelope).bind(bytes).bind(r.audience_private).execute(&mut **c).await.convert_error()?;
         sqlx::query("INSERT INTO post_relay_jobs(receipt,due_at) VALUES($1,$2)")
             .bind(&r.receipt)
             .bind(now)

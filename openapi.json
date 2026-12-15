@@ -3236,80 +3236,6 @@
             "bearer_auth": []
           }
         ]
-      },
-      "post": {
-        "tags": [
-          "ProfileLinks"
-        ],
-        "operationId": "register_profile_link",
-        "parameters": [
-          {
-            "name": "profile_nanoid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/RegisterProfileLink"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Same active home",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProfileLinkResponse"
-                }
-              }
-            }
-          },
-          "201": {
-            "description": "Home registered",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProfileLinkResponse"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Invalid or non-allowed origin"
-          },
-          "401": {
-            "description": "Unauthenticated"
-          },
-          "403": {
-            "description": "Not current active owner"
-          },
-          "404": {
-            "description": "Profile absent"
-          },
-          "409": {
-            "description": "Different active home or concurrent owner change"
-          },
-          "422": {
-            "description": "Unsupported trust mode"
-          },
-          "503": {
-            "description": "Retryable database timeout"
-          }
-        },
-        "security": [
-          {
-            "bearer_auth": []
-          }
-        ]
       }
     },
     "/api/v1/profiles/{profile_nanoid}/links/{link_id}": {
@@ -3810,7 +3736,7 @@
         "tags": [
           "OAuth2"
         ],
-        "description": "Retrieve consent request details or auto-accept if skip is configured.",
+        "description": "Retrieve consent request details or auto-accept if skip is configured. A request whose scope contains `emumet:*` is a link consent (contract link-consent-api): it is never auto-accepted and needs the user's Kratos session cookie, which must match the Hydra subject (403 `not_permitted` otherwise, before anything is sent to Hydra).",
         "operationId": "get_consent",
         "parameters": [
           {
@@ -3825,7 +3751,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Consent details for user approval",
+            "description": "Consent details for user approval (`show_consent`), or for a link consent `show_link_consent` {client, requested, groups} or `link_consent_committed` {profile_name, include_private, resume_token}",
             "content": {
               "application/json": {
                 "schema": {
@@ -3835,7 +3761,16 @@
             }
           },
           "302": {
-            "description": "Redirect (auto-accepted or skipped)"
+            "description": "Redirect (auto-accepted or skipped; never for a link consent)"
+          },
+          "400": {
+            "description": "Link consent that cannot be granted (problem+json code invalid_scope / invalid_request; redirect_to is present once Hydra rejected it)"
+          },
+          "403": {
+            "description": "Link consent: no valid session or another subject (problem+json code not_permitted)"
+          },
+          "410": {
+            "description": "Link consent: the challenge expired (code consent_expired, return_origin)"
           },
           "502": {
             "description": "Bad gateway (Hydra error)"
@@ -3867,6 +3802,48 @@
           },
           "502": {
             "description": "Bad gateway (Hydra error)"
+          }
+        }
+      }
+    },
+    "/oauth2/consent/link": {
+      "post": {
+        "tags": [
+          "OAuth2"
+        ],
+        "description": "Accept a link consent: a Profile selection, or a resume with a resume_token.",
+        "operationId": "post_link_consent",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkConsentPostBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "{redirect_to, mode}"
+          },
+          "400": {
+            "description": "invalid_scope / invalid_request"
+          },
+          "403": {
+            "description": "not_permitted"
+          },
+          "409": {
+            "description": "collection_moved / selection_stale / consent_committed / consent_in_progress"
+          },
+          "410": {
+            "description": "consent_expired / consent_restart_required"
+          },
+          "422": {
+            "description": "profile_unavailable / submission_mismatch"
+          },
+          "503": {
+            "description": "temporarily unavailable"
           }
         }
       }
@@ -4666,6 +4643,53 @@
           }
         }
       },
+      "LinkConsentPostBody": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "consent_challenge",
+              "resume_token"
+            ],
+            "properties": {
+              "consent_challenge": {
+                "type": "string"
+              },
+              "resume_token": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "consent_challenge",
+              "submission_id",
+              "profile_id",
+              "selection_token",
+              "include_private"
+            ],
+            "properties": {
+              "consent_challenge": {
+                "type": "string"
+              },
+              "include_private": {
+                "type": "boolean"
+              },
+              "profile_id": {
+                "type": "string"
+              },
+              "selection_token": {
+                "type": "string"
+              },
+              "submission_id": {
+                "type": "string"
+              }
+            }
+          }
+        ],
+        "description": "`POST /oauth2/consent/link`: a selection or a resume."
+      },
       "MarkNotificationsReadRequest": {
         "type": "object",
         "required": [
@@ -5140,7 +5164,6 @@
         "required": [
           "id",
           "origin",
-          "trust_mode",
           "generation",
           "state",
           "actor",
@@ -5165,10 +5188,6 @@
           },
           "state": {
             "type": "string"
-          },
-          "trust_mode": {
-            "type": "integer",
-            "format": "int32"
           },
           "unlink_reason": {
             "type": [
@@ -5585,23 +5604,6 @@
             "$ref": "#/components/schemas/DomainControlMode"
           }
         }
-      },
-      "RegisterProfileLink": {
-        "type": "object",
-        "required": [
-          "origin",
-          "trust_mode"
-        ],
-        "properties": {
-          "origin": {
-            "type": "string"
-          },
-          "trust_mode": {
-            "type": "integer",
-            "format": "int32"
-          }
-        },
-        "additionalProperties": false
       },
       "RegistrationGateNotificationListResponse": {
         "type": "object",
