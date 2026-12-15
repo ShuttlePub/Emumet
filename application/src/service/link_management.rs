@@ -155,7 +155,8 @@ async fn revoke_if_not_regranted<T: LinkManagementUseCase>(
     test_hooks::at(link_id, "before_revoke_check").await;
     let outcome = {
         let worker = deps.clone();
-        let (pair, link_id) = (pair.clone(), link_id.to_owned());
+        let pair = pair.clone();
+        let _hook_id = link_id.to_owned();
         deps.transaction_manager()
             .transaction(move |c| {
                 Box::pin(async move {
@@ -168,7 +169,7 @@ async fn revoke_if_not_regranted<T: LinkManagementUseCase>(
                         return Ok(RevokeOutcome::Regranted);
                     }
                     #[cfg(any(test, feature = "test-mode"))]
-                    test_hooks::at(&link_id, "before_revoke_call").await;
+                    test_hooks::at(&_hook_id, "before_revoke_call").await;
                     let revoked = worker
                         .link_grant_revoker()
                         .revoke(&pair.subject, &pair.client_id)
