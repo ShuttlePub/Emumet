@@ -1,6 +1,7 @@
 //! Ory Hydra admin API client: the `OAuth2FlowGateway` implementation for the login and consent
 //! challenges. The Hydra wire format stays in this file.
 
+use kernel::interfaces::link_management::LinkGrantRevoker;
 use kernel::interfaces::login_consent::{
     AcceptConsent, AcceptLogin, ConsentChallenge, ConsentClient, ConsentRequest, LoginChallenge,
     LoginContext, LoginRequest, OAuth2FlowGateway, RedirectTarget, Rejection, UpstreamError,
@@ -111,6 +112,32 @@ fn upstream_error(error: reqwest::Error) -> UpstreamError {
         UpstreamErrorKind::Unreachable
     };
     UpstreamError::new(kind, format!("Hydra admin API request failed: {error}"))
+}
+
+impl LinkGrantRevoker for HydraAdminClient {
+    /// `DELETE /admin/oauth2/auth/sessions/consent?subject=..&client=..` (Hydra v2.3.0, V0-H6: the only
+    /// narrower route than "all of the subject"): the consent sessions of the pair and their tokens.
+    async fn revoke(&self, subject: &str, client_id: &str) -> Result<(), UpstreamError> {
+        let url = Url::parse_with_params(
+            &format!("{}/admin/oauth2/auth/sessions/consent", self.admin_url),
+            &[("subject", subject), ("client", client_id)],
+        )
+        .expect("base URL was validated at construction time");
+        let response = self
+            .http_client
+            .delete(url)
+            .send()
+            .await
+            .map_err(upstream_error)?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        Err(UpstreamError::new(
+            UpstreamErrorKind::Status(status.as_u16()),
+            format!("Hydra admin API request failed: HTTP status {status}"),
+        ))
+    }
 }
 
 impl OAuth2FlowGateway for HydraAdminClient {

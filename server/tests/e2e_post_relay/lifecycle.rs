@@ -169,7 +169,7 @@ async fn case17_transfer_keeps_the_link_and_only_the_new_owner_can_operate_it() 
     assert_eq!(status, 200, "{links}");
     assert_eq!(links["items"][0]["id"], a.link_id);
     assert_eq!(links["items"][0]["generation"], 1);
-    assert_eq!(links["items"][0]["state"], "active");
+    assert_eq!(links["items"][0]["status"], "active");
     let (status, _) = w.server.unlink(&a.user.jwt, &a.profile, &a.link_id).await;
     assert!(
         status == 403 || status == 404,

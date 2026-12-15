@@ -10,6 +10,7 @@ mod home_link;
 mod http_signing;
 pub mod id;
 mod link_consent;
+mod link_management;
 mod login_consent;
 mod permission;
 mod post_relay;
@@ -42,6 +43,9 @@ pub mod interfaces {
     }
     pub mod link_consent {
         pub use crate::link_consent::*;
+    }
+    pub mod link_management {
+        pub use crate::link_management::*;
     }
     pub mod crypto {
         pub use crate::crypto::*;
@@ -251,6 +255,13 @@ macro_rules! impl_database_delegation {
             type OrganizationRoleLock = <$db_type as $crate::interfaces::link_consent::DependOnOrganizationRoleLock>::OrganizationRoleLock;
             fn organization_role_lock(&self) -> &Self::OrganizationRoleLock {
                 $crate::interfaces::link_consent::DependOnOrganizationRoleLock::organization_role_lock(&self.$field)
+            }
+        }
+
+        impl $crate::interfaces::link_management::DependOnLinkManagementStore for $impl_type {
+            type LinkManagementStore = <$db_type as $crate::interfaces::link_management::DependOnLinkManagementStore>::LinkManagementStore;
+            fn link_management_store(&self) -> &Self::LinkManagementStore {
+                $crate::interfaces::link_management::DependOnLinkManagementStore::link_management_store(&self.$field)
             }
         }
 

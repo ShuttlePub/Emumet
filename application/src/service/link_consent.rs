@@ -928,7 +928,7 @@ impl<T> LinkConsentUseCase for T where
 /// process then writes `<point>.reached` and waits (at most 120 s) for `<point>.go`. The test may also
 /// kill the process while it waits.
 #[cfg(feature = "test-mode")]
-async fn test_stop(point: &str) {
+pub(super) async fn test_stop(point: &str) {
     let Some(dir) = std::env::var_os("EMUMET_TEST_LINK_CONSENT_STOPS") else {
         return;
     };

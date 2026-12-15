@@ -5,7 +5,7 @@ use axum::body::{to_bytes, Body};
 use axum::extract::State;
 use axum::http::{Request, Response, StatusCode};
 use axum::Router;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -30,6 +30,12 @@ pub struct HydraProxy {
     pub accepts_seen: AtomicUsize,
     pub accepts_forwarded: AtomicUsize,
     held: tokio::sync::Notify,
+    /// Revocation DELETEs (`sessions/consent`) that reached the proxy; with `hold_next_revocation()` the
+    /// next one waits (BEFORE it is forwarded to Hydra) until `release_revocation()`.
+    pub revocations_seen: AtomicUsize,
+    hold_revocation: AtomicBool,
+    revocation_reached: tokio::sync::Notify,
+    revocation_release: tokio::sync::Notify,
 }
 
 impl HydraProxy {
@@ -42,6 +48,10 @@ impl HydraProxy {
             accepts_seen: AtomicUsize::new(0),
             accepts_forwarded: AtomicUsize::new(0),
             held: tokio::sync::Notify::new(),
+            revocations_seen: AtomicUsize::new(0),
+            hold_revocation: AtomicBool::new(false),
+            revocation_reached: tokio::sync::Notify::new(),
+            revocation_release: tokio::sync::Notify::new(),
         });
         let app = Router::new().fallback(handle).with_state(proxy.clone());
         tokio::spawn(async move {
@@ -57,6 +67,19 @@ impl HydraProxy {
     /// Lets the held answer of `Fault::HoldResponse` go (a permit is kept if none waits yet).
     pub fn release(&self) {
         self.held.notify_one();
+    }
+
+    pub fn hold_next_revocation(&self) {
+        self.hold_revocation.store(true, Ordering::SeqCst);
+    }
+
+    /// Resolves when a held revocation request is at the proxy (not yet at Hydra).
+    pub async fn revocation_reached(&self) {
+        self.revocation_reached.notified().await;
+    }
+
+    pub fn release_revocation(&self) {
+        self.revocation_release.notify_one();
     }
 
     pub fn seen(&self) -> usize {
@@ -102,6 +125,16 @@ async fn forward(request: Request<Body>) -> Response<Body> {
 }
 
 async fn handle(State(proxy): State<Arc<HydraProxy>>, request: Request<Body>) -> Response<Body> {
+    if request.method() == axum::http::Method::DELETE
+        && request.uri().path().ends_with("/sessions/consent")
+    {
+        proxy.revocations_seen.fetch_add(1, Ordering::SeqCst);
+        if proxy.hold_revocation.swap(false, Ordering::SeqCst) {
+            proxy.revocation_reached.notify_one();
+            proxy.revocation_release.notified().await;
+        }
+        return forward(request).await;
+    }
     let is_accept = request.method() == axum::http::Method::PUT
         && request.uri().path().ends_with("/requests/consent/accept");
     if !is_accept {

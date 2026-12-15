@@ -1049,3 +1049,586 @@ async fn case43_with_the_private_setting_off_only_an_activity_addressed_to_publi
         w.receiver.accepted().len()
     );
 }
+
+async fn grant_of(w: &World, link: &str) -> String {
+    sqlx::query_scalar("SELECT grant_id FROM profile_links WHERE id = $1")
+        .bind(link)
+        .fetch_one(&w.db.iso.pool)
+        .await
+        .unwrap()
+}
+
+/// U5 against the real Hydra: the private setting changes only the setting (the refresh token of
+/// the grant still exchanges and keeps its `grant_id`); an unlink that leaves the pair another
+/// active link does not revoke; the unlink that leaves none revokes the `(subject, client)` pair at
+/// Hydra, so that the refresh tokens of the pair stop exchanging; an unlink repeated is a 409.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the T1 stack: bash e2e/post-relay/run.sh"]
+async fn case44_the_management_api_revokes_at_the_real_hydra_only_after_the_last_unlink_of_the_pair(
+) {
+    let w = World::setup().await;
+    let emumet = w.server.base.clone();
+    let user = w.user("c44").await;
+    let (_, p1) = w
+        .server
+        .create_account(&user.jwt, &format!("t1_c44a_{}", short()))
+        .await;
+    let (_, p2) = w
+        .server
+        .create_account(&user.jwt, &format!("t1_c44b_{}", short()))
+        .await;
+    let origin = home(3);
+    let client = ory::client_id_of(&origin).await;
+    let (first, _, _) = consent_tokens(&emumet, &user.email, &p1, &origin, true).await;
+    let (sibling, _, _) = consent_tokens(&emumet, &user.email, &p2, &origin, true).await;
+    let (l1, l2) = (first.link_id(), sibling.link_id());
+
+    // The private setting off: only the setting changes. The grant and the token are the consent's.
+    let (status, body) = w
+        .server
+        .api(
+            "PATCH",
+            &format!("/api/v1/profiles/{p1}/links/{l1}"),
+            &user.jwt,
+            Some(json!({"receive_private": false})),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["permissions"]["receive_private"], false);
+    assert_eq!(grant_of(&w, &l1).await, first.grant_id());
+    let first = ory::refresh(&client, &first.refresh)
+        .await
+        .expect("a PATCH revokes nothing at Hydra");
+    assert_eq!(first.grant_id(), grant_of(&w, &l1).await);
+
+    // One of the two links of the pair: unlinked, the pair still has an active link, nothing is
+    // revoked: both refresh tokens still exchange.
+    let (status, body) = w.server.unlink(&user.jwt, &p1, &l1).await;
+    assert_eq!(status, 204, "{body}");
+    let first = ory::refresh(&client, &first.refresh)
+        .await
+        .expect("not the last link of the pair: no revocation");
+    let sibling = ory::refresh(&client, &sibling.refresh)
+        .await
+        .expect("the sibling is untouched");
+    // Unlinking again is a 409 and revokes nothing.
+    let (status, body) = w.server.unlink(&user.jwt, &p1, &l1).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["code"], "link_already_unlinked");
+    let sibling = ory::refresh(&client, &sibling.refresh)
+        .await
+        .expect("a 409 revokes nothing");
+
+    // The last link of the pair: the pair is revoked at Hydra after the commit.
+    let (status, body) = w.server.unlink(&user.jwt, &p2, &l2).await;
+    assert_eq!(status, 204, "{body}");
+    for (what, token) in [("first", &first.refresh), ("sibling", &sibling.refresh)] {
+        let refused = ory::refresh(&client, token)
+            .await
+            .expect_err("the pair was revoked at Hydra");
+        eprintln!(
+            "[LM-06/e2e] {what} refresh after the last unlink: HTTP {} {}",
+            refused.0, refused.1
+        );
+        assert!(
+            refused.0 == 400 || refused.0 == 401,
+            "{what}: {} {}",
+            refused.0,
+            refused.1
+        );
+    }
+    for (kind, expected) in [
+        ("link_consented", 2_i64),
+        ("link_private_changed", 1),
+        ("link_unlinked", 2),
+    ] {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM link_audits a JOIN profile_links l ON l.id = a.link_id WHERE l.client_id = $1 AND a.kind = $2",
+        )
+        .bind(&client)
+        .bind(kind)
+        .fetch_one(&w.db.iso.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            n, expected,
+            "{kind} audits (the repeated unlink wrote none)"
+        );
+    }
+}
+
+/// U5, the order "the revocation is processed -> the pair is linked again": the later grant is
+/// outside the revocation and refreshes; the revoked grant does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the T1 stack: bash e2e/post-relay/run.sh"]
+async fn case45_a_pair_linked_again_after_its_revocation_refreshes() {
+    let w = World::setup().await;
+    let emumet = w.server.base.clone();
+    let user = w.user("c45").await;
+    let (_, profile) = w
+        .server
+        .create_account(&user.jwt, &format!("t1_c45_{}", short()))
+        .await;
+    let origin = home(4);
+    let client = ory::client_id_of(&origin).await;
+
+    let (old, body, _) = consent_tokens(&emumet, &user.email, &profile, &origin, true).await;
+    assert_eq!(body["mode"], "new");
+    let (status, body) = w.server.unlink(&user.jwt, &profile, &old.link_id()).await;
+    assert_eq!(status, 204, "{body}");
+    ory::refresh(&client, &old.refresh)
+        .await
+        .expect_err("the last unlink revoked the pair");
+
+    let (later, body, _) = consent_tokens(&emumet, &user.email, &profile, &origin, true).await;
+    assert_eq!(
+        body["mode"], "new",
+        "an unlinked link is not reused: {body}"
+    );
+    assert_ne!(later.link_id(), old.link_id());
+    let refreshed = ory::refresh(&client, &later.refresh)
+        .await
+        .expect("the grant created after the revocation refreshes");
+    assert_eq!(refreshed.grant_id(), grant_of(&w, &later.link_id()).await);
+    assert_eq!(refreshed.link_id(), later.link_id());
+    eprintln!(
+        "[LM-06/e2e] re-linked after the revocation: new link {} refreshes, grant {}",
+        later.link_id(),
+        refreshed.grant_id()
+    );
+}
+
+/// U5 (CB-05), against the real Hydra: the revocation request of the last unlink of a pair is held
+/// at the proxy BEFORE Hydra sees it. A consent for the same pair on another Profile is submitted
+/// meanwhile: its commit waits for the revocation (nothing of it is visible), lands after it, and
+/// the grant it creates is newer than the revocation, so its refresh token exchanges, while the
+/// revoked grant's does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the T1 stack: bash e2e/post-relay/run.sh"]
+async fn case46_a_consent_for_the_pair_waits_for_the_revocation_in_flight_and_its_grant_survives() {
+    let w = World::setup().await;
+    let proxy = HydraProxy::start().await;
+    let mut config = w.config.clone();
+    config.port = None;
+    config.worker_id = 3;
+    config.sender = false;
+    config.hydra_admin = Some(proxy.url.clone());
+    let faulted = Emumet::start(&config).await;
+    let emumet = faulted.base.clone();
+
+    let user = w.user("c46").await;
+    let (_, p1) = w
+        .server
+        .create_account(&user.jwt, &format!("t1_c46a_{}", short()))
+        .await;
+    let (_, p2) = w
+        .server
+        .create_account(&user.jwt, &format!("t1_c46b_{}", short()))
+        .await;
+    let origin = home(6);
+    let client = ory::client_id_of(&origin).await;
+    let (old, _, _) = consent_tokens(&emumet, &user.email, &p1, &origin, true).await;
+
+    // The consent screen of the second Profile is shown before the revocation starts.
+    let flow = LinkFlow::start(&user.email, &origin).await;
+    let (status, screen) = flow.get(&emumet).await;
+    assert_eq!(status, 200, "{screen}");
+    let choice = LinkFlow::choice(&screen, &p2).expect("the second Profile is selectable");
+    let selection = flow.selection(&choice, "t1-c46-0001", true);
+
+    // The last unlink of the pair; its revocation is held at the proxy, not yet at Hydra.
+    proxy.hold_next_revocation();
+    let unlink = {
+        let (url, jwt) = (
+            format!("{emumet}/api/v1/profiles/{p1}/links/{}", old.link_id()),
+            user.jwt.clone(),
+        );
+        tokio::spawn(async move {
+            reqwest::Client::new()
+                .delete(url)
+                .bearer_auth(jwt)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(30), proxy.revocation_reached())
+        .await
+        .expect("the revocation request is at the proxy");
+
+    let post = {
+        let (emumet, selection) = (emumet.clone(), selection.clone());
+        tokio::spawn(async move {
+            let (status, body) = flow.post(&emumet, &selection).await;
+            (flow, status, body)
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        !post.is_finished(),
+        "the consent commit waits for the revocation in flight"
+    );
+    let active: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM profile_links WHERE client_id = $1 AND state = 'active'",
+    )
+    .bind(&client)
+    .fetch_one(&w.db.iso.pool)
+    .await
+    .unwrap();
+    assert_eq!(active, 0, "nothing of the waiting consent is committed");
+    let held = ory::refresh(&client, &old.refresh)
+        .await
+        .expect("Hydra has not seen the revocation yet");
+
+    proxy.release_revocation();
+    assert_eq!(unlink.await.unwrap(), 204);
+    let (mut flow, status, body) = post.await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    let later = flow.finish(body["redirect_to"].as_str().unwrap()).await;
+    assert_eq!(
+        proxy
+            .revocations_seen
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    let refused = ory::refresh(&client, &held.refresh)
+        .await
+        .expect_err("the old grant was revoked");
+    let refreshed = ory::refresh(&client, &later.refresh)
+        .await
+        .expect("the grant created after the revocation refreshes");
+    assert_eq!(refreshed.grant_id(), grant_of(&w, &later.link_id()).await);
+    eprintln!(
+        "[LM-06/e2e] consent waited for the held revocation (1.5 s, nothing committed), then committed; old refresh: HTTP {}; later grant refresh: ok",
+        refused.0
+    );
+}
+
+/// U5 (CB-05, LM-06), the order "the unlink commits -> a real consent for the same pair completes ->
+/// the revocation processing resumes", with the real Hydra: the unlink stops (test-mode stop point)
+/// after its commit and before the revocation's re-check; a consent for the pair on another Profile
+/// then runs to the end (code exchange included). The revocation then finds the pair linked again:
+/// Hydra sees no revocation at all and the refresh token of the later grant exchanges.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the T1 stack: bash e2e/post-relay/run.sh"]
+async fn case47_a_consent_completed_between_the_unlink_commit_and_the_revocation_check_keeps_the_pair(
+) {
+    let w = World::setup().await;
+    let proxy = HydraProxy::start().await;
+    let stops = super::emumet::working_dir();
+    let stops_dir = stops.path().to_path_buf();
+    let mut config = w.config.clone().env(
+        "EMUMET_TEST_LINK_CONSENT_STOPS",
+        stops_dir.to_str().unwrap(),
+    );
+    config.port = None;
+    config.worker_id = 4;
+    config.sender = false;
+    config.hydra_admin = Some(proxy.url.clone());
+    let stopper = Emumet::start(&config).await;
+    let emumet = stopper.base.clone();
+
+    let user = w.user("c47").await;
+    let (_, p1) = w
+        .server
+        .create_account(&user.jwt, &format!("t1_c47a_{}", short()))
+        .await;
+    let (_, p2) = w
+        .server
+        .create_account(&user.jwt, &format!("t1_c47b_{}", short()))
+        .await;
+    let origin = home(7);
+    let client = ory::client_id_of(&origin).await;
+    let (old, _, _) = consent_tokens(&emumet, &user.email, &p1, &origin, true).await;
+
+    std::fs::write(stops_dir.join("mgmt_before_revoke_check.arm"), b"").unwrap();
+    let unlink = {
+        let (url, jwt) = (
+            format!("{emumet}/api/v1/profiles/{p1}/links/{}", old.link_id()),
+            user.jwt.clone(),
+        );
+        tokio::spawn(async move {
+            reqwest::Client::new()
+                .delete(url)
+                .bearer_auth(jwt)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        })
+    };
+    wait_for(&stops_dir.join("mgmt_before_revoke_check.reached")).await;
+    let state: String = sqlx::query_scalar("SELECT state FROM profile_links WHERE id = $1")
+        .bind(old.link_id())
+        .fetch_one(&w.db.iso.pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "unlinked", "the unlink is committed");
+    assert_eq!(
+        proxy
+            .revocations_seen
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+
+    // A real consent for the same pair, on another Profile, completes while the revocation waits.
+    let (later, body, _) = consent_tokens(&emumet, &user.email, &p2, &origin, true).await;
+    assert_eq!(body["mode"], "new", "{body}");
+    let later_grant: String =
+        sqlx::query_scalar("SELECT grant_id FROM profile_links WHERE id = $1")
+            .bind(later.link_id())
+            .fetch_one(&w.db.iso.pool)
+            .await
+            .unwrap();
+
+    std::fs::write(stops_dir.join("mgmt_before_revoke_check.go"), b"").unwrap();
+    assert_eq!(unlink.await.unwrap(), 204);
+    assert_eq!(
+        proxy
+            .revocations_seen
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the revocation found the pair linked again: Hydra was not called"
+    );
+    let refreshed = ory::refresh(&client, &later.refresh)
+        .await
+        .expect("the grant created after the unlink refreshes");
+    assert_eq!(refreshed.grant_id(), later_grant);
+    ory::refresh(&client, &old.refresh)
+        .await
+        .expect("nothing was revoked: the old refresh token of the pair still exchanges");
+    eprintln!("[LM-06/e2e] unlink commit -> real consent for the pair -> revocation resumed: Hydra calls 0, later grant refresh ok");
+}
+
+fn c48_activity(w: &World, extra: Value, object: Value) -> Value {
+    let mut activity = json!({
+        "type": "Create", "id": w.peer.activity_id(), "actor": w.peer.actor.clone(), "object": object,
+    });
+    for (k, v) in extra.as_object().unwrap() {
+        activity[k] = v.clone();
+    }
+    activity
+}
+
+async fn c48_bodies(w: &World, link: &str, private_or_unclassified: bool) -> i64 {
+    let sql = if private_or_unclassified {
+        "SELECT count(*) FROM post_relay_bodies WHERE link_id = $1 AND audience_private IS NOT FALSE"
+    } else {
+        "SELECT count(*) FROM post_relay_bodies WHERE link_id = $1"
+    };
+    sqlx::query_scalar(sql)
+        .bind(link)
+        .fetch_one(&w.db.iso.pool)
+        .await
+        .unwrap()
+}
+
+async fn c48_patch(w: &World, jwt: &str, profile: &str, link: &str, on: bool) {
+    let (status, body) = w
+        .server
+        .api(
+            "PATCH",
+            &format!("/api/v1/profiles/{profile}/links/{link}"),
+            jwt,
+            Some(json!({"receive_private": on})),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["permissions"]["receive_private"], on);
+}
+
+/// U5 (CB-02, CB-03, LM-05), real deliveries after the PATCH. A link made by a real consent (private
+/// requested and given) holds the collection, its receiver is down (503) while the private, the
+/// unclassified and the public body are queued; the PATCH to off cancels the unsent private and
+/// unclassified bodies; with the receiver back only the public body is delivered, private bodies
+/// arriving with the setting off are not accepted, and after the PATCH back to on the cancelled bodies
+/// stay unsent while a new private body is delivered. A second client then takes the collection: the
+/// first link (setting on) receives nothing at all, and its PATCHes change nothing for the holder's
+/// receiver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the T1 stack: bash e2e/post-relay/run.sh"]
+async fn case48_the_private_setting_off_cancels_and_stops_real_deliveries_with_and_without_the_collection(
+) {
+    let w = World::setup().await;
+    let user = w.user("c48").await;
+    let (_, profile) = w
+        .server
+        .create_account(&user.jwt, &format!("t1_c48_{}", short()))
+        .await;
+    let (tokens, body, _) =
+        consent_tokens(&w.server.base, &user.email, &profile, &home(1), true).await;
+    assert_eq!(body["mode"], "new");
+    let a = tokens.link_id();
+    w.db.point_link_at(&a, &w.receiver.origin).await;
+    let flags: (bool, bool) = sqlx::query_as(
+        "SELECT perm_receive_private, perm_collection FROM profile_links WHERE id = $1",
+    )
+    .bind(&a)
+    .fetch_one(&w.db.iso.pool)
+    .await
+    .unwrap();
+    assert_eq!(flags, (true, true), "c2 on and the collection");
+
+    let public = "https://www.w3.org/ns/activitystreams#Public";
+    let dm = |w: &World, text: &str| {
+        c48_activity(
+            w,
+            json!({"to": [format!("{}/ap/profiles/{profile}", PUBLIC)]}),
+            json!({"type": "Note", "content": text}),
+        )
+    };
+    let followers = c48_activity(
+        &w,
+        json!({"to": ["https://remote.example/followers"], "cc": []}),
+        json!({"type": "Note", "content": "followers"}),
+    );
+    let unclassified = c48_activity(&w, json!({}), json!({"type": "Note", "content": "plain"}));
+    let public_body = c48_activity(
+        &w,
+        json!({"to": [public], "cc": []}),
+        json!({"type": "Note", "content": "public"}),
+    );
+
+    // The receiver is down: everything the setting admits is queued and stays unsent.
+    w.receiver.set_default(Behavior::Status(503));
+    let first_dm = dm(&w, "dm-1");
+    for activity in [&first_dm, &followers, &unclassified, &public_body] {
+        assert_eq!(
+            w.peer
+                .deliver_json(&w.server, &profile, activity)
+                .await
+                .status(),
+            202
+        );
+    }
+    eventually("four bodies queued", Duration::from_secs(30), || async {
+        c48_bodies(&w, &a, false).await == 4
+    })
+    .await;
+    eventually(
+        "an attempt reached the down receiver",
+        Duration::from_secs(60),
+        || async { !w.receiver.attempts().is_empty() },
+    )
+    .await;
+    assert!(w.receiver.accepted().is_empty());
+
+    // Off: the unsent private and unclassified bodies are cancelled, the public one stays.
+    c48_patch(&w, &user.jwt, &profile, &a, false).await;
+    assert_eq!(
+        c48_bodies(&w, &a, false).await,
+        1,
+        "only the public body is left"
+    );
+    assert_eq!(c48_bodies(&w, &a, true).await, 0);
+    // With the collection and the setting off, private bodies are not accepted any more.
+    for activity in [&dm(&w, "dm-2"), &followers, &unclassified] {
+        let status = w
+            .peer
+            .deliver_json(&w.server, &profile, activity)
+            .await
+            .status();
+        eprintln!("[LM-05/e2e] private body with the setting off: inbox status {status}");
+    }
+    assert_eq!(c48_bodies(&w, &a, false).await, 1, "nothing new was stored");
+
+    // The receiver is back: only the public body is delivered.
+    w.receiver.set_default(Behavior::Accept);
+    let got = w.receiver.wait_accepted(1, Duration::from_secs(120)).await;
+    assert_eq!(got[0].raw_body, serde_json::to_vec(&public_body).unwrap());
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(w.receiver.accepted().len(), 1, "no private body was sent");
+
+    // On again: the cancelled bodies do not come back; a new private body is delivered.
+    c48_patch(&w, &user.jwt, &profile, &a, true).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        w.receiver.accepted().len(),
+        1,
+        "cancelled bodies stay cancelled"
+    );
+    assert_eq!(c48_bodies(&w, &a, true).await, 0);
+    let later_dm = dm(&w, "dm-3");
+    assert_eq!(
+        w.peer
+            .deliver_json(&w.server, &profile, &later_dm)
+            .await
+            .status(),
+        202
+    );
+    let got = w.receiver.wait_accepted(2, Duration::from_secs(60)).await;
+    assert_eq!(got[1].raw_body, serde_json::to_vec(&later_dm).unwrap());
+    eprintln!("[LM-05/e2e] holder: off cancelled 3 unsent bodies, only the public one was delivered, on again sent only the new private body");
+
+    // Without the collection: a second client takes it; the first link keeps c2 on but is no
+    // longer served at all, and the holder (c2 not requested) gets only public bodies.
+    let (_, p2) = w
+        .server
+        .create_account(&user.jwt, &format!("t1_c48b_{}", short()))
+        .await;
+    let (ta, _, _) = consent_tokens(&w.server.base, &user.email, &p2, &home(2), true).await;
+    let (tb, body, _) = consent_tokens(&w.server.base, &user.email, &p2, &home(3), false).await;
+    assert_eq!(body["mode"], "new", "{body}");
+    let (a2, b2) = (ta.link_id(), tb.link_id());
+    w.db.point_link_at(&a2, &w.receiver.origin).await;
+    w.db.point_link_at(&b2, &w.receiver2.origin).await;
+    let flags: (bool, bool, bool) = sqlx::query_as(
+        "SELECT perm_receive_private, perm_collection, \
+                (SELECT perm_collection FROM profile_links WHERE id = $2) \
+           FROM profile_links WHERE id = $1",
+    )
+    .bind(&a2)
+    .bind(&b2)
+    .fetch_one(&w.db.iso.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        flags,
+        (true, false, true),
+        "A: c2 on, no collection; B holds it"
+    );
+    let base = w.receiver.accepted().len();
+    let public2 = c48_activity(
+        &w,
+        json!({"to": [public], "cc": []}),
+        json!({"type": "Note", "content": "public-2"}),
+    );
+    let dm2 = c48_activity(
+        &w,
+        json!({"to": [format!("{}/ap/profiles/{p2}", PUBLIC)]}),
+        json!({"type": "Note", "content": "dm-p2"}),
+    );
+    c48_patch(&w, &user.jwt, &p2, &a2, false).await;
+    for activity in [&public2, &dm2] {
+        w.peer.deliver_json(&w.server, &p2, activity).await;
+    }
+    let got = w.receiver2.wait_accepted(1, Duration::from_secs(90)).await;
+    assert_eq!(got[0].raw_body, serde_json::to_vec(&public2).unwrap());
+    c48_patch(&w, &user.jwt, &p2, &a2, true).await;
+    let dm3 = c48_activity(
+        &w,
+        json!({"to": [format!("{}/ap/profiles/{p2}", PUBLIC)]}),
+        json!({"type": "Note", "content": "dm-p2-2"}),
+    );
+    w.peer.deliver_json(&w.server, &p2, &dm3).await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(
+        w.receiver2.accepted().len(),
+        1,
+        "the holder (c2 not requested) received only the public body"
+    );
+    assert_eq!(
+        w.receiver.accepted().len(),
+        base,
+        "the link without the collection received nothing"
+    );
+    assert_eq!(
+        c48_bodies(&w, &a2, false).await,
+        0,
+        "no body was ever stored for it"
+    );
+    eprintln!("[LM-05/e2e] no collection: link A (c2 on, PATCH off/on) got 0 bodies; holder B got only the public body");
+}
