@@ -14,6 +14,7 @@ Emumet の実装 (U1) と frontends の BFF (U2) は、[examples/](examples/) �
 
 - エラーは `application/problem+json` で、`code` を必ず付ける (Emumet の共通の helper)。例の `problem` は `code` と拡張メンバーだけを書く (`type`・`title`・`detail` は比べない)。
 - subject の一致 (Hydra で確かめた subject が今のセッションと一致すること) は、GET と POST の**すべての経路の前提** (D111)。一致しなければ 403 `not_permitted` で、確定内容も `resume_token` も verifier も含めない。
+- **link 同意の認証**: BFF は link 同意の GET・POST で `ory_kratos_session` cookie を Emumet に転送する。Emumet は Kratos whoami の identity ID を Hydra consent request の `subject` と照合する。GET は照合対象の `subject` を得るため consent request を取得した後、画面を返す前、E9 の発行条件判定や Hydra への accept/reject より先に照合する。選択 POST は処理・accept より先に同じ照合を行い、再開 GET/POST は Hydra request から確認して保存した subject に対して照合する。cookie がない・無効、または subject が一致しない場合は 403 `not_permitted` (problem+json)。Hydra への accept/reject と `redirect_to` の返却は行わない。
 - 不透明な値 (`profile_id`、`same_client_link_id`、`selection_token`、`resume_token`、`submission_id`、`redirect_to`、challenge) は、例では記号の値を使う。実際の GET の応答を例と比べるときは、これらの値を正規化してから比べる。
 - 判定の順序 (確定前): subject → 権限 (組織の role。403 `not_permitted`) → 利用可否 (422 `profile_unavailable`) → 比較値 (`selection_token`) の照合 (409)。
 
@@ -121,6 +122,8 @@ refresh token を出すには、**client の登録に `refresh_token` の grant 
 署名用の audience を要求していない要求は `invalid_request`、必須の 3 許可が要求されていない場合は `invalid_scope`。どれも link・`grant_id` (再同意なら旧 grant)・コレクション・監査を変えない。
 
 **待つべき挙動**: 利用者には同意の選択を出さず、Hydra の reject を通じて接続元に OAuth のエラー (`error=invalid_scope` など) で戻す。その実装の方式は任せる。
+
+**E9 の GET の確定処理**: 上記の認証照合の後に Hydra へ reject を送り、reject が成功した場合に限り 400 problem+json (`code` は `invalid_scope`。署名用 audience 未要求は `invalid_request`) と Hydra 応答の `redirect_to` を返す。reject が Hydra に届かない、または失敗した場合は 5xx とし、`redirect_to` は返さない。BFF は 400 応答に `redirect_to` があればそこへ遷移し、なければ失敗画面を表示する。
 
 ## 確定の中身 (D111・D103)
 
