@@ -2,10 +2,9 @@
 use crate::api::resolve_auth_account_id;
 use crate::auth::OidcAuthInfo;
 use crate::handler::AppModule;
-use application::service::home_link::HomeLinkUseCase;
-use application::service::session_context::OrganizationContext;
+use application::service::link_management::LinkManagementUseCase;
 use axum::extract::FromRef;
-use kernel::interfaces::home_link::HomeLink;
+use kernel::interfaces::link_management::{LinkItem, LinkListView, ManageResult};
 use kernel::KernelError;
 use std::sync::Arc;
 #[derive(Clone)]
@@ -16,21 +15,31 @@ impl ProfileLinkApi {
     pub async fn list(
         &self,
         auth: OidcAuthInfo,
-        org: Option<&OrganizationContext>,
         profile: &str,
-    ) -> error_stack::Result<Vec<HomeLink>, KernelError> {
+    ) -> error_stack::Result<ManageResult<LinkListView>, KernelError> {
         let auth = resolve_auth_account_id(&self.module, auth).await?;
-        self.module.list_home_links(&auth, org, profile).await
+        self.module.list_profile_links(&auth, profile).await
+    }
+    pub async fn set_private(
+        &self,
+        auth: OidcAuthInfo,
+        profile: &str,
+        id: &str,
+        enabled: bool,
+    ) -> error_stack::Result<ManageResult<LinkItem>, KernelError> {
+        let auth = resolve_auth_account_id(&self.module, auth).await?;
+        self.module
+            .set_profile_link_private(&auth, profile, id, enabled)
+            .await
     }
     pub async fn unlink(
         &self,
         auth: OidcAuthInfo,
-        org: Option<&OrganizationContext>,
         profile: &str,
         id: &str,
-    ) -> error_stack::Result<(), KernelError> {
+    ) -> error_stack::Result<ManageResult<()>, KernelError> {
         let auth = resolve_auth_account_id(&self.module, auth).await?;
-        self.module.unlink_home_link(&auth, org, profile, id).await
+        self.module.unlink_profile_link(&auth, profile, id).await
     }
 }
 impl FromRef<AppModule> for ProfileLinkApi {

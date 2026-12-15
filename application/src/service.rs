@@ -6,6 +6,7 @@ pub mod domain_control;
 pub mod domain_follow_guard;
 pub mod home_link;
 pub mod link_consent;
+pub mod link_management;
 pub mod login_consent;
 pub mod media;
 pub mod organization;

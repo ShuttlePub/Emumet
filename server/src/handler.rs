@@ -23,6 +23,7 @@ use kernel::interfaces::crypto::{
 };
 use kernel::interfaces::http_signing::{DependOnHttpSignatureVerifier, DependOnHttpSigner};
 use kernel::interfaces::link_consent::DependOnLinkConsentSealer;
+use kernel::interfaces::link_management::DependOnLinkGrantRevoker;
 use kernel::interfaces::login_consent::{
     DependOnIdentitySessionVerifier, DependOnOAuth2FlowGateway,
 };
@@ -602,6 +603,13 @@ impl AppModule {
     ) -> Self {
         self.home_origin_policy = policy;
         self
+    }
+}
+
+impl DependOnLinkGrantRevoker for AppModule {
+    type LinkGrantRevoker = HydraAdminClient;
+    fn link_grant_revoker(&self) -> &Self::LinkGrantRevoker {
+        &self.hydra_admin_client
     }
 }
 

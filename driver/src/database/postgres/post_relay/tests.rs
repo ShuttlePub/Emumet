@@ -1,5 +1,6 @@
 use super::*;
 mod consent;
+mod link_management;
 mod measurement;
 mod scheduler;
 use crate::database::postgres::isolated_db::IsolatedDatabase;

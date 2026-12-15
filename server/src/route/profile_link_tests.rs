@@ -4,6 +4,7 @@ use crate::route::profile_graph_test_support::{GraphWorld, LocalProfile, User};
 use application::dto::organization::CreateOrganizationDto;
 use application::projection::ProjectAccountBatch;
 use application::service::home_link::HomeLinkUseCase;
+use application::service::link_management::LinkManagementUseCase;
 use application::service::organization::CreateOrganizationUseCase;
 use application::service::profile_transfer::{
     AcceptProfileTransferRequestUseCase, RequestProfileTransferUseCase,
@@ -17,6 +18,7 @@ use kernel::interfaces::database::{
     DatabaseConnection, DependOnDatabaseConnection, Transaction, TransactionalDatabaseConnection,
 };
 use kernel::interfaces::home_link::{DependOnHomeLinkStore, HomeLinkStore};
+use kernel::interfaces::link_management::{status_of, LinkItem, ManageDenied};
 use kernel::interfaces::repository::{AggregateRepository, DependOnAccountRepository};
 use kernel::prelude::entity::{Account, AccountEvent, AccountId, EventVersion};
 use serde_json::{json, Value};
@@ -92,7 +94,27 @@ async fn register(w: &GraphWorld, u: &User, p: &LocalProfile) -> Value {
         .await
         .unwrap();
     assert!(created);
-    serde_json::to_value(crate::schema::profile_link::ProfileLinkResponse::from(link)).unwrap()
+    let item = LinkItem {
+        status: status_of(&link),
+        relink_available: false,
+        link,
+    };
+    serde_json::to_value(crate::schema::profile_link::ProfileLinkResponse::from(item)).unwrap()
+}
+async fn listed(
+    w: &GraphWorld,
+    u: &User,
+    p: &LocalProfile,
+) -> Vec<kernel::interfaces::home_link::HomeLink> {
+    w.module
+        .list_profile_links(&u.auth_account_id, &p.nanoid)
+        .await
+        .unwrap()
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|i| i.link)
+        .collect()
 }
 async fn owner(w: &GraphWorld, p: &LocalProfile) -> AccountId {
     AccountId::new(
@@ -184,14 +206,17 @@ async fn home_link_api_auth_origin_modes_and_idempotency_including_non_actor_pro
             .0,
         StatusCode::FORBIDDEN
     );
-    for _ in 0..2 {
-        assert_eq!(
-            request(&w, Some(&u), "DELETE", &delete, None, None).await.0,
-            StatusCode::NO_CONTENT
-        );
-    }
+    assert_eq!(
+        request(&w, Some(&u), "DELETE", &delete, None, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    // A second unlink is not a success: 409, and nothing is written.
+    let (status, problem) = request(&w, Some(&u), "DELETE", &delete, None, None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(problem["code"], "link_already_unlinked");
     let (_, ls) = request(&w, Some(&u), "GET", &base, None, None).await;
-    assert_eq!(ls["items"][0]["state"], "unlinked");
+    assert_eq!(ls["items"][0]["status"], "unlinked");
+    assert_eq!(ls["items"][0]["unlink_reason"], "owner");
     assert_eq!(ls["items"][0]["generation"], 2);
 }
 #[test_with::env(DATABASE_URL)]
@@ -239,26 +264,34 @@ async fn home_link_transfer_preserves_identity_and_old_owner_cannot_list_registe
         .await
         .unwrap();
     let base = format!("/api/v1/profiles/{}/links", p.nanoid);
-    for (method, path, body) in [
-        ("GET", base.clone(), None),
-        (
-            "DELETE",
-            format!("{base}/{}", l["id"].as_str().unwrap()),
-            None,
-        ),
-    ] {
-        assert_eq!(
-            request(&w, Some(&old), method, &path, body, None).await.0,
-            StatusCode::FORBIDDEN
-        );
-    }
-    // Organization context remains required, even for the organization creator.
+    // The previous owner is now an ordinary Member of the owning organization: it can look at the
+    // links but cannot unlink; there is no owner shortcut left.
+    let (status, seen) = request(&w, Some(&old), "GET", &base, None, None).await;
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        request(&w, Some(&new), "GET", &base, None, None).await.0,
+        seen["viewer"],
+        json!({"can_manage": false, "org_role": "member"})
+    );
+    assert_eq!(
+        request(
+            &w,
+            Some(&old),
+            "DELETE",
+            &format!("{base}/{}", l["id"].as_str().unwrap()),
+            None,
+            None
+        )
+        .await
+        .0,
         StatusCode::FORBIDDEN
     );
-    let (s, ls) = request(&w, Some(&new), "GET", &base, None, Some(&org.account_id)).await;
+    // The organization's Owner needs no organization header: the role comes from the membership.
+    let (s, ls) = request(&w, Some(&new), "GET", &base, None, None).await;
     assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        ls["viewer"],
+        json!({"can_manage": true, "org_role": "owner"})
+    );
     assert_eq!(ls["items"][0], l);
     {
         use kernel::interfaces::post_relay::{
@@ -304,7 +337,7 @@ async fn home_link_transfer_preserves_identity_and_old_owner_cannot_list_registe
         tx.commit().await.unwrap();
     }
     w.module.project_batch().await.unwrap();
-    let (_, again) = request(&w, Some(&new), "GET", &base, None, Some(&org.account_id)).await;
+    let (_, again) = request(&w, Some(&new), "GET", &base, None, None).await;
     assert_eq!(again, ls);
 }
 #[test_with::env(DATABASE_URL)]
@@ -320,11 +353,7 @@ async fn home_link_projector_same_batch_deactivate_reactivate_and_stale_replay_k
     raw_event(&w, &a, AccountEvent::Deactivated).await;
     raw_event(&w, &a, AccountEvent::Reactivated).await;
     w.module.project_batch().await.unwrap();
-    let ls = w
-        .module
-        .list_home_links(&u.auth_account_id, None, &p.nanoid)
-        .await
-        .unwrap();
+    let ls = listed(&w, &u, &p).await;
     assert_eq!(ls[0].id, old["id"].as_str().unwrap());
     assert_eq!(ls[0].state, "unlinked");
     assert_eq!(ls[0].generation, 2);
@@ -344,11 +373,7 @@ async fn home_link_projector_same_batch_deactivate_reactivate_and_stale_replay_k
             .unwrap();
         w.module.project_batch().await.unwrap();
     }
-    let ls = w
-        .module
-        .list_home_links(&u.auth_account_id, None, &p.nanoid)
-        .await
-        .unwrap();
+    let ls = listed(&w, &u, &p).await;
     assert_eq!(ls.iter().filter(|l| l.state == "active").count(), 1);
     assert!(ls
         .iter()
@@ -382,11 +407,7 @@ async fn home_link_projector_physical_delete_retains_ledger_and_reactivation_doe
     );
     raw_event(&w, &a, AccountEvent::Reactivated).await;
     w.module.project_batch().await.unwrap();
-    let links = w
-        .module
-        .list_home_links(&u.auth_account_id, None, &p.nanoid)
-        .await
-        .unwrap();
+    let links = listed(&w, &u, &p).await;
     assert_eq!(links.len(), 1);
     assert_eq!(links[0].state, "unlinked");
 }
@@ -496,7 +517,10 @@ async fn home_link_all_three_revokers_serialize_with_a_precommit_permit() {
         let id = l["id"].as_str().unwrap().to_owned();
         let revoke = tokio::spawn(async move {
             match kind {
-                "unlink" => module.unlink_home_link(&auth, None, &profile, &id).await,
+                "unlink" => module
+                    .unlink_profile_link(&auth, &profile, &id)
+                    .await
+                    .map(|r| r.expect("unlinked")),
                 "command" => module.deactivate_account(&auth, account_nanoid).await,
                 _ => module.project_batch().await.map(|_| ()),
             }
@@ -682,7 +706,7 @@ async fn home_link_register_unlink_and_real_transfer_race_keeps_only_current_own
         m1.register_home_link(&a1, None, &n1, "https://home.example", 3)
             .await
     });
-    let unlink = tokio::spawn(async move { m2.unlink_home_link(&a2, None, &n2, &link_id).await });
+    let unlink = tokio::spawn(async move { m2.unlink_profile_link(&a2, &n2, &link_id).await });
     let transfer =
         tokio::spawn(async move { m3.accept_profile_transfer_request(&a3, req.nanoid).await });
     wait_for_lock_waiters(&w, 3).await;
@@ -693,16 +717,24 @@ async fn home_link_register_unlink_and_real_transfer_race_keeps_only_current_own
         transfer.await.unwrap(),
     );
     transfer.unwrap();
-    for result in [registration.map(|_| ()), unlink] {
-        if let Err(e) = result {
-            assert!(
-                matches!(
-                    e.current_context(),
-                    kernel::KernelError::Concurrency | kernel::KernelError::PermissionDenied
-                ),
-                "unexpected race error: {e:?}"
-            );
-        }
+    if let Err(e) = registration {
+        assert!(
+            matches!(
+                e.current_context(),
+                kernel::KernelError::Concurrency | kernel::KernelError::PermissionDenied
+            ),
+            "unexpected race error: {e:?}"
+        );
+    }
+    // The old owner's unlink either won the race (before the transfer) or finds it is no longer
+    // the owner (a Member of the new organization: not permitted).
+    match unlink {
+        Ok(Ok(())) | Ok(Err(ManageDenied::NotPermitted)) => {}
+        Err(e) => assert!(
+            matches!(e.current_context(), kernel::KernelError::Concurrency),
+            "unexpected race error: {e:?}"
+        ),
+        other => panic!("unexpected unlink result: {other:?}"),
     }
     assert_eq!(owner(&w, &p).await, destination);
     let rows = sqlx::query_as::<_, (i64, String, i64)>(
@@ -726,11 +758,14 @@ async fn home_link_register_unlink_and_real_transfer_race_keeps_only_current_own
         (original.0.as_str(), original.1),
         ("active", 1) | ("unlinked", 2)
     ));
-    assert!(w
+    // The old owner is now only a Member of the owning organization: it can look, not manage.
+    let view = w
         .module
-        .list_home_links(&old.auth_account_id, None, &p.nanoid)
+        .list_profile_links(&old.auth_account_id, &p.nanoid)
         .await
-        .is_err());
+        .unwrap()
+        .unwrap();
+    assert!(!view.viewer.can_manage);
 }
 
 #[test_with::env(DATABASE_URL)]
@@ -758,7 +793,7 @@ async fn home_link_held_owner_can_inspect_and_unlink_but_cannot_register() {
         w.module.project_batch().await.unwrap();
         let (status, list) = request(&w, Some(&u), "GET", &base, None, None).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(list["items"][0]["state"], "active");
+        assert_eq!(list["items"][0]["status"], "active");
         assert_eq!(list["items"][0]["generation"], 1);
         assert!(w
             .module
@@ -777,15 +812,17 @@ async fn home_link_held_owner_can_inspect_and_unlink_but_cannot_register() {
                 .0,
             StatusCode::FORBIDDEN
         );
-        for _ in 0..2 {
-            assert_eq!(
-                request(&w, Some(&u), "DELETE", &delete, None, None).await.0,
-                StatusCode::NO_CONTENT
-            );
-        }
+        assert_eq!(
+            request(&w, Some(&u), "DELETE", &delete, None, None).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            request(&w, Some(&u), "DELETE", &delete, None, None).await.0,
+            StatusCode::CONFLICT
+        );
         let (status, list) = request(&w, Some(&u), "GET", &base, None, None).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(list["items"][0]["state"], "unlinked");
+        assert_eq!(list["items"][0]["status"], "unlinked");
         assert_eq!(list["items"][0]["generation"], 2);
     }
 }

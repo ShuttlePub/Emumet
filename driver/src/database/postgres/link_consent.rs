@@ -78,7 +78,7 @@ fn selection_state(
     }
 }
 
-fn audit_snapshot(link: &HomeLink) -> serde_json::Value {
+pub(super) fn audit_snapshot(link: &HomeLink) -> serde_json::Value {
     serde_json::json!({
         "permissions": {
             "sign": link.perm_sign,
@@ -92,11 +92,11 @@ fn audit_snapshot(link: &HomeLink) -> serde_json::Value {
     })
 }
 
-struct PersonalActor {
-    accounts: Vec<AccountId>,
+pub(super) struct PersonalActor {
+    pub(super) accounts: Vec<AccountId>,
 }
 
-async fn personal_accounts(
+pub(super) async fn personal_accounts(
     c: &mut PostgresConnection,
     subject: &str,
 ) -> error_stack::Result<PersonalActor, KernelError> {

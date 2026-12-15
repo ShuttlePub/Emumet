@@ -7,16 +7,16 @@ use crate::database::postgres::link_consent::{
 use kernel::interfaces::link_consent::*;
 use kernel::prelude::entity::OrgRole;
 
-const BASE: &str = "https://emumet.example";
-const HOST_A: &str = "https://shuttle-a.example";
-const HOST_X: &str = "https://shuttle-x.example";
-const HOST_Y: &str = "https://shuttle-y.example";
+pub(super) const BASE: &str = "https://emumet.example";
+pub(super) const HOST_A: &str = "https://shuttle-a.example";
+pub(super) const HOST_X: &str = "https://shuttle-x.example";
+pub(super) const HOST_Y: &str = "https://shuttle-y.example";
 
-fn digest(label: &str) -> String {
+pub(super) fn digest(label: &str) -> String {
     format!("{label:0<64}")
 }
 
-fn client(id: &str, origin: &str, requests_private: bool) -> ClientSnapshot {
+pub(super) fn client(id: &str, origin: &str, requests_private: bool) -> ClientSnapshot {
     ClientSnapshot {
         client_id: id.into(),
         name: Some(format!("name of {id}")),
@@ -28,7 +28,7 @@ fn client(id: &str, origin: &str, requests_private: bool) -> ClientSnapshot {
     }
 }
 
-async fn seed_subject(d: &IsolatedDatabase, account: &Account, subject: &str) {
+pub(super) async fn seed_subject(d: &IsolatedDatabase, account: &Account, subject: &str) {
     let host = kernel::generate_id();
     let auth = kernel::generate_id();
     sqlx::query("INSERT INTO auth_hosts (id, url) VALUES ($1, $2)")
@@ -52,7 +52,7 @@ async fn seed_subject(d: &IsolatedDatabase, account: &Account, subject: &str) {
         .unwrap();
 }
 
-async fn member(d: &IsolatedDatabase, org: &Account, member: &Account, role: &str) {
+pub(super) async fn member(d: &IsolatedDatabase, org: &Account, member: &Account, role: &str) {
     sqlx::query(
         "INSERT INTO organization_members (org_account_id, member_account_id, role, status, invited_by) \
          VALUES ($1, $2, $3, 'active', $2)",
@@ -65,7 +65,7 @@ async fn member(d: &IsolatedDatabase, org: &Account, member: &Account, role: &st
     .unwrap();
 }
 
-async fn person(d: &IsolatedDatabase, subject: &str) -> (Account, Profile) {
+pub(super) async fn person(d: &IsolatedDatabase, subject: &str) -> (Account, Profile) {
     let (account, profiles) = fixture(&d.database, 1, false).await;
     seed_subject(d, &account, subject).await;
     (account, profiles.into_iter().next().unwrap())
@@ -75,7 +75,7 @@ fn nanoid(p: &Profile) -> String {
     p.nanoid().as_ref().to_owned()
 }
 
-async fn choice(
+pub(super) async fn choice(
     d: &IsolatedDatabase,
     subject: &str,
     c: &ClientSnapshot,
@@ -100,7 +100,7 @@ async fn choice(
     None
 }
 
-fn request(
+pub(super) fn request(
     subject: &str,
     c: &ClientSnapshot,
     profile: &Profile,
@@ -128,7 +128,7 @@ fn request(
     }
 }
 
-async fn run_commit(d: &IsolatedDatabase, r: &CommitRequest) -> CommitOutcome {
+pub(super) async fn run_commit(d: &IsolatedDatabase, r: &CommitRequest) -> CommitOutcome {
     let mut t = d.database.get_transaction().await.unwrap();
     let out = PostgresLinkConsentStore
         .commit(t.connection(), r)
@@ -139,7 +139,7 @@ async fn run_commit(d: &IsolatedDatabase, r: &CommitRequest) -> CommitOutcome {
 }
 
 /// What the screen showed, then the submission built from it.
-async fn consent(
+pub(super) async fn consent(
     d: &IsolatedDatabase,
     subject: &str,
     c: &ClientSnapshot,
@@ -163,7 +163,7 @@ async fn consent(
     .await
 }
 
-fn committed(out: CommitOutcome) -> AttemptRecord {
+pub(super) fn committed(out: CommitOutcome) -> AttemptRecord {
     match out {
         CommitOutcome::Committed(a) => a,
         other => panic!("expected a commit, got {other:?}"),
@@ -177,7 +177,7 @@ fn rejected(out: CommitOutcome) -> RecordedResult {
     }
 }
 
-type LinkSummary = (
+pub(super) type LinkSummary = (
     String,
     Option<String>,
     String,
@@ -188,7 +188,7 @@ type LinkSummary = (
     bool,
     i64,
 );
-async fn links(d: &IsolatedDatabase, p: &Profile) -> Vec<LinkSummary> {
+pub(super) async fn links(d: &IsolatedDatabase, p: &Profile) -> Vec<LinkSummary> {
     sqlx::query_as(
         "SELECT id, client_id, state, perm_sign, perm_receive, perm_receive_private, perm_collection, \
                 private_requested, grant_seq FROM profile_links WHERE profile_id = $1 ORDER BY created_at, id",
@@ -199,7 +199,7 @@ async fn links(d: &IsolatedDatabase, p: &Profile) -> Vec<LinkSummary> {
     .unwrap()
 }
 
-async fn link_of(d: &IsolatedDatabase, p: &Profile, client_id: &str) -> LinkSummary {
+pub(super) async fn link_of(d: &IsolatedDatabase, p: &Profile, client_id: &str) -> LinkSummary {
     links(d, p)
         .await
         .into_iter()
@@ -207,7 +207,7 @@ async fn link_of(d: &IsolatedDatabase, p: &Profile, client_id: &str) -> LinkSumm
         .expect("link of the client")
 }
 
-async fn grant_id(d: &IsolatedDatabase, link: &str) -> String {
+pub(super) async fn grant_id(d: &IsolatedDatabase, link: &str) -> String {
     sqlx::query_scalar("SELECT grant_id FROM profile_links WHERE id = $1")
         .bind(link)
         .fetch_one(&d.pool)
@@ -215,7 +215,7 @@ async fn grant_id(d: &IsolatedDatabase, link: &str) -> String {
         .unwrap()
 }
 
-async fn active_collections(d: &IsolatedDatabase, p: &Profile) -> i64 {
+pub(super) async fn active_collections(d: &IsolatedDatabase, p: &Profile) -> i64 {
     number(
         d,
         &format!(
@@ -226,7 +226,7 @@ async fn active_collections(d: &IsolatedDatabase, p: &Profile) -> i64 {
     .await
 }
 
-async fn audits(d: &IsolatedDatabase) -> i64 {
+pub(super) async fn audits(d: &IsolatedDatabase) -> i64 {
     number(
         d,
         "SELECT count(*) FROM link_audits WHERE kind = 'link_consented'",
@@ -919,7 +919,7 @@ async fn the_return_origin_comes_from_the_challenge_record_only() {
     t.commit().await.unwrap();
 }
 
-async fn admit_with(
+pub(super) async fn admit_with(
     db: &PostgresDatabase,
     p: &Profile,
     receipt: &str,

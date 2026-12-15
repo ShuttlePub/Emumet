@@ -1,4 +1,4 @@
-//! Current-owner API for the P1 home-link ledger. No relay acceptance/delivery is enabled.
+//! Home-link owner authorization and the legacy P1 registration (management lives in `link_management`).
 use crate::service::session_context::OrganizationContext;
 use error_stack::Report;
 use kernel::interfaces::config::DependOnPublicBaseUrl;
@@ -94,83 +94,6 @@ pub trait HomeLinkUseCase:
                             worker
                                 .home_link_store()
                                 .register(c, &owner, &actor, &origin)
-                                .await
-                        })
-                    })
-                    .await;
-                if attempt < 2
-                    && matches!(&result, Err(e) if matches!(e.current_context(), KernelError::Concurrency))
-                {
-                    continue; // A fresh transaction re-discovers the owner; never add a reversed Account lock.
-                }
-                return result;
-            }
-            unreachable!("bounded owner retries return on the third attempt")
-        }
-    }
-    fn list_home_links(
-        &self,
-        auth: &AuthAccountId,
-        org: Option<&OrganizationContext>,
-        nanoid: &str,
-    ) -> impl std::future::Future<Output = error_stack::Result<Vec<HomeLink>, KernelError>> + Send
-    {
-        let deps = self.clone();
-        let auth = auth.clone();
-        let org = org.cloned();
-        let nanoid = nanoid.to_owned();
-        async move {
-            for attempt in 0..3 {
-                let auth = auth.clone();
-                let org = org.clone();
-                let nanoid = nanoid.clone();
-                let worker = deps.clone();
-                let result = deps
-                    .transaction_manager()
-                    .transaction(move |c| {
-                        Box::pin(async move {
-                            let owner = authorize(&worker, c, &auth, org.as_ref(), &nanoid).await?;
-                            worker.home_link_store().list(c, &owner.profile_id).await
-                        })
-                    })
-                    .await;
-                if attempt < 2
-                    && matches!(&result, Err(e) if matches!(e.current_context(), KernelError::Concurrency))
-                {
-                    continue; // A fresh transaction re-discovers the owner; never add a reversed Account lock.
-                }
-                return result;
-            }
-            unreachable!("bounded owner retries return on the third attempt")
-        }
-    }
-    fn unlink_home_link(
-        &self,
-        auth: &AuthAccountId,
-        org: Option<&OrganizationContext>,
-        nanoid: &str,
-        id: &str,
-    ) -> impl std::future::Future<Output = error_stack::Result<(), KernelError>> + Send {
-        let deps = self.clone();
-        let auth = auth.clone();
-        let org = org.cloned();
-        let nanoid = nanoid.to_owned();
-        let id = id.to_owned();
-        async move {
-            for attempt in 0..3 {
-                let auth = auth.clone();
-                let org = org.clone();
-                let nanoid = nanoid.clone();
-                let id = id.clone();
-                let worker = deps.clone();
-                let result = deps
-                    .transaction_manager()
-                    .transaction(move |c| {
-                        Box::pin(async move {
-                            let owner = authorize(&worker, c, &auth, org.as_ref(), &nanoid).await?;
-                            worker
-                                .home_link_store()
-                                .unlink(c, &owner.profile_id, &id)
                                 .await
                         })
                     })

@@ -3209,7 +3209,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Current-owner ledger",
+            "description": "The Profile's links with the viewer's permission, the collection holder and each link's permissions and consent snapshot",
             "content": {
               "application/json": {
                 "schema": {
@@ -3222,13 +3222,13 @@
             "description": "Unauthenticated"
           },
           "403": {
-            "description": "Not current active owner"
+            "description": "Not the owner of a personal Profile / not an active member of the organization (problem code not_permitted)"
           },
           "404": {
-            "description": "Profile absent"
+            "description": "Profile absent (problem code not_found)"
           },
           "503": {
-            "description": "Retryable database timeout"
+            "description": "Retryable failure (problem code temporarily_unavailable)"
           }
         },
         "security": [
@@ -3264,19 +3264,94 @@
         ],
         "responses": {
           "204": {
-            "description": "Unlinked or already unlinked"
+            "description": "Unlinked by this request"
           },
           "401": {
             "description": "Unauthenticated"
           },
           "403": {
-            "description": "Not current active owner"
+            "description": "Not the owner / a Member / not a member (problem code not_permitted)"
           },
           "404": {
-            "description": "Profile or link absent"
+            "description": "Profile or link absent (problem code not_found)"
+          },
+          "409": {
+            "description": "Already unlinked or stopped (problem code link_already_unlinked): nothing was written"
           },
           "503": {
-            "description": "Retryable database timeout"
+            "description": "Retryable failure (problem code temporarily_unavailable); never a 204"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      },
+      "patch": {
+        "tags": [
+          "ProfileLinks"
+        ],
+        "operationId": "patch_profile_link",
+        "parameters": [
+          {
+            "name": "profile_nanoid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "link_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PatchProfileLinkBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The link after the change; the same value changes and writes nothing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProfileLinkResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed body or unknown field (problem code invalid_request)"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Not the owner / a Member / not a member (problem code not_permitted)"
+          },
+          "404": {
+            "description": "Profile or link absent (problem code not_found)"
+          },
+          "409": {
+            "description": "The link is stopped or already unlinked (problem code link_already_unlinked)"
+          },
+          "422": {
+            "description": "Turning the private setting on although it was not requested or the link cannot receive (problem code private_not_requested)"
+          },
+          "503": {
+            "description": "Retryable failure (problem code temporarily_unavailable)"
           }
         },
         "security": [
@@ -4980,6 +5055,18 @@
           }
         }
       },
+      "PatchProfileLinkBody": {
+        "type": "object",
+        "required": [
+          "receive_private"
+        ],
+        "properties": {
+          "receive_private": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
       "PendingChallengeResponse": {
         "type": "object",
         "description": "互換のために残す形。canary の code 確認は廃止されたため、`pending_challenge` は常に `null`。",
@@ -5145,36 +5232,103 @@
           }
         }
       },
+      "ProfileLinkCollection": {
+        "type": "object",
+        "required": [
+          "link_id",
+          "origin"
+        ],
+        "properties": {
+          "link_id": {
+            "type": "string"
+          },
+          "origin": {
+            "type": "string"
+          }
+        }
+      },
       "ProfileLinkListResponse": {
         "type": "object",
         "required": [
+          "viewer",
           "items"
         ],
         "properties": {
+          "collection": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ProfileLinkCollection",
+                "description": "The active link that holds the collection; null when no link does."
+              }
+            ]
+          },
           "items": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/ProfileLinkResponse"
             }
+          },
+          "viewer": {
+            "$ref": "#/components/schemas/ProfileLinkViewer"
+          }
+        }
+      },
+      "ProfileLinkPermissions": {
+        "type": "object",
+        "required": [
+          "sign",
+          "receive",
+          "receive_private",
+          "collection"
+        ],
+        "properties": {
+          "collection": {
+            "type": "boolean"
+          },
+          "receive": {
+            "type": "boolean"
+          },
+          "receive_private": {
+            "type": "boolean"
+          },
+          "sign": {
+            "type": "boolean"
           }
         }
       },
       "ProfileLinkResponse": {
         "type": "object",
+        "description": "One link of a Profile. `status` is `active`, `stopped` (disconnected by the operator, cannot be\noperated) or `unlinked`; `unlink_reason` is `owner`, `operator` or `account_deactivated`.\n`service_name` and `official` are the snapshot of the last consent.",
         "required": [
           "id",
+          "status",
+          "official",
           "origin",
+          "linked_at",
+          "permissions",
+          "private_requested",
+          "relink_available",
           "generation",
-          "state",
-          "actor",
-          "created_at"
+          "actor"
         ],
         "properties": {
           "actor": {
             "type": "string"
           },
-          "created_at": {
-            "type": "string"
+          "client_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "connect_url": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "generation": {
             "type": "integer",
@@ -5183,10 +5337,31 @@
           "id": {
             "type": "string"
           },
+          "linked_at": {
+            "type": "string"
+          },
+          "official": {
+            "type": "boolean"
+          },
           "origin": {
             "type": "string"
           },
-          "state": {
+          "permissions": {
+            "$ref": "#/components/schemas/ProfileLinkPermissions"
+          },
+          "private_requested": {
+            "type": "boolean"
+          },
+          "relink_available": {
+            "type": "boolean"
+          },
+          "service_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
             "type": "string"
           },
           "unlink_reason": {
@@ -5200,6 +5375,24 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "ProfileLinkViewer": {
+        "type": "object",
+        "required": [
+          "can_manage"
+        ],
+        "properties": {
+          "can_manage": {
+            "type": "boolean"
+          },
+          "org_role": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`owner`, `admin` or `member`; null for a personal Profile."
           }
         }
       },
