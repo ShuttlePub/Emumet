@@ -6,6 +6,7 @@ use kernel::interfaces::link_management::{
     DependOnLinkGrantRevoker, DependOnLinkManagementStore, GrantPair, LinkGrantRevoker, LinkItem,
     LinkListView, LinkManagementStore, ManageResult,
 };
+use kernel::interfaces::login_consent::UpstreamError;
 use kernel::prelude::entity::AuthAccountId;
 use kernel::KernelError;
 
@@ -138,9 +139,13 @@ where
     }
 }
 
-/// After the unlink's commit, outside any transaction. The unlink decided to revoke because no
-/// active link of the pair was left; a grant created since (a re-link of the pair on any Profile)
-/// must not be revoked with it, so the pair is looked at again just before the call.
+/// After the unlink's commit, outside the business transaction. The unlink decided to revoke
+/// because no active link of the pair was left. A grant created since (a re-link of the pair on any
+/// Profile) must not be revoked with it, and one created while the revocation is in flight must not
+/// be either, so the pair lock (the one a consent commit takes before it creates a grant for the
+/// pair) is held, in a transaction that does nothing else, from the re-check across the Hydra call:
+/// a consent commit for the pair is serialized to before the re-check (the revocation is skipped) or
+/// after the Hydra call (its grant is newer than the revocation). The wait of both sides is bounded.
 async fn revoke_if_not_regranted<T: LinkManagementUseCase>(
     deps: &T,
     link_id: &str,
@@ -148,44 +153,56 @@ async fn revoke_if_not_regranted<T: LinkManagementUseCase>(
 ) {
     #[cfg(any(test, feature = "test-mode"))]
     test_hooks::at(link_id, "before_revoke_check").await;
-    let regranted = {
+    let outcome = {
         let worker = deps.clone();
-        let pair = pair.clone();
+        let (pair, link_id) = (pair.clone(), link_id.to_owned());
         deps.transaction_manager()
             .transaction(move |c| {
                 Box::pin(async move {
-                    worker
+                    worker.link_management_store().lock_pair(c, &pair).await?;
+                    if worker
                         .link_management_store()
                         .has_active_grant(c, &pair)
-                        .await
+                        .await?
+                    {
+                        return Ok(RevokeOutcome::Regranted);
+                    }
+                    #[cfg(any(test, feature = "test-mode"))]
+                    test_hooks::at(&link_id, "before_revoke_call").await;
+                    let revoked = worker
+                        .link_grant_revoker()
+                        .revoke(&pair.subject, &pair.client_id)
+                        .await;
+                    Ok(match revoked {
+                        Ok(()) => RevokeOutcome::Revoked,
+                        Err(e) => RevokeOutcome::Failed(e),
+                    })
                 })
             })
             .await
     };
-    match regranted {
-        Ok(false) => {}
-        Ok(true) => {
+    match outcome {
+        Ok(RevokeOutcome::Revoked) => {}
+        Ok(RevokeOutcome::Regranted) => {
             tracing::info!(
                 link_id,
                 "grant revocation skipped: the pair was linked again"
             );
-            return;
+        }
+        Ok(RevokeOutcome::Failed(e)) => {
+            let report = Report::new(e);
+            tracing::warn!(link_id, error = ?report, "grant revocation at the authorization server failed (best effort)");
         }
         Err(e) => {
-            tracing::warn!(link_id, error = ?e, "grant revocation skipped: the pair could not be re-checked");
-            return;
+            tracing::warn!(link_id, error = ?e, "grant revocation skipped: the pair could not be locked and re-checked");
         }
     }
-    #[cfg(any(test, feature = "test-mode"))]
-    test_hooks::at(link_id, "before_revoke_call").await;
-    if let Err(e) = deps
-        .link_grant_revoker()
-        .revoke(&pair.subject, &pair.client_id)
-        .await
-    {
-        let report = Report::new(e);
-        tracing::warn!(link_id, error = ?report, "grant revocation at the authorization server failed (best effort)");
-    }
+}
+
+enum RevokeOutcome {
+    Revoked,
+    Regranted,
+    Failed(UpstreamError),
 }
 
 /// Stop points between the unlink's commit and its revocation, compiled only into test builds

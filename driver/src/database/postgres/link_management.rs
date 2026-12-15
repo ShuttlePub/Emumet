@@ -7,8 +7,8 @@
 //! cancelled) -> audit.
 use super::home_link::{LinkRow, PostgresHomeLinkStore, PostgresLinkCancellation};
 use super::link_consent::{
-    audit_snapshot, personal_accounts, PostgresLinkAuditStore, PostgresLinkPrivateSetting,
-    PostgresOrganizationRoleLock,
+    audit_snapshot, personal_accounts, wait_pair_lock, PostgresLinkAuditStore,
+    PostgresLinkPrivateSetting, PostgresOrganizationRoleLock,
 };
 use super::profile_relationship_lock::PostgresProfileRelationshipLock;
 use crate::database::{PostgresConnection, PostgresDatabase};
@@ -273,14 +273,7 @@ impl LinkManagementStore for PostgresLinkManagementStore {
         if let Some(pair) = &pair {
             // The decision for a pair is serialized here, before anything of this unlink is written:
             // the unlink that runs second sees the first one committed and counts the rest.
-            sqlx::query(
-                "SELECT pg_advisory_xact_lock(hashtextextended('emumet/link-grant-pair/' || $1 || '/' || $2, 0))",
-            )
-            .bind(&pair.subject)
-            .bind(&pair.client_id)
-            .execute(&mut **c)
-            .await
-            .convert_error()?;
+            wait_pair_lock(c, &pair.subject, &pair.client_id).await?;
             #[cfg(test)]
             super::link_consent::stop::at(link_id, "mgmt_after_pair_lock").await;
             remaining = sqlx::query_scalar(
@@ -327,6 +320,18 @@ impl LinkManagementStore for PostgresLinkManagementStore {
             link_id: link_id.to_owned(),
             revoke: pair.filter(|_| remaining == 0),
         }))
+    }
+
+    async fn lock_pair(
+        &self,
+        c: &mut Self::Connection,
+        pair: &GrantPair,
+    ) -> error_stack::Result<(), KernelError> {
+        if !c.is_transaction() {
+            return Err(Report::new(KernelError::Internal)
+                .attach_printable("the pair lock requires a transaction"));
+        }
+        wait_pair_lock(c, &pair.subject, &pair.client_id).await
     }
 
     async fn has_active_grant(

@@ -96,6 +96,43 @@ pub(super) struct PersonalActor {
     pub(super) accounts: Vec<AccountId>,
 }
 
+/// How long a commit waits for the pair lock held by a Hydra revocation: the Hydra client's own
+/// timeout (10 s) and a margin for the re-check.
+const PAIR_LOCK_WAIT_MS: u64 = 12_000;
+
+/// The transaction-scoped lock of one `(grant_subject, client_id)` pair, waited for at most
+/// [`PAIR_LOCK_WAIT_MS`]; a longer wait is `Timeout` (the commit is rolled back, the caller answers
+/// with its retryable error). It serializes three things on the pair: the unlink that decides to
+/// revoke, the Hydra revocation after it (which holds the lock across its Hydra call) and a consent
+/// commit that creates a grant for the pair. Taken after the gates of the transaction, and nothing
+/// that waits for a gate is done while holding it.
+pub(super) async fn wait_pair_lock(
+    c: &mut PostgresConnection,
+    subject: &str,
+    client_id: &str,
+) -> error_stack::Result<(), KernelError> {
+    let deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_millis(PAIR_LOCK_WAIT_MS);
+    loop {
+        let locked: bool = sqlx::query_scalar(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended('emumet/link-grant-pair/' || $1 || '/' || $2, 0))",
+        )
+        .bind(subject)
+        .bind(client_id)
+        .fetch_one(&mut **c)
+        .await
+        .convert_error()?;
+        if locked {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(Report::new(KernelError::Timeout)
+                .attach_printable("the grant pair is busy (a Hydra revocation is in flight)"));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
 pub(super) async fn personal_accounts(
     c: &mut PostgresConnection,
     subject: &str,
@@ -622,6 +659,9 @@ impl LinkConsentStore for PostgresLinkConsentStore {
             return record_rejection(c, request, result).await;
         }
 
+        // The grant this commit creates must not be revoked by the Hydra revocation of the last
+        // unlink of the same pair that may be in flight (docs/home-links.md, Hydra revocation).
+        wait_pair_lock(c, &request.subject, &request.client.client_id).await?;
         let mode = current.mode();
         let same = links.iter().find(|l| {
             l.state == "active" && l.client_id.as_deref() == Some(request.client.client_id.as_str())

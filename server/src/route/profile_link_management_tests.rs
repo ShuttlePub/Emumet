@@ -27,12 +27,16 @@ struct Scene {
 }
 
 async fn scene() -> Scene {
+    scene_with_hydra_delay(Duration::ZERO).await
+}
+
+async fn scene_with_hydra_delay(delay: Duration) -> Scene {
     let mut w = GraphWorld::new().await;
     w.allow_all_permissions().await;
     let hydra = MockServer::start().await;
     Mock::given(method("DELETE"))
         .and(path("/admin/oauth2/auth/sessions/consent"))
-        .respond_with(ResponseTemplate::new(204))
+        .respond_with(ResponseTemplate::new(204).set_delay(delay))
         .mount(&hydra)
         .await;
     w.module = w
@@ -1323,4 +1327,95 @@ async fn home_link_management_retryable_failures_are_503_with_retry_after() {
         let body: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["code"], code);
     }
+}
+
+/// Whether the pair lock (the one a consent commit takes before it creates a grant for the pair) is
+/// free right now.
+async fn pair_lock_is_free(w: &GraphWorld, subject: &str, client: &str) -> bool {
+    let mut t = w.pool().begin().await.unwrap();
+    let free: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended('emumet/link-grant-pair/' || $1 || '/' || $2, 0))",
+    )
+    .bind(subject)
+    .bind(client)
+    .fetch_one(&mut *t)
+    .await
+    .unwrap();
+    t.rollback().await.unwrap();
+    free
+}
+
+/// CB-05 (serialization): the revocation holds the pair lock from its re-check across the Hydra call
+/// and releases it after, so that a consent commit for the pair (which takes the same lock, driver
+/// test `lm08`) lands before the re-check or after the call, never inside it. Without the lock a
+/// grant created while Hydra is processing the revocation would be revoked with the old one.
+#[test_with::env(DATABASE_URL)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn home_link_management_the_pair_lock_is_held_across_the_hydra_call() {
+    let s = scene_with_hydra_delay(Duration::from_millis(2500)).await;
+    let w = &s.w;
+    let u = w.new_user().await;
+    let p0 = w.create_profile(&u, true).await;
+    let subject = subject_of(w, &u).await;
+    let client = "client-held-across-hydra";
+    let l0 = seed_link(w, &p0, &seed(&subject, client, "https://a.example")).await;
+    assert!(pair_lock_is_free(w, &subject, client).await);
+
+    let unlink = {
+        let (router, token, uri) = (w.root_router(), u.token.clone(), link_path(&p0, &l0));
+        tokio::spawn(async move {
+            call_with(router, Some(&token), "DELETE", &uri, None)
+                .await
+                .status
+        })
+    };
+    // The request is at Hydra (the mock answers after its delay).
+    let mut at_hydra = false;
+    for _ in 0..100 {
+        if !s.revocations().await.is_empty() {
+            at_hydra = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(at_hydra, "the revocation reached Hydra");
+    assert!(
+        !pair_lock_is_free(w, &subject, client).await,
+        "the pair lock is held while Hydra processes the revocation"
+    );
+    assert_eq!(unlink.await.unwrap(), StatusCode::NO_CONTENT);
+    assert!(
+        pair_lock_is_free(w, &subject, client).await,
+        "released after the call"
+    );
+
+    // A skipped revocation (the pair was linked again) never takes the lock longer than its re-check.
+    let client = "client-skipped";
+    let a = seed_link(w, &p0, &seed(&subject, client, "https://a.example")).await;
+    let (reached, proceed) = test_hooks::arm(&a, "before_revoke_check");
+    let unlink = {
+        let (router, token, uri) = (w.root_router(), u.token.clone(), link_path(&p0, &a));
+        tokio::spawn(async move {
+            call_with(router, Some(&token), "DELETE", &uri, None)
+                .await
+                .status
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(10), reached.notified())
+        .await
+        .expect("reached");
+    let p1 = w.create_profile(&u, true).await;
+    seed_link(w, &p1, &seed(&subject, client, "https://a.example")).await;
+    proceed.notify_one();
+    assert_eq!(unlink.await.unwrap(), StatusCode::NO_CONTENT);
+    assert!(pair_lock_is_free(w, &subject, client).await);
+    assert_eq!(
+        s.revocations()
+            .await
+            .into_iter()
+            .filter(|(_, c)| c == client)
+            .count(),
+        0
+    );
+    eprintln!("[LM-06/http] pair lock: held while Hydra processes the revocation (free before and after); a skipped revocation leaves it free");
 }

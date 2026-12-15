@@ -1134,3 +1134,131 @@ async fn lm07_status_and_relink_available_for_every_kind_of_row() {
         Some("https://shuttle-x.example/connect")
     );
 }
+
+/// LM-06 (the serialization half, CB-05): the pair lock a Hydra revocation holds across its call is
+/// the one a consent commit takes before it creates a grant for the pair. While it is held the
+/// commit waits (nothing of it is visible), after the release it commits; a wait beyond the bound is
+/// `Timeout` with nothing written and no consent recorded, and the same commit succeeds afterwards.
+#[tokio::test]
+#[test_with::env(DATABASE_URL)]
+async fn lm08_a_consent_commit_for_a_pair_waits_for_the_revocation_holding_its_lock() {
+    use crate::database::postgres::link_consent::PostgresLinkConsentStore;
+    use kernel::interfaces::link_consent::LinkConsentStore;
+    let d = Arc::new(IsolatedDatabase::create().await);
+    let r = roles(&d).await;
+    let (p0, p1) = (&r.profiles[0], &r.profiles[1]);
+    let c = "client-hold";
+    let cl = client(c, HOST_A, false);
+    let grant = pair("s-admin", c);
+
+    let l0 = new_link(&d, "s-admin", c, HOST_A, false, false, p0, "ch-h0").await;
+    assert_eq!(
+        do_unlink(&d, &r.admin, p0, &l0).await.unwrap().revoke,
+        Some(grant.clone())
+    );
+
+    // The revocation: a transaction that holds only the pair lock (here: while "Hydra" is called).
+    let mut revocation = d.database.get_transaction().await.unwrap();
+    PostgresLinkManagementStore
+        .lock_pair(revocation.connection(), &grant)
+        .await
+        .unwrap();
+    assert!(!active_grant(&d, &grant).await);
+
+    let consenting = {
+        let (d, cl, p1) = (d.clone(), cl.clone(), p1.clone());
+        tokio::spawn(async move { consent(&d, "s-admin", &cl, &p1, false, "ch-h1").await })
+    };
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(
+        !consenting.is_finished(),
+        "the consent commit waits for the revocation"
+    );
+    assert!(
+        !active_grant(&d, &grant).await,
+        "nothing of the waiting commit is visible"
+    );
+
+    // The revocation ends: the consent commits after it.
+    revocation.commit().await.unwrap();
+    let attempt = committed(
+        tokio::time::timeout(Duration::from_secs(10), consenting)
+            .await
+            .expect("the commit goes on after the revocation")
+            .unwrap(),
+    );
+    assert!(active_grant(&d, &grant).await);
+    assert_eq!(attempt.client_id, c);
+    let l1 = attempt.link_id.clone();
+    eprintln!("[LM-06/serial] consent commit waited for the held pair lock and committed after its release");
+
+    // The other half: a revocation that starts after the commit sees the grant (nothing to revoke).
+    let mut late = d.database.get_transaction().await.unwrap();
+    PostgresLinkManagementStore
+        .lock_pair(late.connection(), &grant)
+        .await
+        .unwrap();
+    assert!(PostgresLinkManagementStore
+        .has_active_grant(late.connection(), &grant)
+        .await
+        .unwrap());
+    late.commit().await.unwrap();
+
+    // The wait is bounded: a lock held longer than the bound is `Timeout`, nothing is written.
+    let other = new_link(&d, "s-admin", c, HOST_A, false, false, p0, "ch-h2").await;
+    assert_eq!(
+        do_unlink(&d, &r.admin, p0, &other).await.unwrap().revoke,
+        None,
+        "the consent's link of p1 is still active"
+    );
+    assert_eq!(
+        do_unlink(&d, &r.admin, p1, &l1).await.unwrap().revoke,
+        Some(grant.clone())
+    );
+    let mut stuck = d.database.get_transaction().await.unwrap();
+    PostgresLinkManagementStore
+        .lock_pair(stuck.connection(), &grant)
+        .await
+        .unwrap();
+    let (shown, _) = super::consent::choice(&d, "s-admin", &cl, p0)
+        .await
+        .unwrap();
+    let submission = super::consent::request(
+        "s-admin",
+        &cl,
+        p0,
+        &shown.state,
+        false,
+        "ch-h3",
+        "sub-ch-h3",
+    );
+    let started = std::time::Instant::now();
+    let mut t = d.database.get_transaction().await.unwrap();
+    let err = PostgresLinkConsentStore
+        .commit(t.connection(), &submission)
+        .await
+        .unwrap_err();
+    drop(t);
+    let waited = started.elapsed();
+    assert!(
+        matches!(err.current_context(), kernel::KernelError::Timeout),
+        "{err:?}"
+    );
+    assert!(
+        waited >= Duration::from_secs(11) && waited < Duration::from_secs(20),
+        "bounded wait: {waited:?}"
+    );
+    let recorded: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM link_consent_attempts WHERE challenge_digest = $1",
+    )
+    .bind(&submission.challenge_digest)
+    .fetch_one(&d.pool)
+    .await
+    .unwrap();
+    assert_eq!(recorded, 0, "a timed out commit records nothing");
+    assert!(!active_grant(&d, &grant).await);
+    stuck.commit().await.unwrap();
+    committed(consent(&d, "s-admin", &cl, p0, false, "ch-h4").await);
+    assert!(active_grant(&d, &grant).await);
+    eprintln!("[LM-06/serial] wait bound: Timeout after {waited:?}, nothing recorded; the same commit succeeds after the release");
+}

@@ -165,6 +165,15 @@ pub trait LinkManagementStore: Send + Sync + 'static {
         link_id: &str,
     ) -> impl Future<Output = error_stack::Result<ManageResult<UnlinkDone>, KernelError>> + Send;
 
+    /// Takes the transaction-scoped lock of the pair (the one of the unlink that decides to revoke
+    /// and of a consent commit that creates a grant for the pair), waiting a bounded time; a longer
+    /// wait is `KernelError::Timeout`. The lock is released with the transaction.
+    fn lock_pair(
+        &self,
+        connection: &mut Self::Connection,
+        pair: &GrantPair,
+    ) -> impl Future<Output = error_stack::Result<(), KernelError>> + Send;
+
     /// Whether any active link of the pair exists now: a grant created after the unlink that decided
     /// to revoke must not be revoked with the old one.
     fn has_active_grant(

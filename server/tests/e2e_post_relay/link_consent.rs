@@ -1197,3 +1197,111 @@ async fn case45_a_pair_linked_again_after_its_revocation_refreshes() {
         refreshed.grant_id()
     );
 }
+
+/// U5 (CB-05), against the real Hydra: the revocation request of the last unlink of a pair is held
+/// at the proxy BEFORE Hydra sees it. A consent for the same pair on another Profile is submitted
+/// meanwhile: its commit waits for the revocation (nothing of it is visible), lands after it, and
+/// the grant it creates is newer than the revocation, so its refresh token exchanges, while the
+/// revoked grant's does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the T1 stack: bash e2e/post-relay/run.sh"]
+async fn case46_a_consent_for_the_pair_waits_for_the_revocation_in_flight_and_its_grant_survives() {
+    let w = World::setup().await;
+    let proxy = HydraProxy::start().await;
+    let mut config = w.config.clone();
+    config.port = None;
+    config.worker_id = 3;
+    config.sender = false;
+    config.hydra_admin = Some(proxy.url.clone());
+    let faulted = Emumet::start(&config).await;
+    let emumet = faulted.base.clone();
+
+    let user = w.user("c46").await;
+    let (_, p1) = w
+        .server
+        .create_account(&user.jwt, &format!("t1_c46a_{}", short()))
+        .await;
+    let (_, p2) = w
+        .server
+        .create_account(&user.jwt, &format!("t1_c46b_{}", short()))
+        .await;
+    let origin = home(6);
+    let client = ory::client_id_of(&origin).await;
+    let (old, _, _) = consent_tokens(&emumet, &user.email, &p1, &origin, true).await;
+
+    // The consent screen of the second Profile is shown before the revocation starts.
+    let flow = LinkFlow::start(&user.email, &origin).await;
+    let (status, screen) = flow.get(&emumet).await;
+    assert_eq!(status, 200, "{screen}");
+    let choice = LinkFlow::choice(&screen, &p2).expect("the second Profile is selectable");
+    let selection = flow.selection(&choice, "t1-c46-0001", true);
+
+    // The last unlink of the pair; its revocation is held at the proxy, not yet at Hydra.
+    proxy.hold_next_revocation();
+    let unlink = {
+        let (url, jwt) = (
+            format!("{emumet}/api/v1/profiles/{p1}/links/{}", old.link_id()),
+            user.jwt.clone(),
+        );
+        tokio::spawn(async move {
+            reqwest::Client::new()
+                .delete(url)
+                .bearer_auth(jwt)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(30), proxy.revocation_reached())
+        .await
+        .expect("the revocation request is at the proxy");
+
+    let post = {
+        let (emumet, selection) = (emumet.clone(), selection.clone());
+        tokio::spawn(async move {
+            let (status, body) = flow.post(&emumet, &selection).await;
+            (flow, status, body)
+        })
+    };
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        !post.is_finished(),
+        "the consent commit waits for the revocation in flight"
+    );
+    let active: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM profile_links WHERE client_id = $1 AND state = 'active'",
+    )
+    .bind(&client)
+    .fetch_one(&w.db.iso.pool)
+    .await
+    .unwrap();
+    assert_eq!(active, 0, "nothing of the waiting consent is committed");
+    let held = ory::refresh(&client, &old.refresh)
+        .await
+        .expect("Hydra has not seen the revocation yet");
+
+    proxy.release_revocation();
+    assert_eq!(unlink.await.unwrap(), 204);
+    let (mut flow, status, body) = post.await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    let later = flow.finish(body["redirect_to"].as_str().unwrap()).await;
+    assert_eq!(
+        proxy
+            .revocations_seen
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    let refused = ory::refresh(&client, &held.refresh)
+        .await
+        .expect_err("the old grant was revoked");
+    let refreshed = ory::refresh(&client, &later.refresh)
+        .await
+        .expect("the grant created after the revocation refreshes");
+    assert_eq!(refreshed.grant_id(), grant_of(&w, &later.link_id()).await);
+    eprintln!(
+        "[LM-06/e2e] consent waited for the held revocation (3 s, nothing committed), then committed; old refresh: HTTP {}; later grant refresh: ok",
+        refused.0
+    );
+}

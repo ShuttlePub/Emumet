@@ -341,22 +341,35 @@ temporarily_unavailable` with `Retry-After: 1`.
   `null`, the outbox is empty). A non-active row answers 409 and nothing is written.
 - **Hydra revocation (spec 2.5).** Only the unlink that takes the active links of the link's
   `(grant_subject, client_id)` from one to zero decides to revoke. The decision is made in the
-  unlink transaction under a `pg_advisory_xact_lock` of the pair, so two concurrent last unlinks of
-  different Profiles give exactly one decision. After the commit (outside any business transaction,
-  at most 10 s) the use case checks once more that the pair still has no active link and then calls
-  `DELETE /admin/oauth2/auth/sessions/consent?subject=&client=`. A Hydra failure is logged and the
-  answer stays 204. Residual window: a re-link that commits **and** is exchanged for tokens between
-  that last check and the arrival of the Hydra request would be revoked too; U1's consent flow
-  would have to cooperate (a consent-scoped revocation) to close it. Not shown to the UI.
+  unlink transaction under the **pair lock** (`pg_advisory_xact_lock` of
+  `emumet/link-grant-pair/<subject>/<client_id>`), so two concurrent last unlinks of different
+  Profiles give exactly one decision. After the commit, outside the business transaction, the use
+  case opens a transaction that does nothing but hold the same pair lock, re-checks that the pair has
+  no active link (a re-link that committed meanwhile skips the revocation) and calls
+  `DELETE /admin/oauth2/auth/sessions/consent?subject=&client=` with the lock held; the lock is
+  released after Hydra answers (the client times out after 10 s). A Hydra failure is logged and the
+  answer stays 204. Not shown to the UI.
+- **Serialization with the consent commit (CB-05).** Hydra v2.3.0 has no revocation of a single
+  consent, so the revocation of a pair would also revoke a grant created for the pair while it is in
+  flight. The consent commit of U1 therefore takes the same pair lock (after its gates and the
+  stale check, before it creates or renews the link) and waits for it for at most 12 s (the Hydra
+  timeout plus a margin; polling `pg_try_advisory_xact_lock`). So a consent commit for the pair
+  lands either before the re-check (the revocation is skipped) or after the Hydra call (its grant is
+  newer than the revocation); never inside it. A commit that cannot get the lock in time fails with
+  `KernelError::Timeout`, is rolled back (nothing recorded) and is answered with the existing
+  retryable `503 temporarily_unavailable`; the unlink's own wait is bounded the same way (503). The
+  revocation side that cannot get the lock in time skips the revocation (best effort, logged).
+  Remaining limit: a Hydra request that is still being processed after the client gave up (10 s)
+  is outside the lock.
 
 ### Tests (U5)
 
-`driver ... post_relay::tests::link_management` (`lm02`–`lm07`: permission table with write counts,
+`driver ... post_relay::tests::link_management` (`lm02`–`lm08`: permission table with write counts,
 role races through test-only stop points, unlink once and concurrently, private setting with the
-real relay, revocation decision, status and `relink_available` table) and `server ...
+real relay, revocation decision, pair-lock serialization with the consent commit and its bound, status and `relink_available` table) and `server ...
 home_link_management*` (HTTP matrix, revocation call counts, ordered "unlink commit → re-link →
 revocation processing" and its reverse, Hydra failure, 503 mapping) run in the Home links
 lifecycle DB job. The stop points are `cfg(test)` (driver) and `cfg(any(test, feature =
 "test-mode"))` (`application::service::link_management::test_hooks`); production builds contain
-none. `server/tests/e2e_post_relay/link_consent.rs` cases 44–45 run the last-unlink revocation and
-the later grant against the real Hydra (`bash e2e/post-relay/run.sh`, `T1_FILTER=case4`).
+none. `server/tests/e2e_post_relay/link_consent.rs` cases 44–46 run the last-unlink revocation, the later grant and a consent held
+back by a revocation in flight against the real Hydra (`bash e2e/post-relay/run.sh`, `T1_FILTER=case4`).
