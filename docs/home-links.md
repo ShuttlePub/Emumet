@@ -321,10 +321,11 @@ temporarily_unavailable` with `Retry-After: 1`.
 
 | Request | Who | Answers |
 | --- | --- | --- |
-| `GET /api/v1/profiles/{id}/links` | personal owner; active members of the organization | 200 `{viewer:{can_manage,org_role}, collection:null\|{link_id,origin}, items:[...]}`; 403 `not_permitted`; 404 `not_found`; 503 |
+| `GET /api/v1/profiles/{id}/links` | personal owner; active members of the organization | 200 `{viewer:{can_manage,org_role,org_name}, collection:null\|{link_id,origin}, items:[...]}`; 403 `not_permitted`; 404 `not_found`; 503 |
 | `PATCH .../links/{link_id}` `{"receive_private": bool}` (unknown fields: 400 `invalid_request`) | personal owner; organization Owner/Admin | 200 with the row (same value: 200, nothing written); 403; 404; 409 `link_already_unlinked`; 422 `private_not_requested`; 503 |
 | `DELETE .../links/{link_id}` | personal owner; organization Owner/Admin | 204 (this request unlinked it); 403; 404; 409 `link_already_unlinked` (was an idempotent 204 in L1); 503 |
 
+- **Viewer.** `org_name` is the name of the organization Account that owns the Profile (the same value as the `org_name` of the consent API's organization group); it is null for a personal Profile, so it is null exactly when `org_role` is null.
 - **Items.** `status` is `active`, `stopped` (`unlink_reason='operator'`, reserved and read only:
   nothing writes it yet) or `unlinked` (`owner`, `account_deactivated`). One function
   (`kernel::link_management::is_listed`) decides which rows are listed; until the object proxy

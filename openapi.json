@@ -5387,6 +5387,13 @@
           "can_manage": {
             "type": "boolean"
           },
+          "org_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Name of the organization that owns the Profile; null for a personal Profile (null exactly\nwhen `org_role` is null)."
+          },
           "org_role": {
             "type": [
               "string",

@@ -69,6 +69,9 @@ pub struct ProfileLinkViewer {
     pub can_manage: bool,
     /// `owner`, `admin` or `member`; null for a personal Profile.
     pub org_role: Option<String>,
+    /// Name of the organization that owns the Profile; null for a personal Profile (null exactly
+    /// when `org_role` is null).
+    pub org_name: Option<String>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -93,6 +96,7 @@ impl From<LinkListView> for ProfileLinkListResponse {
                     .viewer
                     .org_role
                     .map(|r| kernel::interfaces::link_consent::role_str(r).to_owned()),
+                org_name: view.viewer.org_name,
             },
             collection: view.collection.map(|c| ProfileLinkCollection {
                 link_id: c.link_id,

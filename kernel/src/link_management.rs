@@ -72,13 +72,16 @@ pub fn relink_available(link: &HomeLink, all: &[HomeLink], can_manage: bool) -> 
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkViewer {
     /// May change the private setting and unlink (owner of a personal Profile, Owner/Admin of an
     /// organization's).
     pub can_manage: bool,
     /// `None` for a personal Profile.
     pub org_role: Option<OrgRole>,
+    /// Name of the organization that owns the Profile; `None` for a personal Profile (same
+    /// condition as `org_role`).
+    pub org_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -264,13 +264,18 @@ async fn home_link_transfer_preserves_identity_and_old_owner_cannot_list_registe
         .await
         .unwrap();
     let base = format!("/api/v1/profiles/{}/links", p.nanoid);
+    let org_name: String = sqlx::query_scalar("SELECT name FROM accounts WHERE nanoid = $1")
+        .bind(&org.account_id)
+        .fetch_one(w.pool())
+        .await
+        .unwrap();
     // The previous owner is now an ordinary Member of the owning organization: it can look at the
     // links but cannot unlink; there is no owner shortcut left.
     let (status, seen) = request(&w, Some(&old), "GET", &base, None, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         seen["viewer"],
-        json!({"can_manage": false, "org_role": "member"})
+        json!({"can_manage": false, "org_role": "member", "org_name": org_name})
     );
     assert_eq!(
         request(
@@ -290,7 +295,7 @@ async fn home_link_transfer_preserves_identity_and_old_owner_cannot_list_registe
     assert_eq!(s, StatusCode::OK);
     assert_eq!(
         ls["viewer"],
-        json!({"can_manage": true, "org_role": "owner"})
+        json!({"can_manage": true, "org_role": "owner", "org_name": org_name})
     );
     assert_eq!(ls["items"][0], l);
     {
