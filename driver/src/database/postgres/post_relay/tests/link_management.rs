@@ -150,8 +150,8 @@ async fn roles(d: &IsolatedDatabase) -> Roles {
 fn shown(r: &ManageResult<LinkListView>) -> String {
     match r {
         Ok(v) => format!(
-            "200 can_manage={} org_role={:?}",
-            v.viewer.can_manage, v.viewer.org_role
+            "200 can_manage={} org_role={:?} org_name={:?}",
+            v.viewer.can_manage, v.viewer.org_role, v.viewer.org_name
         ),
         Err(e) => format!("{e:?}"),
     }
@@ -273,6 +273,17 @@ async fn lm02_the_permission_table_for_list_set_private_and_unlink() {
             (Ok(view), true) => {
                 assert_eq!(view.viewer.can_manage, can_manage, "{label}");
                 assert_eq!(view.viewer.org_role, role, "{label}");
+                // ON-1: the organization's name exactly when there is an organization role.
+                assert_eq!(
+                    view.viewer.org_name,
+                    role.map(|_| r.org.name().as_ref().to_owned()),
+                    "{label}"
+                );
+                assert_eq!(
+                    view.viewer.org_name.is_none(),
+                    view.viewer.org_role.is_none(),
+                    "{label}"
+                );
                 assert!(view.items.iter().any(|i| i.link.id == link), "{label}");
             }
             (Err(ManageDenied::NotPermitted), false) => {}
@@ -1381,5 +1392,52 @@ async fn lm09_a_same_sub_under_another_issuer_does_not_inherit_the_organization_
     let view = do_list(&d, &r.admin, org_profile).await.unwrap();
     assert!(view.viewer.can_manage);
     assert_eq!(view.viewer.org_role, Some(OrgRole::Admin));
+    assert_eq!(view.viewer.org_name, Some(r.org.name().as_ref().to_owned()));
     eprintln!("[LM-02/issuer] same sub, other issuer: list / PATCH / DELETE = NotPermitted, link row and audits unchanged; the Admin of the first issuer still manages");
+}
+
+/// ON-2: for an organization whose name contains a space, the consent API's organization group
+/// `org_name` and the list's `viewer.org_name` are the same value for the same subject.
+#[tokio::test]
+#[test_with::env(DATABASE_URL)]
+async fn on02_viewer_org_name_equals_the_consent_api_org_name() {
+    use crate::database::postgres::link_consent::PostgresLinkConsentStore;
+    use kernel::interfaces::link_consent::{ChoiceGroup, LinkConsentStore};
+
+    let d = IsolatedDatabase::create().await;
+    let (org, profiles) = fixture_named(&d.database, 2, false, Some("Example Org")).await;
+    let (admin_account, _) = person(&d, "s-on02").await;
+    member(&d, &org, &admin_account, "admin").await;
+    let who = auth(&d, "s-on02").await;
+
+    let view = do_list(&d, &who, &profiles[0]).await.unwrap();
+    assert_eq!(view.viewer.org_role, Some(OrgRole::Admin));
+    assert_eq!(view.viewer.org_name.as_deref(), Some("Example Org"));
+
+    let mut t = d.database.get_transaction().await.unwrap();
+    let groups = PostgresLinkConsentStore
+        .list_choices(
+            t.connection(),
+            "s-on02",
+            &client("client-on02", HOST_A, false),
+        )
+        .await
+        .unwrap();
+    t.commit().await.unwrap();
+    let consent_names: Vec<String> = groups
+        .into_iter()
+        .filter_map(|g| match g {
+            ChoiceGroup::Organization { org_name, .. } => Some(org_name),
+            ChoiceGroup::Personal { .. } => None,
+        })
+        .collect();
+    assert_eq!(consent_names, vec!["Example Org".to_owned()]);
+    assert_eq!(
+        Some(consent_names[0].as_str()),
+        view.viewer.org_name.as_deref()
+    );
+    eprintln!(
+        "[ON-2] viewer.org_name == consent org_name == {:?}",
+        consent_names[0]
+    );
 }

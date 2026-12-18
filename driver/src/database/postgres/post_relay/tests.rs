@@ -23,13 +23,22 @@ fn clock() -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap()
 }
 async fn fixture(db: &PostgresDatabase, count: usize, linked: bool) -> (Account, Vec<Profile>) {
+    fixture_named(db, count, linked, None).await
+}
+/// `name` overrides the generated Account name (it is not validated, as when an organization is created).
+async fn fixture_named(
+    db: &PostgresDatabase,
+    count: usize,
+    linked: bool,
+    name: Option<&str>,
+) -> (Account, Vec<Profile>) {
     kernel::ensure_generator_initialized();
     let mut c = db.connection().await.unwrap();
     let id = AccountId::default();
     let command = if count > 1 {
         Account::create_organization(
             id.clone(),
-            AccountName::new(format!("relay{}", id.as_ref())),
+            AccountName::new(name.map_or_else(|| format!("relay{}", id.as_ref()), str::to_owned)),
             AccountIsBot::new(false),
             Nanoid::default(),
             AuthAccountId::default(),
@@ -37,7 +46,7 @@ async fn fixture(db: &PostgresDatabase, count: usize, linked: bool) -> (Account,
     } else {
         Account::create(
             id.clone(),
-            AccountName::new(format!("relay{}", id.as_ref())),
+            AccountName::new(name.map_or_else(|| format!("relay{}", id.as_ref()), str::to_owned)),
             AccountIsBot::new(false),
             Nanoid::default(),
             AuthAccountId::default(),

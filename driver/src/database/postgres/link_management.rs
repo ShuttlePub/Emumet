@@ -30,6 +30,7 @@ pub struct PostgresLinkManagementStore;
 struct Gate {
     profile: ProfileId,
     role: Option<OrgRole>,
+    org_name: Option<String>,
     can_manage: bool,
     actor_account: AccountId,
     subject: String,
@@ -70,20 +71,20 @@ async fn open(
 
     #[cfg(test)]
     super::link_consent::stop::at(nanoid, "mgmt_before_membership").await;
-    let kind = home
+    let snapshot = home
         .account_snapshot(c, &owner.account_id)
         .await?
-        .map(|a| *a.kind());
-    let Some(kind) = kind else {
+        .map(|a| (*a.kind(), a.name().as_ref().to_owned()));
+    let Some((kind, account_name)) = snapshot else {
         return Err(Report::new(KernelError::Concurrency)
             .attach_printable("incomplete Account stream; retry"));
     };
-    let (role, can_manage, actor_account) = match kind {
+    let (role, org_name, can_manage, actor_account) = match kind {
         AccountKind::Personal => {
             if !home.caller_owns(c, &owner.account_id, auth).await? {
                 return Ok(Err(ManageDenied::NotPermitted));
             }
-            (None, true, owner.account_id.clone())
+            (None, None, true, owner.account_id.clone())
         }
         AccountKind::Organization => {
             let accounts = accounts_of_auth(c, auth).await?;
@@ -91,7 +92,12 @@ async fn open(
                 .lock_active_role(c, &owner.account_id, &accounts)
                 .await?
             {
-                Some((member, role)) => (Some(role), can_manage_links(role), member),
+                Some((member, role)) => (
+                    Some(role),
+                    Some(account_name),
+                    can_manage_links(role),
+                    member,
+                ),
                 None => return Ok(Err(ManageDenied::NotPermitted)),
             }
         }
@@ -101,6 +107,7 @@ async fn open(
     Ok(Ok(Gate {
         profile,
         role,
+        org_name,
         can_manage,
         actor_account,
         subject,
@@ -164,6 +171,7 @@ fn view_of(links: Vec<HomeLink>, gate: &Gate) -> LinkListView {
         viewer: LinkViewer {
             can_manage: gate.can_manage,
             org_role: gate.role,
+            org_name: gate.org_name.clone(),
         },
         collection,
         items,

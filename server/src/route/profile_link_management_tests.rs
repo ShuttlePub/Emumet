@@ -681,7 +681,7 @@ async fn home_link_management_list_shape_status_and_relink_table() {
     assert_eq!(list.status, StatusCode::OK);
     assert_eq!(
         list.body["viewer"],
-        json!({"can_manage": true, "org_role": null})
+        json!({"can_manage": true, "org_role": null, "org_name": null})
     );
     assert_eq!(
         list.body["collection"],
@@ -825,6 +825,13 @@ async fn home_link_management_list_shape_status_and_relink_table() {
         .execute(w.pool())
         .await
         .unwrap();
+    let org_name: String = sqlx::query_scalar(
+        "SELECT a.name FROM accounts a JOIN profiles p ON p.account_id = a.id WHERE p.id = $1",
+    )
+    .bind(o.profile.id.as_ref())
+    .fetch_one(w.pool())
+    .await
+    .unwrap();
     for (who, label, manage, role) in [
         (&o.owner, "owner", true, "owner"),
         (&o.admin, "admin", true, "admin"),
@@ -833,7 +840,7 @@ async fn home_link_management_list_shape_status_and_relink_table() {
         let seen = call(w, Some(who), "GET", &links_path(&o.profile), None).await;
         assert_eq!(
             seen.body["viewer"],
-            json!({"can_manage": manage, "org_role": role}),
+            json!({"can_manage": manage, "org_role": role, "org_name": org_name}),
             "{label}"
         );
         let item = seen.body["items"]
