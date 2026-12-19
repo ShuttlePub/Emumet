@@ -379,6 +379,22 @@ pub struct LinkFlow {
     pub client_id: String,
     pub challenge: String,
     jar: Jar,
+    /// The PKCE verifier of the authorization request, when it carried a challenge.
+    pub verifier: Option<String>,
+    /// The `state` of the last authorization response `finish` followed.
+    pub returned_state: Option<String>,
+}
+
+fn is_consent_hop(u: &Url) -> bool {
+    u.port() == Some(18080) && u.path() == "/oauth2/consent"
+}
+
+fn consent_challenge_of(consent: &Url) -> String {
+    consent
+        .query_pairs()
+        .find(|(k, _)| k == "consent_challenge")
+        .map(|(_, v)| v.to_string())
+        .expect("consent challenge")
 }
 
 impl LinkFlow {
@@ -394,21 +410,79 @@ impl LinkFlow {
             "{HYDRA_PUBLIC}/oauth2/auth?client_id={client_id}&response_type=code&scope={}&redirect_uri={REDIRECT_URI}&audience={SIGN_AUDIENCE}&state=t1-link-state",
             scope.replace(' ', "%20")
         );
-        let consent = walk(&session, &start, &mut jar, |u| {
-            u.port() == Some(18080) && u.path() == "/oauth2/consent"
-        })
-        .await;
-        let challenge = consent
-            .query_pairs()
-            .find(|(k, _)| k == "consent_challenge")
-            .map(|(_, v)| v.to_string())
-            .expect("consent challenge");
+        let consent = walk(&session, &start, &mut jar, is_consent_hop).await;
         Self {
             session,
             client_id,
-            challenge,
+            challenge: consent_challenge_of(&consent),
             jar,
+            verifier: None,
+            returned_state: None,
         }
+    }
+
+    /// An authorization request with PKCE (S256), a unique `state` and a `nonce`, as a real client
+    /// sends it. Returns the flow and the `state` it used.
+    pub async fn start_pkce(email: &str, origin: &str) -> (Self, String) {
+        use sha2::{Digest, Sha256};
+        let engine = &base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let unique = uuid::Uuid::new_v4().simple().to_string();
+        let verifier = format!("{unique}{unique}-verifier");
+        let challenge = base64::Engine::encode(engine, Sha256::digest(verifier.as_bytes()));
+        let state = format!("t1-switch-state-{unique}");
+        let client_id = link_client(origin).await;
+        let session = kratos_login(email).await;
+        let mut jar = Jar::new();
+        let start = format!(
+            "{HYDRA_PUBLIC}/oauth2/auth?client_id={client_id}&response_type=code&scope={}&redirect_uri={REDIRECT_URI}&audience={SIGN_AUDIENCE}&state={state}&nonce=t1-switch-nonce-{unique}&code_challenge={challenge}&code_challenge_method=S256",
+            LINK_SCOPE.replace(' ', "%20")
+        );
+        let consent = walk(&session, &start, &mut jar, is_consent_hop).await;
+        (
+            Self {
+                session,
+                client_id,
+                challenge: consent_challenge_of(&consent),
+                jar,
+                verifier: Some(verifier),
+                returned_state: None,
+            },
+            state,
+        )
+    }
+
+    /// The browser now has the Kratos session of `email` (the Hydra login session stays).
+    pub async fn switch_kratos_session(&mut self, email: &str) {
+        self.session = kratos_login(email).await;
+    }
+
+    /// Follows `url` with this flow's cookies up to the consent hop; the flow continues with the
+    /// challenge found there. Returns that challenge.
+    pub async fn follow_to_consent(&mut self, url: &str) -> String {
+        let consent = walk(&self.session, url, &mut self.jar, is_consent_hop).await;
+        self.challenge = consent_challenge_of(&consent);
+        self.challenge.clone()
+    }
+
+    /// POST of a JSON body to `path` at `emumet` with this flow's Kratos session.
+    pub async fn post_to(
+        &self,
+        emumet: &str,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> (u16, serde_json::Value) {
+        let response = Client::builder()
+            .timeout(std::time::Duration::from_secs(60))
+            .build()
+            .unwrap()
+            .post(format!("{emumet}{path}"))
+            .header(COOKIE, self.cookie())
+            .json(body)
+            .send()
+            .await
+            .expect("consent POST");
+        let status = response.status().as_u16();
+        (status, response.json().await.unwrap_or_default())
     }
 
     pub fn cookie(&self) -> String {
@@ -481,14 +555,22 @@ impl LinkFlow {
             .find(|(k, _)| k == "code")
             .map(|(_, v)| v.to_string())
             .unwrap_or_else(|| panic!("no authorization code in {done}"));
+        self.returned_state = done
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .map(|(_, v)| v.to_string());
+        let mut form = vec![
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", REDIRECT_URI),
+            ("client_id", self.client_id.as_str()),
+        ];
+        if let Some(verifier) = self.verifier.as_deref() {
+            form.push(("code_verifier", verifier));
+        }
         let token: serde_json::Value = Client::new()
             .post(format!("{HYDRA_PUBLIC}/oauth2/token"))
-            .form(&[
-                ("grant_type", "authorization_code"),
-                ("code", code.as_str()),
-                ("redirect_uri", REDIRECT_URI),
-                ("client_id", self.client_id.as_str()),
-            ])
+            .form(&form)
             .send()
             .await
             .unwrap()
@@ -578,4 +660,21 @@ pub async fn consent_link(
     body["refresh_token"] = json!(tokens.refresh);
     body["client_id"] = json!(flow.client_id);
     (200, body)
+}
+
+/// What Hydra's admin API says about a consent challenge (its subject, client and recorded
+/// authorization request).
+pub async fn hydra_consent_request(challenge: &str) -> serde_json::Value {
+    Client::new()
+        .get(format!(
+            "{HYDRA_ADMIN}/admin/oauth2/auth/requests/consent?consent_challenge={challenge}"
+        ))
+        .send()
+        .await
+        .expect("Hydra admin unreachable")
+        .error_for_status()
+        .expect("Hydra consent request")
+        .json()
+        .await
+        .unwrap()
 }

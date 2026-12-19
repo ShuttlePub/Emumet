@@ -56,6 +56,7 @@ fn consent_request() -> ConsentRequest {
         context: LoginContext {
             email: Some("a@example.com".to_string()),
         },
+        request_url: None,
     }
 }
 

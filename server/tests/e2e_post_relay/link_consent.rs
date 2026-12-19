@@ -1632,3 +1632,160 @@ async fn case48_the_private_setting_off_cancels_and_stops_real_deliveries_with_a
     );
     eprintln!("[LM-05/e2e] no collection: link A (c2 on, PATCH off/on) got 0 bodies; holder B got only the public body");
 }
+
+/// SA-7 (D121, E11) against the real Hydra v2.3.0: A authorizes a client with PKCE, state and nonce;
+/// the consent X is continued by B. The original authorization request is followed again with
+/// `prompt=login`, so that the same request goes on as a new challenge Y whose subject is B; the
+/// consent of B's Profile ends with the original state, the original verifier and `sub` = B. X is
+/// terminal afterwards. The control (without `prompt`) shows what the switch avoids: Hydra goes on
+/// with the account it remembers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the T1 stack: bash e2e/post-relay/run.sh"]
+async fn case49_a_consent_continued_by_another_account_keeps_the_original_request() {
+    let w = World::setup().await;
+    let a = w.user("c49a").await;
+    let b = w.user("c49b").await;
+    let (a_subject, b_subject) = (ory::jwt_subject(&a.jwt), ory::jwt_subject(&b.jwt));
+    assert_ne!(a_subject, b_subject);
+    let (_, profile_a) = w
+        .server
+        .create_account(&a.jwt, &format!("t1_c49a_{}", short()))
+        .await;
+    let (_, profile_b) = w
+        .server
+        .create_account(&b.jwt, &format!("t1_c49b_{}", short()))
+        .await;
+    let emumet = w.server.base.clone();
+    let origin = home(3);
+
+    // 1. A authorizes the client with PKCE, state and nonce; X shows A's Profile only.
+    let (mut flow, state) = LinkFlow::start_pkce(&a.email, &origin).await;
+    let x = flow.challenge.clone();
+    let (status, screen) = flow.get(&emumet).await;
+    assert_eq!(status, 200, "{screen}");
+    assert!(LinkFlow::choice(&screen, &profile_a).is_some());
+    assert!(LinkFlow::choice(&screen, &profile_b).is_none());
+
+    // 2. A asks to continue with another account.
+    let (status, issued) = flow
+        .post_to(
+            &emumet,
+            "/oauth2/consent/link/switch/ticket",
+            &json!({"consent_challenge": x}),
+        )
+        .await;
+    assert_eq!(status, 200, "{issued}");
+    assert_eq!(issued["type"], "link_consent_switch_ticket");
+    let ticket = issued["switch_ticket"].as_str().unwrap().to_string();
+
+    // 3. The browser now has B's Kratos session: X is not B's.
+    let a_cookie = flow.cookie();
+    flow.switch_kratos_session(&b.email).await;
+    let (status, refused) = flow.get(&emumet).await;
+    assert_eq!(status, 403, "{refused}");
+
+    // 4. B redeems and follows the continuation of the original request: a new challenge Y.
+    let (status, redeemed) = flow
+        .post_to(
+            &emumet,
+            "/oauth2/consent/link/switch/redeem",
+            &json!({"consent_challenge": x, "switch_ticket": ticket}),
+        )
+        .await;
+    assert_eq!(status, 200, "{redeemed}");
+    assert_eq!(
+        redeemed.as_object().unwrap().len(),
+        1,
+        "only the URL: {redeemed}"
+    );
+    let resume = redeemed["redirect_to"].as_str().unwrap().to_string();
+    let url = url::Url::parse(&resume).unwrap();
+    let pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    assert_eq!(
+        pairs
+            .iter()
+            .filter(|(k, _)| k == "prompt")
+            .collect::<Vec<_>>()
+            .len(),
+        1
+    );
+    assert!(pairs.contains(&("prompt".into(), "login".into())));
+    assert!(pairs.contains(&("state".into(), state.clone())));
+    let y = flow.follow_to_consent(&resume).await;
+    assert_ne!(x, y, "the same authorization request, a new challenge");
+    let request = ory::hydra_consent_request(&y).await;
+    assert_eq!(request["subject"], b_subject, "Y belongs to B: {request}");
+    let (status, screen) = flow.get(&emumet).await;
+    assert_eq!(status, 200, "{screen}");
+    assert!(
+        LinkFlow::choice(&screen, &profile_b).is_some(),
+        "B's Profile"
+    );
+    assert!(LinkFlow::choice(&screen, &profile_a).is_none(), "never A's");
+
+    // 5. B consents: the state and the verifier are the original ones and `sub` is B.
+    let choice = LinkFlow::choice(&screen, &profile_b).unwrap();
+    let (status, body) = flow
+        .post(
+            &emumet,
+            &flow.selection(&choice, &format!("t1-c49-{}", short()), true),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let tokens = flow.finish(body["redirect_to"].as_str().unwrap()).await;
+    assert_eq!(flow.returned_state.as_deref(), Some(state.as_str()));
+    assert_eq!(tokens.claims["sub"], b_subject, "{}", tokens.claims);
+    let linked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM profile_links l JOIN profiles p ON p.id = l.profile_id \
+          WHERE l.client_id = $1 AND p.nanoid = $2 AND l.state = 'active'",
+    )
+    .bind(&flow.client_id)
+    .bind(&profile_b)
+    .fetch_one(&w.db.iso.pool)
+    .await
+    .unwrap();
+    assert_eq!(linked, 1, "the link is B's");
+    let of_a: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM profile_links l JOIN profiles p ON p.id = l.profile_id \
+          WHERE p.nanoid = $1",
+    )
+    .bind(&profile_a)
+    .fetch_one(&w.db.iso.pool)
+    .await
+    .unwrap();
+    assert_eq!(of_a, 0, "A's Profile is not linked");
+
+    // 6. X is terminal: A is told it is over, B is not allowed.
+    let probe = |cookie: String| {
+        let url = format!("{emumet}/oauth2/consent?consent_challenge={x}");
+        async move {
+            reqwest::Client::new()
+                .get(url)
+                .header("cookie", cookie)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }
+    };
+    assert_eq!(probe(a_cookie).await, 410);
+    assert_eq!(probe(flow.cookie()).await, 403);
+
+    // Control (another browser): without `prompt` Hydra goes on with the account it remembers.
+    let (mut control, _) = LinkFlow::start_pkce(&a.email, &origin).await;
+    let recorded = ory::hydra_consent_request(&control.challenge).await["request_url"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    control.switch_kratos_session(&b.email).await;
+    let remembered = control.follow_to_consent(&recorded).await;
+    let request = ory::hydra_consent_request(&remembered).await;
+    assert_eq!(
+        request["subject"], a_subject,
+        "the control stays with A: {request}"
+    );
+}

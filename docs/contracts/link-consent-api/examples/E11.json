@@ -1,0 +1,332 @@
+{
+  "id": "E11",
+  "title": "別のアカウントで続ける (D121)。発行 (R-T)・引換 (R-X) の各行、GET の G2、選択 POST の 5′、再開の URL の導出、順序の列、応答を失った後の X2。subject の A は元のアカウント (X の Hydra の subject)、B は替えた後のアカウント。効果 (effects) は累積ではなく、その操作ごと: business_commits は業務変更 (link・attempt・submission・監査) のコミット回数、hydra_accept_puts は Hydra への accept の送信回数",
+  "subjects": {
+    "A": "user-0001",
+    "B": "user-0002"
+  },
+  "premise": {
+    "challenge": "ch_E11",
+    "other_challenge": "ch_E11_other",
+    "client_id": "client_E11",
+    "authorize_endpoint": "https://hydra.example/oauth2/auth",
+    "request_url": "https://hydra.example/oauth2/auth?client_id=client_E11&response_type=code&scope=openid+offline_access&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&state=st_E11&nonce=n_E11&code_challenge=cc_E11&code_challenge_method=S256",
+    "resume_url": "https://hydra.example/oauth2/auth?client_id=client_E11&response_type=code&scope=openid+offline_access&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&state=st_E11&nonce=n_E11&code_challenge=cc_E11&code_challenge_method=S256&prompt=login",
+    "note": "request_url と resume_url は URL の導出 (T6・X6・導出の正例と負例) だけの例で、そのまま実際の認可要求として使うものではない (実際の要求には連携用の必須 scope などが付き、T9 の「link 用」の前提は consent request の側で満たされる)。ticket の値は記号 (tk_E11) を使う。実際の値は 256 bit の乱数の base64url。DB には digest だけを置く。ticket の期限は 30 分 (DB の時刻)"
+  },
+  "ticket": {
+    "title": "R-T 発行。POST /oauth2/consent/link/switch/ticket {consent_challenge}。Kratos の cookie を転送する",
+    "rows": {
+      "T1": {
+        "cases": [
+          {"given": "cookie なし", "expect": {"status": 403, "problem": {"code": "not_permitted"}}},
+          {"given": "Kratos whoami が 500", "expect": {"status": 403, "problem": {"code": "not_permitted"}}}
+        ],
+        "effects": {"business_commits": 0, "hydra_accept_puts": 0, "ticket_written": false}
+      },
+      "T2": {
+        "given": "X に attempt あり (確定済み)",
+        "cases": [
+          {"session": "A (= attempt の subject)", "expect": {"status": 422, "problem": {"code": "switch_unavailable"}}},
+          {"session": "B", "expect": {"status": 403, "problem": {"code": "not_permitted"}}}
+        ],
+        "effects": {"business_commits": 0, "hydra_accept_puts": 0, "ticket_written": false}
+      },
+      "T3": {
+        "given": "X は引換済み",
+        "cases": [
+          {"session": "A (= O)", "expect": {"status": 410, "problem": {"code": "consent_expired", "return_origin": "https://client.example"}}},
+          {"session": "B", "expect": {"status": 403, "problem": {"code": "not_permitted"}}}
+        ],
+        "effects": {"business_commits": 0, "hydra_accept_puts": 0, "used_at_unchanged": true, "ticket_digest_unchanged": true}
+      },
+      "T4": {
+        "cases": [
+          {"given": "Hydra が 401 `request_unauthorized`", "expect": {"status": 410, "problem": {"code": "consent_expired"}}},
+          {"given": "Hydra が 404", "expect": {"status": 410, "problem": {"code": "consent_expired"}}},
+          {"given": "Hydra が 5xx", "expect": {"status": 502}}
+        ],
+        "effects": {"business_commits": 0, "hydra_accept_puts": 0, "ticket_written": false}
+      },
+      "T5": {
+        "given": "S (B) ≠ H (A)",
+        "expect": {"status": 403, "problem": {"code": "not_permitted"}},
+        "effects": {"business_commits": 0, "hydra_accept_puts": 0, "ticket_written": false}
+      },
+      "T6": {
+        "cases": [
+          {"given": "link 用でない challenge (emumet:* を要求していない)"},
+          {"given": "発行条件 (E9) の違反 (offline_access なし)"},
+          {"given": "再開の URL を導けない (下の derive の負例のどれか)"}
+        ],
+        "expect": {"status": 422, "problem": {"code": "switch_unavailable"}},
+        "effects": {"business_commits": 0, "hydra_accept_puts": 0, "hydra_rejects": 0, "ticket_written": false}
+      },
+      "T7": {
+        "given": "同じ challenge のロックを別の処理が持つ",
+        "expect": {"status": 409, "problem": {"code": "consent_in_progress"}},
+        "effects": {"business_commits": 0, "hydra_accept_puts": 0, "ticket_written": false, "existing_ticket_still_valid": true}
+      },
+      "T8": {
+        "given": "ロックを取った後に、別の処理が確定または引換を commit していた",
+        "cases": [
+          {"state": "attempt あり", "expect": {"status": 422, "problem": {"code": "switch_unavailable"}}},
+          {"state": "引換済み", "expect": {"status": 410, "problem": {"code": "consent_expired"}}}
+        ],
+        "effects": {"business_commits": 0, "hydra_accept_puts": 0, "used_at_unchanged": true, "ticket_digest_unchanged": true, "switch_subject_unchanged": true}
+      },
+      "T9": {
+        "given": "S = H = A、link 用、発行条件を満たす、再開の URL を導ける、X は未確定・未引換",
+        "expect": {"status": 200, "body": {"type": "link_consent_switch_ticket", "switch_ticket": "tk_E11"}},
+        "stored": {"switch_ticket_digest": "sha256(tk_E11) の hex 64 文字", "switch_ticket_expires_at": "now + 30 分", "switch_ticket_used_at": null, "switch_subject": "user-0001"},
+        "effects": {"business_commits": 0, "hydra_accept_puts": 0},
+        "reissue": "再発行すると前の券は X2 で 409 になり、新しい券だけ有効。switch_subject は変わらない (COALESCE)"
+      }
+    }
+  },
+  "redeem": {
+    "title": "R-X 引換。POST /oauth2/consent/link/switch/redeem {consent_challenge, switch_ticket}。消費するのは X9 だけ",
+    "rows": {
+      "X1": {
+        "cases": [
+          {"given": "cookie なし"},
+          {"given": "Kratos whoami が 500 (照合の障害)"}
+        ],
+        "expect": {"status": 403, "problem": {"code": "not_permitted"}},
+        "effects": {"consumed": false, "business_commits": 0, "hydra_accept_puts": 0}
+      },
+      "X2": {
+        "expect": {"status": 409, "problem": {"code": "switch_ticket_invalid"}},
+        "cases": [
+          {"given": "行がない"},
+          {"given": "券がない (未発行)"},
+          {"given": "digest が違う (改変した券)"},
+          {"given": "別の challenge の券"},
+          {"given": "使用済み"},
+          {"given": "DB の時刻で期限切れ"},
+          {"given": "attempt あり (確定済み)"}
+        ],
+        "effects": {"consumed": false, "business_commits": 0, "hydra_accept_puts": 0}
+      },
+      "X3": {
+        "given": "S = O (A が有効な券を持って戻ってきた)",
+        "expect": {"status": 403, "problem": {"code": "not_permitted"}},
+        "effects": {"consumed": false, "business_commits": 0, "hydra_accept_puts": 0, "note": "A は X をそのまま続けられる"}
+      },
+      "X4": {
+        "cases": [
+          {"given": "Hydra が 401 / 404", "expect": {"status": 410, "problem": {"code": "consent_expired"}}},
+          {"given": "Hydra が 5xx", "expect": {"status": 502}}
+        ],
+        "effects": {"consumed": false, "business_commits": 0, "hydra_accept_puts": 0, "retry_after_recovery": {"status": 200}}
+      },
+      "X5": {
+        "cases": [
+          {"given": "H ≠ O"},
+          {"given": "Hydra の client_id が行の client_id と違う"}
+        ],
+        "expect": {"status": 409, "problem": {"code": "switch_ticket_invalid"}},
+        "effects": {"consumed": false, "business_commits": 0, "hydra_accept_puts": 0}
+      },
+      "X6": {
+        "given": "再開の URL を導けない (Hydra の request_url が想定外)",
+        "expect": {"status": 422, "problem": {"code": "switch_unavailable"}},
+        "effects": {"consumed": false, "business_commits": 0, "hydra_accept_puts": 0}
+      },
+      "X7": {
+        "given": "同じ challenge のロックを別の処理が持つ",
+        "expect": {"status": 409, "problem": {"code": "consent_in_progress"}},
+        "effects": {"consumed": false, "ticket_still_valid": true, "business_commits": 0, "hydra_accept_puts": 0, "retry_after_lock_released": {"status": 200}}
+      },
+      "X8": {
+        "given": "ロックを取った後の条件付き UPDATE が 0 行 (別の処理が先に消費・再発行した)",
+        "expect": {"status": 409, "problem": {"code": "switch_ticket_invalid"}},
+        "effects": {"business_commits": 0, "hydra_accept_puts": 0}
+      },
+      "X9": {
+        "given": "S = B (≠ O) で有効なセッション、券が有効、X は未確定、H = O、client_id 一致、条件付き UPDATE が 1 行",
+        "expect": {"status": 200, "body": {"redirect_to": "https://hydra.example/oauth2/auth?client_id=client_E11&response_type=code&scope=openid+offline_access&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&state=st_E11&nonce=n_E11&code_challenge=cc_E11&code_challenge_method=S256&prompt=login"}},
+        "stored": {"switch_ticket_used_at": "now (DB の時刻)"},
+        "effects": {"business_commits": 0, "hydra_accept_puts": 0},
+        "body_has_only": ["redirect_to"],
+        "note": "Profile・確定内容・resume_token は返さない。prompt が違う 5 つの request_url (derive の正例) で同じ組になる"
+      }
+    }
+  },
+  "get": {
+    "title": "G2 (同意の GET)。引換済みの X。Hydra には問い合わせない",
+    "cases": [
+      {"session": "A (= O)", "expect": {"status": 410, "problem": {"code": "consent_expired", "return_origin": "https://client.example"}}},
+      {"session": "B", "expect": {"status": 403, "problem": {"code": "not_permitted"}}},
+      {"session": "なし", "expect": {"status": 403, "problem": {"code": "not_permitted"}}}
+    ],
+    "effects": {"hydra_gets": 0, "hydra_accept_puts": 0, "business_commits": 0}
+  },
+  "post": {
+    "title": "5′ (選択 POST)。引換済みの X への、未記録の提出。R1 の 1〜5 と 5′ は同一スナップショットで判定する",
+    "cases": [
+      {"submission": "sub_new", "session": "A (= O)", "expect": {"status": 410, "problem": {"code": "consent_expired", "return_origin": "https://client.example"}}},
+      {"submission": "sub_new", "session": "B", "expect": {"status": 403, "problem": {"code": "not_permitted"}}}
+    ],
+    "effects": {"attempt_rows": 0, "link_rows": 0, "audit_rows": 0, "hydra_accept_puts": 0},
+    "recorded_before_redeem": {
+      "title": "引換の前に記録された拒否は、引換の後に同じ本文で送り直すと元の結果を返す (引換済みより優先)",
+      "cases": [
+        {"recorded": "409 `collection_moved` {profile_name}", "resend": "同じ ID・同じ本文", "expect": {"status": 409, "problem": {"code": "collection_moved"}}},
+        {"recorded": "409 `selection_stale`", "resend": "同じ ID・同じ本文", "expect": {"status": 409, "problem": {"code": "selection_stale"}}},
+        {"recorded": "403 `not_permitted` (権限を失った)", "resend": "同じ ID・同じ本文", "expect": {"status": 403, "problem": {"code": "not_permitted"}}},
+        {"recorded": "422 `profile_unavailable`", "resend": "同じ ID・同じ本文", "expect": {"status": 422, "problem": {"code": "profile_unavailable"}}},
+        {"recorded": "上のどれか", "resend": "同じ ID で本文が違う", "expect": {"status": 422, "problem": {"code": "submission_mismatch"}}, "note": "`profile_unavailable` とは code で区別する"},
+        {"recorded": "なし (未記録の ID)", "resend": "新しい ID", "expect": "5′ (A は 410、B は 403)"}
+      ],
+      "effects": {"attempt_rows": 0, "link_rows": 0, "audit_rows": 0, "hydra_accept_puts": 0}
+    }
+  },
+  "derive": {
+    "title": "再開の URL の導出 derive_resume_url(request_url, client_id, authorize_endpoint)。prompt をすべて除いて prompt=login を 1 つ付ける。ほかのパラメータは順序を保ち、fragment は落とす。比べるときは、パーセントデコードした (名前, 値) の順序付きの列で比べる",
+    "inputs": {
+      "client_id": "client_E11",
+      "authorize_endpoint": "https://hydra.example/oauth2/auth"
+    },
+    "positive": [
+      {
+        "id": "p1",
+        "case": "prompt なし",
+        "request_url": "https://hydra.example/oauth2/auth?client_id=client_E11&response_type=code&scope=openid+offline_access&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&state=st_E11&nonce=n_E11&code_challenge=cc_E11&code_challenge_method=S256",
+        "expect": "https://hydra.example/oauth2/auth?client_id=client_E11&response_type=code&scope=openid+offline_access&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&state=st_E11&nonce=n_E11&code_challenge=cc_E11&code_challenge_method=S256&prompt=login"
+      },
+      {
+        "id": "p2",
+        "case": "prompt=consent が途中にある (取り除き、ほかの順序は保つ)",
+        "request_url": "https://hydra.example/oauth2/auth?client_id=client_E11&prompt=consent&response_type=code&scope=openid+offline_access&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&state=st_E11&nonce=n_E11&code_challenge=cc_E11&code_challenge_method=S256",
+        "expect": "https://hydra.example/oauth2/auth?client_id=client_E11&response_type=code&scope=openid+offline_access&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&state=st_E11&nonce=n_E11&code_challenge=cc_E11&code_challenge_method=S256&prompt=login"
+      },
+      {
+        "id": "p3",
+        "case": "prompt=none",
+        "request_url": "https://hydra.example/oauth2/auth?client_id=client_E11&response_type=code&scope=openid+offline_access&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&state=st_E11&nonce=n_E11&code_challenge=cc_E11&code_challenge_method=S256&prompt=none",
+        "expect": "https://hydra.example/oauth2/auth?client_id=client_E11&response_type=code&scope=openid+offline_access&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&state=st_E11&nonce=n_E11&code_challenge=cc_E11&code_challenge_method=S256&prompt=login"
+      },
+      {
+        "id": "p4",
+        "case": "prompt が複数 (consent と login)",
+        "request_url": "https://hydra.example/oauth2/auth?client_id=client_E11&response_type=code&scope=openid+offline_access&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&state=st_E11&nonce=n_E11&code_challenge=cc_E11&code_challenge_method=S256&prompt=consent&prompt=login",
+        "expect": "https://hydra.example/oauth2/auth?client_id=client_E11&response_type=code&scope=openid+offline_access&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&state=st_E11&nonce=n_E11&code_challenge=cc_E11&code_challenge_method=S256&prompt=login"
+      },
+      {
+        "id": "p5",
+        "case": "fragment あり (落とす)",
+        "request_url": "https://hydra.example/oauth2/auth?client_id=client_E11&response_type=code&scope=openid+offline_access&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&state=st_E11&nonce=n_E11&code_challenge=cc_E11&code_challenge_method=S256#frag",
+        "expect": "https://hydra.example/oauth2/auth?client_id=client_E11&response_type=code&scope=openid+offline_access&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&state=st_E11&nonce=n_E11&code_challenge=cc_E11&code_challenge_method=S256&prompt=login"
+      }
+    ],
+    "negative": [
+      {"id": "n1", "case": "origin が違う", "request_url": "https://evil.example/oauth2/auth?client_id=client_E11&response_type=code"},
+      {"id": "n2", "case": "path が違う (/x/oauth2/auth)", "request_url": "https://hydra.example/x/oauth2/auth?client_id=client_E11&response_type=code"},
+      {"id": "n3", "case": "scheme が違う", "request_url": "http://hydra.example/oauth2/auth?client_id=client_E11&response_type=code"},
+      {"id": "n4", "case": "userinfo あり", "request_url": "https://user:pw@hydra.example/oauth2/auth?client_id=client_E11&response_type=code"},
+      {"id": "n5", "case": "相対 URL", "request_url": "/oauth2/auth?client_id=client_E11&response_type=code"},
+      {
+        "id": "n6",
+        "case": "client_id が 1 つでない、または Hydra の client と違う",
+        "variants": [
+          {"variant": "重複", "request_url": "https://hydra.example/oauth2/auth?client_id=client_E11&response_type=code&client_id=client_E11"},
+          {"variant": "不一致", "request_url": "https://hydra.example/oauth2/auth?client_id=client_other&response_type=code"}
+        ]
+      },
+      {"id": "n7", "case": "request_url がない (空、または項目なし)", "request_url": null}
+    ],
+    "negative_expect": "どれも導けない。発行 (T6) では 422 `switch_unavailable` でログアウトの前に除外し、引換 (X6) でも 422 `switch_unavailable`。業務の変更・Hydra への accept・reject はない"
+  },
+  "orders": {
+    "title": "順序の列。別接続と停止点で再現する。『停止』は、その点で処理を止めて別の処理を走らせることを指す",
+    "DR-1": {
+      "title": "引換が先 → 確定は Abandoned",
+      "steps": [
+        {"n": 1, "do": "A が発行 (T9)"},
+        {"n": 2, "do": "B が引換 (X9) して commit", "expect": {"status": 200}},
+        {"n": 3, "do": "A の選択 POST (未記録の提出。事前照合を引換より前に通っていた場合も含む)", "expect": {"status": 410, "problem": {"code": "consent_expired"}}, "effects": {"attempt_rows": 0, "submission_rows": 0, "link_rows": 0, "audit_rows": 0, "hydra_accept_puts": 0}}
+      ]
+    },
+    "DR-2": {
+      "title": "確定が先 → 引換は Busy、確定の後は X2",
+      "steps": [
+        {"n": 1, "do": "A が発行 (T9)"},
+        {"n": 2, "do": "A の確定を `after_membership` で停止 (ロック保持中)"},
+        {"n": 3, "do": "B が引換", "expect": {"status": 409, "problem": {"code": "consent_in_progress"}}, "effects": {"used_at": null}},
+        {"n": 4, "do": "確定を再開して commit"},
+        {"n": 5, "do": "B が引換", "expect": {"status": 409, "problem": {"code": "switch_ticket_invalid"}}},
+        {"n": 6, "do": "A が `resume_token` で再開", "expect": {"status": 200}, "note": "確定内容は変わらない"}
+      ]
+    },
+    "DR-4": {
+      "title": "遅れて届く発行 → 410",
+      "steps": [
+        {"n": 1, "do": "A の発行が事前検査を通る (まだロックは取らない)"},
+        {"n": 2, "do": "別の経路で引換済みにする (発行 → 引換を commit)"},
+        {"n": 3, "do": "1 の発行がロックを取る", "expect": {"status": 410, "problem": {"code": "consent_expired"}}, "effects": {"used_at_unchanged": true, "ticket_digest_unchanged": true, "switch_subject_unchanged": true}}
+      ]
+    },
+    "DR-6": {
+      "title": "同時の引換 → 消費は 1 回だけ",
+      "steps": [
+        {"n": 1, "do": "A が発行 (T9)"},
+        {"n": 2, "do": "1 本目の引換を `switch_redeem_locked` で停止"},
+        {"n": 3, "do": "2 本目の引換", "expect": {"status": 409, "problem": {"code": "consent_in_progress"}}},
+        {"n": 4, "do": "1 本目を再開", "expect": {"status": 200}, "effects": {"consumed_rows": 1}},
+        {"n": 5, "do": "2 本目を再試行", "expect": {"status": 409, "problem": {"code": "switch_ticket_invalid"}}, "effects": {"consumed_rows_total": 1}}
+      ]
+    },
+    "DR-9": {
+      "title": "同一スナップショット: 事前照合の後に拒否が記録され、引換が commit しても、Recorded が優先 (410 にならない)",
+      "steps": [
+        {"n": 1, "do": "A が発行 (T9)"},
+        {"n": 2, "do": "A の提出 s1 の事前照合 (`prior`) を `prior_between` で停止"},
+        {"n": 3, "do": "別の接続で s1 の拒否 (422 `profile_unavailable`) を記録し、続けて B が引換を commit"},
+        {"n": 4, "do": "s1 の照合を再開", "expect": {"status": 422, "problem": {"code": "profile_unavailable"}}, "note": "Recorded。410 (Abandoned) にはならない"},
+        {"n": 5, "do": "同じ状態で s1 の本文違い", "expect": {"status": 422, "problem": {"code": "submission_mismatch"}}},
+        {"n": 6, "do": "同じ状態で未記録の s2", "expect": {"status": 410, "problem": {"code": "consent_expired"}}}
+      ],
+      "effects": {"attempt_rows": 0, "link_rows": 0, "audit_rows": 0, "hydra_accept_puts": 0}
+    },
+    "DR-10": {
+      "title": "拒否の記録と引換が重なる: 引換は Busy、拒否が記録された後の引換は成り立つ",
+      "steps": [
+        {"n": 1, "do": "A が発行 (T9)"},
+        {"n": 2, "do": "s1 の確定 (停止中の Profile で `profile_unavailable` になる) を `after_membership` で停止"},
+        {"n": 3, "do": "B が引換", "expect": {"status": 409, "problem": {"code": "consent_in_progress"}}, "effects": {"used_at": null}},
+        {"n": 4, "do": "確定を続け、拒否 (422 `profile_unavailable`) が記録される", "expect": {"status": 422, "problem": {"code": "profile_unavailable"}}},
+        {"n": 5, "do": "B が引換を再試行", "expect": {"status": 200}, "effects": {"consumed_rows": 1}},
+        {"n": 6, "do": "A が s1 を同じ本文で再送", "expect": {"status": 422, "problem": {"code": "profile_unavailable"}}},
+        {"n": 7, "do": "A が s1 を本文違いで送る", "expect": {"status": 422, "problem": {"code": "submission_mismatch"}}},
+        {"n": 8, "do": "A が未記録の s2 を送る", "expect": {"status": 410, "problem": {"code": "consent_expired"}}},
+        {"n": 9, "do": "B が未記録の s3 を送る", "expect": {"status": 403, "problem": {"code": "not_permitted"}}}
+      ],
+      "effects": {"attempt_rows": 0, "link_rows": 0, "audit_rows": 0, "hydra_accept_puts": 0}
+    }
+  },
+  "lost_response": {
+    "title": "引換の commit の後に応答を失う → 再読み込みは G2 で 403、続く引換は X2 で 409。URL は出し直さない",
+    "steps": [
+      {"n": 1, "do": "B が引換 (X9) して commit。応答は BFF に届かない"},
+      {"n": 2, "do": "B が X を GET", "expect": {"status": 403, "problem": {"code": "not_permitted"}}},
+      {"n": 3, "do": "B が同じ券で引換", "expect": {"status": 409, "problem": {"code": "switch_ticket_invalid"}}}
+    ],
+    "effects": {"hydra_accept_puts": 0, "business_commits": 0}
+  },
+  "bff": {
+    "title": "BFF の扱い (契約の README のとおり)。ログアウトは、発行が 200 で、Kratos の logout が成功したときだけ",
+    "cases": [
+      {"given": "発行が 200 でない、または通信の失敗", "expect": "Set-Cookie なしで 303 (戻り先)"},
+      {"given": "Kratos の logout が成功しない", "expect": "Set-Cookie なしで 303 (戻り先)"},
+      {"given": "発行が 200 で、Kratos の logout が成功", "expect": "ログアウトの cookie の削除と ratcap_switch を付けて 303 (戻り先)"},
+      {"given": "GET が 403、ref が一致、引換が 200 で URL の検査に通る", "expect": "その URL に 302、ratcap_switch を消す"},
+      {"given": "引換が 200 だが検査で拒否 (origin 違い、path 違い、prompt なし・複数、fragment あり、userinfo あり)", "expect": "失敗画面・警告ログ、ratcap_switch を消す、302 しない"},
+      {"given": "引換が 409 `switch_ticket_invalid` / 410 / 422", "expect": "失敗画面、ratcap_switch を消す"},
+      {"given": "引換が 403 / 409 `consent_in_progress` / 5xx / 通信の失敗 / 応答なし", "expect": "失敗画面、ratcap_switch を残す"},
+      {"given": "切替の経路 (有効な券の cookie、ref が一致) の最初の GET が通信失敗または 5xx", "expect": "既存の連携同意の失敗画面 (汎用の 502 ではない)、ratcap_switch を残す、引換は試さない、session の cookie は変えない"},
+      {"given": "cookie なし・無効・ref 不一致の GET が通信失敗または 5xx", "expect": "今のまま (汎用の 502)"},
+      {"given": "GET が 403 で、cookie なし・ref 不一致", "expect": "失敗画面、引換は試さない"}
+    ]
+  }
+}

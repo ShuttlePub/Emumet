@@ -16,7 +16,9 @@ use driver::registration_protection::SmtpSettings;
 use driver::registration_protection::{HttpTurnstileVerifier, SmtpEmailTransport};
 use driver::storage::{NoopProfileMediaCopyGateway, S3ImageStorage};
 use driver::webhook::{AeadWebhookSecretCipher, HttpWebhookSender};
-use kernel::interfaces::config::{DependOnPublicBaseUrl, PublicBaseUrl};
+use kernel::interfaces::config::{
+    DependOnHydraAuthorizeEndpoint, DependOnPublicBaseUrl, HydraAuthorizeEndpoint, PublicBaseUrl,
+};
 use kernel::interfaces::crypto::{
     DependOnKeyEncryptor, DependOnPasswordProvider, DependOnPreparedSignerFactory,
     DependOnRawKeyGenerator, DependOnSignatureVerifier, DependOnSigner,
@@ -57,6 +59,7 @@ pub struct AppModule {
     http_signer: HttpSignerImpl,
     http_signature_verifier: HttpSignatureVerifierImpl,
     public_base_url: PublicBaseUrl,
+    hydra_authorize_endpoint: HydraAuthorizeEndpoint,
     post_relay_inbox_enabled: bool,
     hydra_admin_client: HydraAdminClient,
     kratos_session_client: KratosSessionClient,
@@ -123,6 +126,14 @@ fn registration_protection_policies_from_env() -> (ReadinessPolicy, EmailChallen
     (readiness, email)
 }
 
+/// The public authorization endpoint a link consent can be continued at (D121): `HYDRA_ISSUER_URL`,
+/// read with the same default as the JWT validation (`server/src/auth.rs`).
+fn hydra_authorize_endpoint_from_env() -> HydraAuthorizeEndpoint {
+    HydraAuthorizeEndpoint::from_issuer_url(
+        &dotenvy::var("HYDRA_ISSUER_URL").unwrap_or_else(|_| "http://localhost:4444".to_string()),
+    )
+}
+
 fn inbox_enabled(base: &str) -> error_stack::Result<bool, KernelError> {
     match dotenvy::var("POST_RELAY_INBOX_ENABLED").as_deref() {
         Err(_) | Ok("false") => Ok(false),
@@ -174,6 +185,11 @@ impl AppModule {
         self
     }
     #[cfg(test)]
+    pub(crate) fn with_hydra_issuer_url(mut self, issuer_url: &str) -> Self {
+        self.hydra_authorize_endpoint = HydraAuthorizeEndpoint::from_issuer_url(issuer_url);
+        self
+    }
+    #[cfg(test)]
     pub(crate) fn with_public_base_url(mut self, base: &str) -> Self {
         self.public_base_url = PublicBaseUrl::new(base.to_string());
         self
@@ -211,6 +227,7 @@ impl AppModule {
             http_signature_verifier: HttpSignatureVerifierImpl::new()?,
             post_relay_inbox_enabled: inbox_enabled(&public_base_url)?,
             public_base_url: PublicBaseUrl::new(public_base_url),
+            hydra_authorize_endpoint: hydra_authorize_endpoint_from_env(),
             hydra_admin_client: HydraAdminClient::new(hydra_admin_url),
             kratos_session_client: KratosSessionClient::new(kratos_public_url),
             keto_client: KetoClient::new(keto_read_url, keto_write_url),
@@ -278,6 +295,7 @@ impl AppModule {
             http_signature_verifier: HttpSignatureVerifierImpl::new()?,
             post_relay_inbox_enabled: inbox_enabled(&public_base_url)?,
             public_base_url: PublicBaseUrl::new(public_base_url),
+            hydra_authorize_endpoint: hydra_authorize_endpoint_from_env(),
             hydra_admin_client: HydraAdminClient::new(hydra_admin_url),
             kratos_session_client: KratosSessionClient::new(kratos_public_url),
             keto_client: KetoClient::new(keto_read_url, keto_write_url),
@@ -489,6 +507,12 @@ impl DependOnHttpSignatureVerifier for AppModule {
 impl DependOnPublicBaseUrl for AppModule {
     fn public_base_url(&self) -> &PublicBaseUrl {
         &self.public_base_url
+    }
+}
+
+impl DependOnHydraAuthorizeEndpoint for AppModule {
+    fn hydra_authorize_endpoint(&self) -> &HydraAuthorizeEndpoint {
+        &self.hydra_authorize_endpoint
     }
 }
 

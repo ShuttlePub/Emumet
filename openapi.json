@@ -3923,6 +3923,96 @@
         }
       }
     },
+    "/oauth2/consent/link/switch/redeem": {
+      "post": {
+        "tags": [
+          "OAuth2"
+        ],
+        "description": "Redeem the switch ticket with another account's session; returns the URL that continues the client's authorization request (D121).",
+        "operationId": "post_link_consent_switch_redeem",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkConsentSwitchRedeemBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "{redirect_to}"
+          },
+          "400": {
+            "description": "invalid_request"
+          },
+          "403": {
+            "description": "not_permitted"
+          },
+          "409": {
+            "description": "switch_ticket_invalid / consent_in_progress"
+          },
+          "410": {
+            "description": "consent_expired"
+          },
+          "422": {
+            "description": "switch_unavailable"
+          },
+          "502": {
+            "description": "upstream_unavailable (Hydra or Kratos error)"
+          },
+          "503": {
+            "description": "temporarily unavailable"
+          }
+        }
+      }
+    },
+    "/oauth2/consent/link/switch/ticket": {
+      "post": {
+        "tags": [
+          "OAuth2"
+        ],
+        "description": "Issue the one-time ticket that lets another account continue this link consent (D121).",
+        "operationId": "post_link_consent_switch_ticket",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkConsentSwitchTicketBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "{type: link_consent_switch_ticket, switch_ticket}"
+          },
+          "400": {
+            "description": "invalid_request"
+          },
+          "403": {
+            "description": "not_permitted"
+          },
+          "409": {
+            "description": "consent_in_progress"
+          },
+          "410": {
+            "description": "consent_expired"
+          },
+          "422": {
+            "description": "switch_unavailable"
+          },
+          "502": {
+            "description": "upstream_unavailable (Hydra or Kratos error)"
+          },
+          "503": {
+            "description": "temporarily unavailable"
+          }
+        }
+      }
+    },
     "/oauth2/login": {
       "get": {
         "tags": [
@@ -4764,6 +4854,34 @@
           }
         ],
         "description": "`POST /oauth2/consent/link`: a selection or a resume."
+      },
+      "LinkConsentSwitchRedeemBody": {
+        "type": "object",
+        "description": "`POST /oauth2/consent/link/switch/redeem`: redeem the ticket with another account's session.",
+        "required": [
+          "consent_challenge",
+          "switch_ticket"
+        ],
+        "properties": {
+          "consent_challenge": {
+            "type": "string"
+          },
+          "switch_ticket": {
+            "type": "string"
+          }
+        }
+      },
+      "LinkConsentSwitchTicketBody": {
+        "type": "object",
+        "description": "`POST /oauth2/consent/link/switch/ticket`: issue the one-time ticket for another account (D121).",
+        "required": [
+          "consent_challenge"
+        ],
+        "properties": {
+          "consent_challenge": {
+            "type": "string"
+          }
+        }
       },
       "MarkNotificationsReadRequest": {
         "type": "object",

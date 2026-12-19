@@ -63,7 +63,8 @@
       "consent_challenge": "ch_E3",
       "submission_id": "sub_E3",
       "profile_id": "p_E3",
-      "selection_token": "st_E3"
+      "selection_token": "st_E3",
+      "include_private": true
     }
   },
   "success": {
@@ -84,6 +85,7 @@
         },
         "private_requested": true
       },
+      "note": "skip では include_private を無視し、入力値にかかわらず既存 link の保存値 (オン) を維持する",
       "grant_id": "switched",
       "collection_holder_after": "lnk_E3",
       "audit": [

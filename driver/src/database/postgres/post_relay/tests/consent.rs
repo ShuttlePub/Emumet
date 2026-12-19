@@ -1930,3 +1930,557 @@ fn the_precheck_classifier_is_the_migrations_classifier() {
     assert_eq!(classifier(migration), classifier(precheck));
     assert!(classifier(migration).len() > 500);
 }
+
+// ---------------------------------------------------------------------------------------------
+// D121: continuing a consent with another account. A switch ticket is issued for a challenge by the
+// subject it belongs to and redeemed once by another account; a redeemed challenge is terminal and
+// exclusive with a committed one. Orders are reproduced with separate connections and stop points.
+// ---------------------------------------------------------------------------------------------
+
+fn ticket_digest(label: &str) -> String {
+    digest(&format!("tk-{label}"))
+}
+
+async fn issue_ticket(
+    d: &IsolatedDatabase,
+    challenge: &str,
+    ticket: &str,
+    subject: &str,
+    c: &ClientSnapshot,
+) -> SwitchIssueOutcome {
+    let mut t = d.database.get_transaction().await.unwrap();
+    let out = PostgresLinkConsentStore
+        .issue_switch_ticket(
+            t.connection(),
+            &SwitchIssue {
+                challenge_digest: digest(challenge),
+                ticket_digest: ticket_digest(ticket),
+                subject: subject.into(),
+                client: c.clone(),
+                challenge_expires_at: OffsetDateTime::now_utc() + time::Duration::minutes(30),
+                ticket_ttl: std::time::Duration::from_secs(1800),
+            },
+        )
+        .await
+        .unwrap();
+    t.commit().await.unwrap();
+    out
+}
+
+async fn redeem_ticket(
+    d: &IsolatedDatabase,
+    challenge: &str,
+    ticket: &str,
+    client_id: &str,
+    switch_subject: &str,
+) -> SwitchRedeemOutcome {
+    let mut t = d.database.get_transaction().await.unwrap();
+    let out = PostgresLinkConsentStore
+        .redeem_switch_ticket(
+            t.connection(),
+            &SwitchRedeem {
+                challenge_digest: digest(challenge),
+                ticket_digest: ticket_digest(ticket),
+                client_id: client_id.into(),
+                switch_subject: switch_subject.into(),
+            },
+        )
+        .await
+        .unwrap();
+    t.commit().await.unwrap();
+    out
+}
+
+async fn precheck_ticket(d: &IsolatedDatabase, challenge: &str, ticket: &str) -> SwitchPrecheck {
+    let mut t = d.database.get_transaction().await.unwrap();
+    let out = PostgresLinkConsentStore
+        .precheck_switch_ticket(t.connection(), &digest(challenge), &ticket_digest(ticket))
+        .await
+        .unwrap();
+    t.commit().await.unwrap();
+    out
+}
+
+async fn redeemed_of(d: &IsolatedDatabase, challenge: &str) -> Option<String> {
+    let mut t = d.database.get_transaction().await.unwrap();
+    let out = PostgresLinkConsentStore
+        .redeemed_switch_subject(t.connection(), &digest(challenge))
+        .await
+        .unwrap();
+    t.commit().await.unwrap();
+    out
+}
+
+/// The four switch columns of the challenge's row, with the timestamps themselves (not only whether
+/// they are set), so that "unchanged" also means the expiry and the use time did not move.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+struct SwitchRow {
+    #[sqlx(rename = "switch_ticket_digest")]
+    digest: Option<String>,
+    #[sqlx(rename = "switch_ticket_expires_at")]
+    expires_at: Option<OffsetDateTime>,
+    #[sqlx(rename = "switch_ticket_used_at")]
+    used_at: Option<OffsetDateTime>,
+    #[sqlx(rename = "switch_subject")]
+    subject: Option<String>,
+}
+
+async fn switch_row(d: &IsolatedDatabase, challenge: &str) -> SwitchRow {
+    sqlx::query_as(
+        "SELECT switch_ticket_digest, switch_ticket_expires_at, switch_ticket_used_at, switch_subject \
+           FROM link_consent_challenges WHERE challenge_digest = $1",
+    )
+    .bind(digest(challenge))
+    .fetch_one(&d.pool)
+    .await
+    .unwrap()
+}
+
+async fn submissions_of(d: &IsolatedDatabase, challenge: &str) -> i64 {
+    number(
+        d,
+        &format!(
+            "SELECT count(*) FROM link_consent_submissions WHERE challenge_digest = '{}'",
+            digest(challenge)
+        ),
+    )
+    .await
+}
+
+/// No business change of any kind for the challenge.
+async fn nothing_committed(d: &IsolatedDatabase, challenge: &str, profile: &Profile) {
+    assert_eq!(attempts_of(d, &[challenge]).await, 0);
+    assert!(links(d, profile).await.is_empty());
+    assert_eq!(audits(d).await, 0);
+}
+
+fn abandoned_by(prior: &Prior, subject: &str) -> bool {
+    matches!(prior, Prior::Abandoned { switch_subject } if switch_subject == subject)
+}
+
+/// DR-1: the redemption commits first, so the commit finds a terminal challenge and writes nothing.
+#[tokio::test]
+#[test_with::env(DATABASE_URL)]
+async fn dr_1_a_commit_after_the_redemption_is_abandoned_and_writes_nothing() {
+    let d = IsolatedDatabase::create().await;
+    let (_, p) = person(&d, "subject-a").await;
+    let c = client("client-a", HOST_A, false);
+    let (shown, _) = choice(&d, "subject-a", &c, &p).await.unwrap();
+    let req = request("subject-a", &c, &p, &shown.state, false, "ch-dr1", "s1");
+    assert_eq!(
+        issue_ticket(&d, "ch-dr1", "t1", "subject-a", &c).await,
+        SwitchIssueOutcome::Issued
+    );
+    assert_eq!(
+        redeem_ticket(&d, "ch-dr1", "t1", "client-a", "subject-a").await,
+        SwitchRedeemOutcome::Redeemed
+    );
+    match run_commit(&d, &req).await {
+        CommitOutcome::Prior(prior) => assert!(abandoned_by(&prior, "subject-a"), "{prior:?}"),
+        other => panic!("expected a terminal challenge, got {other:?}"),
+    }
+    nothing_committed(&d, "ch-dr1", &p).await;
+    assert_eq!(submissions_of(&d, "ch-dr1").await, 0);
+}
+
+/// DR-2: the commit holds the challenge lock first, so the redemption is `Busy` and consumes
+/// nothing; after the commit the ticket is invalid, and the committed consent can still be resumed.
+#[tokio::test]
+#[test_with::env(DATABASE_URL)]
+async fn dr_2_a_redemption_during_the_commit_is_busy_and_invalid_after_it() {
+    let d = std::sync::Arc::new(IsolatedDatabase::create().await);
+    let (_, p) = person(&d, "subject-a").await;
+    let c = client("client-a", HOST_A, false);
+    let (shown, _) = choice(&d, "subject-a", &c, &p).await.unwrap();
+    let req = request("subject-a", &c, &p, &shown.state, false, "ch-dr2", "s1");
+    assert_eq!(
+        issue_ticket(&d, "ch-dr2", "t1", "subject-a", &c).await,
+        SwitchIssueOutcome::Issued
+    );
+    let (reached, proceed) =
+        super::super::super::link_consent::stop::arm(&req.challenge_digest, "after_membership");
+    let commit = {
+        let (d, req) = (d.clone(), req.clone());
+        tokio::spawn(async move { run_commit(&d, &req).await })
+    };
+    reached.notified().await;
+    assert_eq!(
+        redeem_ticket(&d, "ch-dr2", "t1", "client-a", "subject-a").await,
+        SwitchRedeemOutcome::Busy
+    );
+    assert!(switch_row(&d, "ch-dr2").await.used_at.is_none());
+    proceed.notify_one();
+    let attempt = committed(commit.await.unwrap());
+    assert_eq!(
+        redeem_ticket(&d, "ch-dr2", "t1", "client-a", "subject-a").await,
+        SwitchRedeemOutcome::Invalid
+    );
+    assert_eq!(
+        precheck_ticket(&d, "ch-dr2", "t1").await,
+        SwitchPrecheck::Invalid
+    );
+    assert!(switch_row(&d, "ch-dr2").await.used_at.is_none());
+    match run_commit(&d, &req).await {
+        CommitOutcome::Prior(Prior::Resend(again)) => assert_eq!(again.id, attempt.id),
+        other => panic!("expected the same committed consent, got {other:?}"),
+    }
+    assert_eq!(attempts_of(&d, &["ch-dr2"]).await, 1);
+}
+
+/// DR-3: a re-issue between a redemption's pre-check and its consumption invalidates the old ticket.
+#[tokio::test]
+#[test_with::env(DATABASE_URL)]
+async fn dr_3_a_reissued_ticket_replaces_the_one_that_passed_the_precheck() {
+    let d = IsolatedDatabase::create().await;
+    let c = client("client-a", HOST_A, false);
+    issue_ticket(&d, "ch-dr3", "t1", "subject-a", &c).await;
+    assert!(matches!(
+        precheck_ticket(&d, "ch-dr3", "t1").await,
+        SwitchPrecheck::Valid { .. }
+    ));
+    assert_eq!(
+        issue_ticket(&d, "ch-dr3", "t2", "subject-a", &c).await,
+        SwitchIssueOutcome::Issued
+    );
+    assert_eq!(
+        redeem_ticket(&d, "ch-dr3", "t1", "client-a", "subject-a").await,
+        SwitchRedeemOutcome::Invalid
+    );
+    assert!(switch_row(&d, "ch-dr3").await.used_at.is_none());
+    assert_eq!(
+        redeem_ticket(&d, "ch-dr3", "t2", "client-a", "subject-a").await,
+        SwitchRedeemOutcome::Redeemed
+    );
+}
+
+/// DR-4: an issue that arrives after the redemption changes nothing.
+#[tokio::test]
+#[test_with::env(DATABASE_URL)]
+async fn dr_4_an_issue_after_the_redemption_is_refused_and_changes_nothing() {
+    let d = IsolatedDatabase::create().await;
+    let c = client("client-a", HOST_A, false);
+    issue_ticket(&d, "ch-dr4", "t1", "subject-a", &c).await;
+    redeem_ticket(&d, "ch-dr4", "t1", "client-a", "subject-a").await;
+    let before = switch_row(&d, "ch-dr4").await;
+    assert_eq!(
+        issue_ticket(&d, "ch-dr4", "t2", "subject-a", &c).await,
+        SwitchIssueOutcome::Redeemed {
+            switch_subject: "subject-a".into()
+        }
+    );
+    assert_eq!(switch_row(&d, "ch-dr4").await, before);
+    assert_eq!(before.digest, Some(ticket_digest("t1")));
+    assert!(before.used_at.is_some());
+    assert_eq!(
+        redeemed_of(&d, "ch-dr4").await.as_deref(),
+        Some("subject-a")
+    );
+}
+
+/// DR-5: an issue in flight holds the challenge lock: the commit and the redemption are `Busy`, and
+/// both proceed correctly once the issue is done.
+#[tokio::test]
+#[test_with::env(DATABASE_URL)]
+async fn dr_5_an_issue_in_flight_makes_the_commit_and_the_redemption_busy() {
+    let d = std::sync::Arc::new(IsolatedDatabase::create().await);
+    let (_, p) = person(&d, "subject-a").await;
+    let c = client("client-a", HOST_A, false);
+    let (shown, _) = choice(&d, "subject-a", &c, &p).await.unwrap();
+
+    // A first issue: the commit is busy, then the issue lands and the same commit goes through
+    // (a committed challenge and a redeemed one are exclusive, so the redemption is checked on
+    // another challenge below).
+    let req = request("subject-a", &c, &p, &shown.state, false, "ch-dr5a", "s1");
+    let (reached, proceed) =
+        super::super::super::link_consent::stop::arm(&digest("ch-dr5a"), "switch_issue_locked");
+    let issuing = {
+        let (d, c) = (d.clone(), c.clone());
+        tokio::spawn(async move { issue_ticket(&d, "ch-dr5a", "t1", "subject-a", &c).await })
+    };
+    reached.notified().await;
+    assert!(matches!(run_commit(&d, &req).await, CommitOutcome::Busy));
+    proceed.notify_one();
+    assert_eq!(issuing.await.unwrap(), SwitchIssueOutcome::Issued);
+    assert_eq!(attempts_of(&d, &["ch-dr5a"]).await, 0);
+    committed(run_commit(&d, &req).await);
+    assert_eq!(attempts_of(&d, &["ch-dr5a"]).await, 1);
+    assert!(!links(&d, &p).await.is_empty());
+
+    // A re-issue: the redemption of the old ticket is busy and, after the re-issue, invalid.
+    issue_ticket(&d, "ch-dr5b", "t1", "subject-a", &c).await;
+    let (reached, proceed) =
+        super::super::super::link_consent::stop::arm(&digest("ch-dr5b"), "switch_issue_locked");
+    let reissuing = {
+        let (d, c) = (d.clone(), c.clone());
+        tokio::spawn(async move { issue_ticket(&d, "ch-dr5b", "t2", "subject-a", &c).await })
+    };
+    reached.notified().await;
+    assert_eq!(
+        redeem_ticket(&d, "ch-dr5b", "t1", "client-a", "subject-a").await,
+        SwitchRedeemOutcome::Busy
+    );
+    proceed.notify_one();
+    assert_eq!(reissuing.await.unwrap(), SwitchIssueOutcome::Issued);
+    assert_eq!(
+        redeem_ticket(&d, "ch-dr5b", "t1", "client-a", "subject-a").await,
+        SwitchRedeemOutcome::Invalid
+    );
+    assert_eq!(
+        redeem_ticket(&d, "ch-dr5b", "t2", "client-a", "subject-a").await,
+        SwitchRedeemOutcome::Redeemed
+    );
+}
+
+/// DR-6: two redemptions of one ticket race: one is busy, only one consumes.
+#[tokio::test]
+#[test_with::env(DATABASE_URL)]
+async fn dr_6_two_concurrent_redemptions_consume_the_ticket_once() {
+    let d = std::sync::Arc::new(IsolatedDatabase::create().await);
+    let c = client("client-a", HOST_A, false);
+    issue_ticket(&d, "ch-dr6", "t1", "subject-a", &c).await;
+    let (reached, proceed) =
+        super::super::super::link_consent::stop::arm(&digest("ch-dr6"), "switch_redeem_locked");
+    let first = {
+        let d = d.clone();
+        tokio::spawn(
+            async move { redeem_ticket(&d, "ch-dr6", "t1", "client-a", "subject-a").await },
+        )
+    };
+    reached.notified().await;
+    assert_eq!(
+        redeem_ticket(&d, "ch-dr6", "t1", "client-a", "subject-a").await,
+        SwitchRedeemOutcome::Busy
+    );
+    proceed.notify_one();
+    assert_eq!(first.await.unwrap(), SwitchRedeemOutcome::Redeemed);
+    assert_eq!(
+        redeem_ticket(&d, "ch-dr6", "t1", "client-a", "subject-a").await,
+        SwitchRedeemOutcome::Invalid
+    );
+    assert_eq!(
+        number(
+            &d,
+            "SELECT count(*) FROM link_consent_challenges WHERE switch_ticket_used_at IS NOT NULL"
+        )
+        .await,
+        1
+    );
+}
+
+/// DR-7: a consent screen GET that is recorded late never touches the ticket columns.
+#[tokio::test]
+#[test_with::env(DATABASE_URL)]
+async fn dr_7_a_late_get_record_leaves_the_switch_columns_alone() {
+    let d = IsolatedDatabase::create().await;
+    let c = client("client-a", HOST_A, false);
+    for redeem in [false, true] {
+        let challenge = format!("ch-dr7-{redeem}");
+        issue_ticket(&d, &challenge, "t1", "subject-a", &c).await;
+        if redeem {
+            redeem_ticket(&d, &challenge, "t1", "client-a", "subject-a").await;
+        }
+        let before = switch_row(&d, &challenge).await;
+        let mut t = d.database.get_transaction().await.unwrap();
+        PostgresLinkConsentStore
+            .record_challenge(
+                t.connection(),
+                &digest(&challenge),
+                &c,
+                OffsetDateTime::now_utc() + time::Duration::minutes(30),
+            )
+            .await
+            .unwrap();
+        t.commit().await.unwrap();
+        assert_eq!(switch_row(&d, &challenge).await, before);
+        assert_eq!(before.used_at.is_some(), redeem);
+    }
+}
+
+/// DR-8: a ticket that expired by the database clock consumes no row.
+#[tokio::test]
+#[test_with::env(DATABASE_URL)]
+async fn dr_8_an_expired_ticket_is_not_redeemed() {
+    let d = IsolatedDatabase::create().await;
+    let c = client("client-a", HOST_A, false);
+    issue_ticket(&d, "ch-dr8", "t1", "subject-a", &c).await;
+    sqlx::query(
+        "UPDATE link_consent_challenges SET switch_ticket_expires_at = clock_timestamp() - interval '1 second' \
+          WHERE challenge_digest = $1",
+    )
+    .bind(digest("ch-dr8"))
+    .execute(&d.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        precheck_ticket(&d, "ch-dr8", "t1").await,
+        SwitchPrecheck::Invalid
+    );
+    assert_eq!(
+        redeem_ticket(&d, "ch-dr8", "t1", "client-a", "subject-a").await,
+        SwitchRedeemOutcome::Invalid
+    );
+    assert!(switch_row(&d, "ch-dr8").await.used_at.is_none());
+    assert_eq!(
+        issue_ticket(&d, "ch-dr8", "t2", "subject-a", &c).await,
+        SwitchIssueOutcome::Issued
+    );
+    assert_eq!(
+        redeem_ticket(&d, "ch-dr8", "t2", "client-a", "subject-a").await,
+        SwitchRedeemOutcome::Redeemed
+    );
+}
+
+/// An issue of a committed challenge is refused; a redemption with another client or subject than
+/// the row's consumes nothing.
+#[tokio::test]
+#[test_with::env(DATABASE_URL)]
+async fn a_committed_challenge_cannot_be_issued_and_a_foreign_redemption_consumes_nothing() {
+    let d = IsolatedDatabase::create().await;
+    let (_, p) = person(&d, "subject-a").await;
+    let c = client("client-a", HOST_A, false);
+    let (shown, _) = choice(&d, "subject-a", &c, &p).await.unwrap();
+    committed(
+        run_commit(
+            &d,
+            &request("subject-a", &c, &p, &shown.state, false, "ch-cm", "s1"),
+        )
+        .await,
+    );
+    assert_eq!(
+        issue_ticket(&d, "ch-cm", "t1", "subject-a", &c).await,
+        SwitchIssueOutcome::Committed
+    );
+    issue_ticket(&d, "ch-fo", "t1", "subject-a", &c).await;
+    assert_eq!(
+        redeem_ticket(&d, "ch-fo", "t1", "client-other", "subject-a").await,
+        SwitchRedeemOutcome::Invalid
+    );
+    assert_eq!(
+        redeem_ticket(&d, "ch-fo", "t1", "client-a", "subject-other").await,
+        SwitchRedeemOutcome::Invalid
+    );
+    assert!(switch_row(&d, "ch-fo").await.used_at.is_none());
+}
+
+async fn record_unavailable(d: &IsolatedDatabase, req: &CommitRequest) {
+    let mut missing = req.clone();
+    missing.profile_nanoid = "no-such-profile".into();
+    let out = run_commit(d, &missing).await;
+    assert_eq!(rejected(out).kind, RecordedKind::ProfileUnavailable);
+}
+
+/// DR-9: the read-only look-up is one statement over the attempt, the submission and the redeemed
+/// state: a refusal recorded (and a redemption committed) before it runs is answered as recorded,
+/// never as abandoned.
+#[tokio::test]
+#[test_with::env(DATABASE_URL)]
+async fn dr_9_a_recorded_refusal_is_answered_as_recorded_not_abandoned() {
+    let d = std::sync::Arc::new(IsolatedDatabase::create().await);
+    let (_, p) = person(&d, "subject-a").await;
+    let c = client("client-a", HOST_A, false);
+    let (shown, _) = choice(&d, "subject-a", &c, &p).await.unwrap();
+    let req = request("subject-a", &c, &p, &shown.state, false, "ch-dr9", "s1");
+    issue_ticket(&d, "ch-dr9", "t1", "subject-a", &c).await;
+    let (reached, proceed) =
+        super::super::super::link_consent::stop::arm(&req.challenge_digest, "prior_between");
+    let reader = {
+        let (d, req) = (d.clone(), req.clone());
+        tokio::spawn(async move {
+            prior_of(
+                &d,
+                "ch-dr9",
+                &req.subject,
+                &req.submission_id,
+                &req.body_digest,
+            )
+            .await
+        })
+    };
+    reached.notified().await;
+    record_unavailable(&d, &req).await;
+    assert_eq!(
+        redeem_ticket(&d, "ch-dr9", "t1", "client-a", "subject-a").await,
+        SwitchRedeemOutcome::Redeemed
+    );
+    proceed.notify_one();
+    match reader.await.unwrap() {
+        Prior::Recorded(r) => assert_eq!(r.kind, RecordedKind::ProfileUnavailable),
+        other => panic!("expected the recorded refusal, got {other:?}"),
+    }
+    assert!(matches!(
+        prior_of(&d, "ch-dr9", "subject-a", "s1", "another-body").await,
+        Prior::BodyMismatch
+    ));
+    let unrecorded = prior_of(&d, "ch-dr9", "subject-a", "s2", "body-s2").await;
+    assert!(abandoned_by(&unrecorded, "subject-a"), "{unrecorded:?}");
+    nothing_committed(&d, "ch-dr9", &p).await;
+}
+
+/// DR-10: a commit that ends in a recorded refusal holds the challenge lock like any commit: the
+/// redemption is busy meanwhile, succeeds afterwards, and the recorded refusal keeps its answer.
+#[tokio::test]
+#[test_with::env(DATABASE_URL)]
+async fn dr_10_a_refusal_in_flight_makes_the_redemption_busy_and_keeps_its_answer() {
+    let d = std::sync::Arc::new(IsolatedDatabase::create().await);
+    let (account, p) = person(&d, "subject-a").await;
+    let c = client("client-a", HOST_A, false);
+    let (shown, _) = choice(&d, "subject-a", &c, &p).await.unwrap();
+    let req = request("subject-a", &c, &p, &shown.state, false, "ch-dr10", "s1");
+    {
+        let mut conn = d.database.connection().await.unwrap();
+        let loaded = d
+            .database
+            .account_repository()
+            .load(&mut conn, account.id())
+            .await
+            .unwrap();
+        d.database
+            .account_repository()
+            .save(
+                &mut conn,
+                Account::ban(
+                    account.id().clone(),
+                    "test".to_owned(),
+                    loaded.version().clone(),
+                ),
+            )
+            .await
+            .unwrap();
+    }
+    issue_ticket(&d, "ch-dr10", "t1", "subject-a", &c).await;
+    let (reached, proceed) =
+        super::super::super::link_consent::stop::arm(&req.challenge_digest, "after_membership");
+    let commit = {
+        let (d, req) = (d.clone(), req.clone());
+        tokio::spawn(async move { run_commit(&d, &req).await })
+    };
+    reached.notified().await;
+    assert_eq!(
+        redeem_ticket(&d, "ch-dr10", "t1", "client-a", "subject-a").await,
+        SwitchRedeemOutcome::Busy
+    );
+    assert!(switch_row(&d, "ch-dr10").await.used_at.is_none());
+    proceed.notify_one();
+    assert_eq!(
+        rejected(commit.await.unwrap()).kind,
+        RecordedKind::ProfileUnavailable
+    );
+    assert_eq!(
+        redeem_ticket(&d, "ch-dr10", "t1", "client-a", "subject-a").await,
+        SwitchRedeemOutcome::Redeemed
+    );
+    match prior_of(&d, "ch-dr10", "subject-a", "s1", &req.body_digest).await {
+        Prior::Recorded(r) => assert_eq!(r.kind, RecordedKind::ProfileUnavailable),
+        other => panic!("expected the recorded refusal, got {other:?}"),
+    }
+    assert!(matches!(
+        prior_of(&d, "ch-dr10", "subject-a", "s1", "another-body").await,
+        Prior::BodyMismatch
+    ));
+    let a = prior_of(&d, "ch-dr10", "subject-a", "s2", "body-s2").await;
+    assert!(abandoned_by(&a, "subject-a"), "{a:?}");
+    let b = prior_of(&d, "ch-dr10", "subject-b", "s3", "body-s3").await;
+    assert!(abandoned_by(&b, "subject-a"), "{b:?}");
+    nothing_committed(&d, "ch-dr10", &p).await;
+    assert_eq!(submissions_of(&d, "ch-dr10").await, 1);
+}
