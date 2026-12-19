@@ -1,5 +1,5 @@
 //! The consent screen API over a real PostgreSQL and mock Hydra / Kratos (contract
-//! `link-consent-api`, examples E1-E10). Every Hydra call is counted: a pre-commit decision sends
+//! `link-consent-api`, examples E1-E11). Every Hydra call is counted: a pre-commit decision sends
 //! nothing, and the business change of a challenge happens once.
 use crate::route::profile_graph_test_support::{GraphWorld, LocalProfile, User};
 use application::dto::organization::CreateOrganizationDto;
@@ -16,7 +16,11 @@ use tower::ServiceExt;
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-const EXAMPLES: [(&str, &str); 10] = [
+const EXAMPLES: [(&str, &str); 11] = [
+    (
+        "E11",
+        include_str!("../../../../docs/contracts/link-consent-api/examples/E11.json"),
+    ),
     (
         "E1",
         include_str!("../../../../docs/contracts/link-consent-api/examples/E1.json"),
@@ -86,6 +90,16 @@ const Y: Spec = Spec {
     private: false,
 };
 
+/// The authorization request Hydra recorded for the challenge: the provider's public endpoint.
+fn request_url_of(spec: &Spec, challenge: &str) -> String {
+    format!(
+        "https://hydra.example/oauth2/auth?client_id={}&response_type=code&scope=openid+offline_access\
+         &redirect_uri=https%3A%2F%2Fclient.example%2Fcb&state=st-{challenge}&nonce=n-{challenge}\
+         &code_challenge=cc&code_challenge_method=S256",
+        spec.id
+    )
+}
+
 struct Actor {
     #[allow(dead_code)]
     user: User,
@@ -114,6 +128,7 @@ impl Scene {
         w.module = w
             .module
             .clone()
+            .with_hydra_issuer_url("https://hydra.example/")
             .with_oauth2_endpoints(hydra.uri(), kratos.uri());
         let mut scene = Self {
             me: Actor {
@@ -207,6 +222,7 @@ impl Scene {
             "requested_scope": scope,
             "requested_access_token_audience": [self.audience()],
             "context": {},
+            "request_url": request_url_of(spec, challenge),
         })
     }
 
@@ -1557,4 +1573,1012 @@ async fn only_a_request_unauthorized_401_of_the_accept_is_restart_required() {
     assert!(status.is_server_error(), "{status}");
     let (status, _) = s.post(post, Some(&s.me.cookie())).await;
     assert_eq!(status, StatusCode::OK, "the retry completes");
+}
+
+// ---------------------------------------------------------------------------------------------
+// D121 / E11: continuing a consent with another account. Rows of the response tables R-T / R-X, G2
+// and 5' of the contract are named in the test names. A = the owner of the challenge (`s.me`),
+// B = the account that logged in instead.
+// ---------------------------------------------------------------------------------------------
+
+const TICKET_PATH: &str = "/oauth2/consent/link/switch/ticket";
+const REDEEM_PATH: &str = "/oauth2/consent/link/switch/redeem";
+
+/// (ticket digest, redeemed, switch subject) of the challenge's record.
+type SwitchRow = (Option<String>, bool, Option<String>);
+
+fn outcome(response: &(StatusCode, Value)) -> (StatusCode, Option<&str>) {
+    (response.0, response.1["code"].as_str())
+}
+
+impl Scene {
+    async fn post_to(&self, uri: &str, body: Value, cookie: Option<&str>) -> (StatusCode, Value) {
+        let mut request = Request::post(uri).header("content-type", "application/json");
+        if let Some(cookie) = cookie {
+            request = request.header("cookie", cookie);
+        }
+        self.call(request.body(Body::from(body.to_string())).unwrap())
+            .await
+    }
+
+    async fn ticket(&self, challenge: &str, cookie: Option<&str>) -> (StatusCode, Value) {
+        self.post_to(TICKET_PATH, json!({"consent_challenge": challenge}), cookie)
+            .await
+    }
+
+    async fn redeem(
+        &self,
+        challenge: &str,
+        ticket: &str,
+        cookie: Option<&str>,
+    ) -> (StatusCode, Value) {
+        self.post_to(
+            REDEEM_PATH,
+            json!({"consent_challenge": challenge, "switch_ticket": ticket}),
+            cookie,
+        )
+        .await
+    }
+
+    /// A issues a ticket for the challenge (the consent request must be mocked).
+    async fn issue(&self, challenge: &str) -> String {
+        let (status, body) = self.ticket(challenge, Some(&self.me.cookie())).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["switch_ticket"].as_str().unwrap().to_owned()
+    }
+
+    async fn row(&self, challenge: &str) -> Option<SwitchRow> {
+        sqlx::query_as(
+            "SELECT switch_ticket_digest, switch_ticket_used_at IS NOT NULL, switch_subject \
+               FROM link_consent_challenges \
+              WHERE challenge_digest = encode(sha256(convert_to($1, 'UTF8')), 'hex')",
+        )
+        .bind(challenge)
+        .fetch_optional(self.w.pool())
+        .await
+        .unwrap()
+    }
+
+    async fn redeemed(&self, challenge: &str) -> bool {
+        self.row(challenge).await.is_some_and(|row| row.1)
+    }
+
+    async fn digest_of(&self, text: &str) -> String {
+        sqlx::query_scalar("SELECT encode(sha256(convert_to($1, 'UTF8')), 'hex')")
+            .bind(text)
+            .fetch_one(self.w.pool())
+            .await
+            .unwrap()
+    }
+
+    async fn hydra_gets(&self) -> usize {
+        self.calls("GET", "/requests/consent").await.len()
+    }
+
+    /// Nothing but a switch ticket was written for any challenge.
+    async fn nothing_committed(&self) {
+        assert_eq!(self.accept_puts().await, 0);
+        assert_eq!(self.hydra_writes().await, 0, "nothing is sent to Hydra");
+        assert_eq!(
+            self.count("SELECT count(*) FROM link_consent_attempts")
+                .await,
+            0
+        );
+        assert_eq!(self.count("SELECT count(*) FROM profile_links").await, 0);
+        assert_eq!(self.audits().await, 0);
+    }
+
+    /// Hydra answers the consent request of the challenge with `request_url` (JSON null: none).
+    async fn request_with(
+        &self,
+        challenge: &str,
+        request_url: Value,
+        delay_ms: Option<u64>,
+        times: Option<u64>,
+    ) {
+        let mut body = self.consent_request(challenge, &self.me.subject, &A, true, true);
+        body["request_url"] = request_url;
+        let mut response = ResponseTemplate::new(200).set_body_json(body);
+        if let Some(delay) = delay_ms {
+            response = response.set_delay(std::time::Duration::from_millis(delay));
+        }
+        let mut mock = Mock::given(method("GET"))
+            .and(path("/admin/oauth2/auth/requests/consent"))
+            .and(query_param("consent_challenge", challenge))
+            .respond_with(response)
+            .with_priority(1);
+        if let Some(times) = times {
+            mock = mock.up_to_n_times(times);
+        }
+        mock.mount(&self.hydra).await;
+    }
+
+    async fn request_fails(&self, challenge: &str, response: ResponseTemplate, times: u64) {
+        Mock::given(method("GET"))
+            .and(path("/admin/oauth2/auth/requests/consent"))
+            .and(query_param("consent_challenge", challenge))
+            .respond_with(response)
+            .up_to_n_times(times)
+            .with_priority(1)
+            .mount(&self.hydra)
+            .await;
+    }
+
+    /// A transaction holding the challenge lock of a consent commit, issue or redemption.
+    async fn hold_lock(&self, challenge: &str) -> sqlx::Transaction<'static, sqlx::Postgres> {
+        let mut tx = self.w.pool().begin().await.unwrap();
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtextextended('emumet/link-consent/' || \
+                encode(sha256(convert_to($1, 'UTF8')), 'hex'), 0))",
+        )
+        .bind(challenge)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx
+    }
+
+    /// A's consent screen is shown, then A's ticket is issued and B redeems it.
+    async fn switched(&self, challenge: &str, b: &Actor) -> String {
+        self.request(challenge, &A).await;
+        let ticket = self.issue(challenge).await;
+        let (status, body) = self.redeem(challenge, &ticket, Some(&b.cookie())).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        ticket
+    }
+}
+
+fn sleep(ms: u64) -> impl std::future::Future<Output = ()> {
+    tokio::time::sleep(std::time::Duration::from_millis(ms))
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn t9_the_ticket_is_stored_as_a_digest_and_a_reissue_replaces_it() {
+    let s = Scene::new().await;
+    let b = s.actor().await;
+    s.request("ch-t9", &A).await;
+    let (status, body) = s.ticket("ch-t9", Some(&s.me.cookie())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["type"], "link_consent_switch_ticket");
+    assert_eq!(body.as_object().unwrap().len(), 2);
+    let first = body["switch_ticket"].as_str().unwrap().to_owned();
+    assert_eq!(first.len(), 43, "256 bits as base64url without padding");
+    assert!(first
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+    let (digest, used, subject) = s.row("ch-t9").await.unwrap();
+    assert_eq!(digest.as_deref(), Some(s.digest_of(&first).await.as_str()));
+    assert!(!used);
+    assert_eq!(subject.as_deref(), Some(s.me.subject.as_str()));
+    let left: f64 = sqlx::query_scalar(
+        "SELECT extract(epoch FROM (switch_ticket_expires_at - clock_timestamp()))::float8 \
+           FROM link_consent_challenges",
+    )
+    .fetch_one(s.w.pool())
+    .await
+    .unwrap();
+    assert!(
+        (1700.0..=1800.0).contains(&left),
+        "about 30 minutes: {left}"
+    );
+    s.nothing_committed().await;
+
+    // A re-issue makes the first ticket invalid; the subject it was issued for stays.
+    let second = s.issue("ch-t9").await;
+    assert_ne!(first, second);
+    let stale = s.redeem("ch-t9", &first, Some(&b.cookie())).await;
+    assert_eq!(
+        outcome(&stale),
+        (StatusCode::CONFLICT, Some("switch_ticket_invalid"))
+    );
+    assert!(!s.redeemed("ch-t9").await);
+    let (status, body) = s.redeem("ch-t9", &second, Some(&b.cookie())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(s.row("ch-t9").await.unwrap().2, subject);
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn t1_no_session_or_a_failing_session_check_issues_nothing() {
+    let s = Scene::new().await;
+    s.request("ch-t1", &A).await;
+    Mock::given(method("GET"))
+        .and(path("/sessions/whoami"))
+        .and(header("cookie", "ory_kratos_session=broken"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&s.kratos)
+        .await;
+    for cookie in [None, Some("ory_kratos_session=broken")] {
+        let response = s.ticket("ch-t1", cookie).await;
+        assert_eq!(
+            outcome(&response),
+            (StatusCode::FORBIDDEN, Some("not_permitted"))
+        );
+    }
+    assert!(s.row("ch-t1").await.is_none(), "no ticket written");
+    s.nothing_committed().await;
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn t2_a_committed_challenge_cannot_be_switched() {
+    let s = Scene::new().await;
+    let b = s.actor().await;
+    s.consent("ch-t2", &A, true).await;
+    let writes = s.hydra_writes().await;
+    let response = s.ticket("ch-t2", Some(&s.me.cookie())).await;
+    assert_eq!(
+        outcome(&response),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("switch_unavailable"))
+    );
+    let response = s.ticket("ch-t2", Some(&b.cookie())).await;
+    assert_eq!(
+        outcome(&response),
+        (StatusCode::FORBIDDEN, Some("not_permitted"))
+    );
+    assert_eq!(s.hydra_writes().await, writes);
+    assert!(
+        s.row("ch-t2").await.is_some_and(|row| row.0.is_none()),
+        "no ticket"
+    );
+    assert_eq!(s.audits().await, 1, "only the consent itself");
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn t3_a_redeemed_challenge_is_terminal_for_the_issue() {
+    let s = Scene::new().await;
+    let b = s.actor().await;
+    s.switched("ch-t3", &b).await;
+    let before = s.row("ch-t3").await.unwrap();
+    assert!(before.1);
+    let response = s.ticket("ch-t3", Some(&s.me.cookie())).await;
+    assert_eq!(
+        outcome(&response),
+        (StatusCode::GONE, Some("consent_expired"))
+    );
+    assert_eq!(response.1["return_origin"], A.origin);
+    let response = s.ticket("ch-t3", Some(&b.cookie())).await;
+    assert_eq!(
+        outcome(&response),
+        (StatusCode::FORBIDDEN, Some("not_permitted"))
+    );
+    assert_eq!(
+        s.row("ch-t3").await.unwrap(),
+        before,
+        "digest, used and subject are unchanged"
+    );
+    s.nothing_committed().await;
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn t4_hydra_failures_issue_nothing() {
+    let s = Scene::new().await;
+    s.request("ch-t4", &A).await;
+    s.screen("ch-t4").await;
+    for (response, expected) in [
+        (
+            ResponseTemplate::new(401).set_body_json(json!({"error": "request_unauthorized"})),
+            StatusCode::GONE,
+        ),
+        (ResponseTemplate::new(404), StatusCode::GONE),
+        (ResponseTemplate::new(500), StatusCode::BAD_GATEWAY),
+    ] {
+        s.request_fails("ch-t4", response, 1).await;
+        let (status, body) = s.ticket("ch-t4", Some(&s.me.cookie())).await;
+        assert_eq!(status, expected, "{body}");
+    }
+    assert!(
+        s.row("ch-t4").await.is_some_and(|row| row.0.is_none()),
+        "no ticket"
+    );
+    s.nothing_committed().await;
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn t5_another_subject_cannot_issue() {
+    let s = Scene::new().await;
+    let b = s.actor().await;
+    s.request("ch-t5", &A).await;
+    let response = s.ticket("ch-t5", Some(&b.cookie())).await;
+    assert_eq!(
+        outcome(&response),
+        (StatusCode::FORBIDDEN, Some("not_permitted"))
+    );
+    assert!(s.row("ch-t5").await.is_none());
+    s.nothing_committed().await;
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn t6_a_challenge_that_cannot_be_continued_is_refused_before_anything_is_sent() {
+    let s = Scene::new().await;
+    // Not a link consent.
+    let mut generic = s.consent_request("ch-t6-generic", &s.me.subject, &A, true, true);
+    generic["requested_scope"] = json!(["openid"]);
+    Mock::given(method("GET"))
+        .and(path("/admin/oauth2/auth/requests/consent"))
+        .and(query_param("consent_challenge", "ch-t6-generic"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(generic))
+        .mount(&s.hydra)
+        .await;
+    // The issue conditions (E9) are violated: no refresh token.
+    s.request_as("ch-t6-e9", &s.me, &A, false, true, 5, None)
+        .await;
+    // No continuation URL can be derived.
+    s.request_with("ch-t6-url", Value::Null, None, None).await;
+    for challenge in ["ch-t6-generic", "ch-t6-e9", "ch-t6-url"] {
+        let response = s.ticket(challenge, Some(&s.me.cookie())).await;
+        assert_eq!(
+            outcome(&response),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("switch_unavailable")),
+            "{challenge}"
+        );
+        assert!(s.row(challenge).await.is_none(), "{challenge}");
+    }
+    s.nothing_committed().await;
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn t6_the_continuation_url_negatives_of_e11_are_refused_before_the_logout() {
+    let s = Scene::new().await;
+    let e = example("E11");
+    let mut urls: Vec<Value> = Vec::new();
+    for case in e["derive"]["negative"].as_array().unwrap() {
+        match case.get("variants") {
+            Some(variants) => urls.extend(
+                variants
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v["request_url"].clone()),
+            ),
+            None => urls.push(case["request_url"].clone()),
+        }
+    }
+    assert_eq!(urls.len(), 8, "n1-n5, n6 (two) and n7");
+    for (n, url) in urls.into_iter().enumerate() {
+        let challenge = format!("ch-t6-neg-{n}");
+        let url = match url {
+            Value::String(url) => json!(url.replace("client_E11", A.id)),
+            other => other,
+        };
+        s.request_with(&challenge, url.clone(), None, None).await;
+        let response = s.ticket(&challenge, Some(&s.me.cookie())).await;
+        assert_eq!(
+            outcome(&response),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("switch_unavailable")),
+            "{url}"
+        );
+        assert!(s.row(&challenge).await.is_none(), "{url}");
+    }
+    s.nothing_committed().await;
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn t7_a_busy_challenge_issues_nothing_and_keeps_the_existing_ticket() {
+    let s = Scene::new().await;
+    let b = s.actor().await;
+    s.request("ch-t7", &A).await;
+    let ticket = s.issue("ch-t7").await;
+    let before = s.row("ch-t7").await.unwrap();
+    let lock = s.hold_lock("ch-t7").await;
+    let response = s.ticket("ch-t7", Some(&s.me.cookie())).await;
+    assert_eq!(
+        outcome(&response),
+        (StatusCode::CONFLICT, Some("consent_in_progress"))
+    );
+    assert_eq!(
+        s.row("ch-t7").await.unwrap(),
+        before,
+        "the existing ticket is untouched"
+    );
+    lock.rollback().await.unwrap();
+    let (status, body) = s.redeem("ch-t7", &ticket, Some(&b.cookie())).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the existing ticket is still valid: {body}"
+    );
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn t8_a_commit_or_a_redemption_after_the_prechecks_is_answered_from_the_locked_state() {
+    // A redemption lands while the issue waits for Hydra: 410 and nothing changes.
+    let s = Scene::new().await;
+    let b = s.actor().await;
+    s.request("ch-t8-redeemed", &A).await;
+    let ticket = s.issue("ch-t8-redeemed").await;
+    let before = s.row("ch-t8-redeemed").await.unwrap();
+    s.request_with(
+        "ch-t8-redeemed",
+        json!(request_url_of(&A, "ch-t8-redeemed")),
+        Some(600),
+        Some(1),
+    )
+    .await;
+    let (a_cookie, b_cookie) = (s.me.cookie(), b.cookie());
+    let (issued, redeemed) = tokio::join!(s.ticket("ch-t8-redeemed", Some(&a_cookie)), async {
+        sleep(250).await;
+        s.redeem("ch-t8-redeemed", &ticket, Some(&b_cookie)).await
+    });
+    assert_eq!(redeemed.0, StatusCode::OK, "{}", redeemed.1);
+    assert_eq!(
+        outcome(&issued),
+        (StatusCode::GONE, Some("consent_expired"))
+    );
+    let after = s.row("ch-t8-redeemed").await.unwrap();
+    assert_eq!((after.0, after.2), (before.0, before.2));
+
+    // A commit lands while the issue waits for Hydra: 422 and no ticket.
+    let s = Scene::new().await;
+    s.request_with(
+        "ch-t8-committed",
+        json!(request_url_of(&A, "ch-t8-committed")),
+        Some(900),
+        Some(1),
+    )
+    .await;
+    let a_cookie = s.me.cookie();
+    let (issued, ()) = tokio::join!(s.ticket("ch-t8-committed", Some(&a_cookie)), async {
+        sleep(300).await;
+        s.consent("ch-t8-committed", &A, true).await;
+    });
+    assert_eq!(
+        outcome(&issued),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("switch_unavailable"))
+    );
+    assert!(s
+        .row("ch-t8-committed")
+        .await
+        .is_some_and(|row| row.0.is_none()));
+    assert_eq!(s.audits().await, 1, "only the consent itself");
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn x9_b_redeems_and_gets_only_the_continuation_url_for_every_prompt_shape() {
+    let s = Scene::new().await;
+    let b = s.actor().await;
+    let e = example("E11");
+    let positives = e["derive"]["positive"].as_array().unwrap();
+    assert_eq!(
+        positives.len(),
+        5,
+        "no prompt, consent, none, two prompts, fragment"
+    );
+    for case in positives {
+        let challenge = format!("ch-x9-{}", case["id"].as_str().unwrap());
+        let url = case["request_url"]
+            .as_str()
+            .unwrap()
+            .replace("client_E11", A.id);
+        let expected = case["expect"].as_str().unwrap().replace("client_E11", A.id);
+        s.request_with(&challenge, json!(url), None, None).await;
+        let ticket = s.issue(&challenge).await;
+        let (status, body) = s.redeem(&challenge, &ticket, Some(&b.cookie())).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, json!({"redirect_to": expected}), "{}", case["id"]);
+        assert!(s.redeemed(&challenge).await);
+    }
+    s.nothing_committed().await;
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn x9_the_contract_example_is_the_continuation_of_its_premise() {
+    let s = Scene::new().await;
+    let b = s.actor().await;
+    let e = example("E11");
+    let premise = &e["premise"];
+    let url = premise["request_url"]
+        .as_str()
+        .unwrap()
+        .replace("client_E11", A.id);
+    s.request_with("ch-x9-e11", json!(url), None, None).await;
+    let ticket = s.issue("ch-x9-e11").await;
+    let (_, body) = s.redeem("ch-x9-e11", &ticket, Some(&b.cookie())).await;
+    assert_eq!(
+        body["redirect_to"].as_str().unwrap(),
+        premise["resume_url"]
+            .as_str()
+            .unwrap()
+            .replace("client_E11", A.id)
+    );
+    assert_eq!(
+        e["redeem"]["rows"]["X9"]["body_has_only"],
+        json!(["redirect_to"])
+    );
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn x1_no_session_or_a_failing_session_check_consumes_nothing() {
+    let s = Scene::new().await;
+    let b = s.actor().await;
+    s.request("ch-x1", &A).await;
+    let ticket = s.issue("ch-x1").await;
+    Mock::given(method("GET"))
+        .and(path("/sessions/whoami"))
+        .and(header("cookie", "ory_kratos_session=broken"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&s.kratos)
+        .await;
+    for cookie in [None, Some("ory_kratos_session=broken".to_owned())] {
+        let response = s.redeem("ch-x1", &ticket, cookie.as_deref()).await;
+        assert_eq!(
+            outcome(&response),
+            (StatusCode::FORBIDDEN, Some("not_permitted"))
+        );
+    }
+    // A's session check fails once while A holds a valid ticket: 403, nothing consumed; after the
+    // recovery A still sees the consent screen of the same challenge.
+    Mock::given(method("GET"))
+        .and(path("/sessions/whoami"))
+        .and(header("cookie", s.me.cookie().as_str()))
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&s.kratos)
+        .await;
+    let response = s.redeem("ch-x1", &ticket, Some(&s.me.cookie())).await;
+    assert_eq!(
+        outcome(&response),
+        (StatusCode::FORBIDDEN, Some("not_permitted"))
+    );
+    assert!(!s.redeemed("ch-x1").await);
+    let screen = s.screen("ch-x1").await;
+    assert!(screen["groups"].is_array());
+    let (status, _) = s.redeem("ch-x1", &ticket, Some(&b.cookie())).await;
+    assert_eq!(status, StatusCode::OK, "the ticket was never consumed");
+    s.nothing_committed().await;
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn x2_a_ticket_that_does_not_redeem_the_challenge_consumes_nothing() {
+    let s = Scene::new().await;
+    let b = s.actor().await;
+    let conflict = (StatusCode::CONFLICT, Some("switch_ticket_invalid"));
+
+    // No row at all, and a row without a ticket.
+    s.request("ch-x2-norow", &A).await;
+    let response = s
+        .redeem("ch-x2-norow", "any-ticket", Some(&b.cookie()))
+        .await;
+    assert_eq!(outcome(&response), conflict);
+    s.request("ch-x2-noticket", &A).await;
+    s.screen("ch-x2-noticket").await;
+    let response = s
+        .redeem("ch-x2-noticket", "any-ticket", Some(&b.cookie()))
+        .await;
+    assert_eq!(outcome(&response), conflict);
+
+    // A tampered ticket, and the ticket of another challenge (which does not spoil the right one).
+    s.request("ch-x2-x", &A).await;
+    s.request("ch-x2-z", &A).await;
+    let ticket_x = s.issue("ch-x2-x").await;
+    let ticket_z = s.issue("ch-x2-z").await;
+    let response = s
+        .redeem("ch-x2-x", &format!("{ticket_x}x"), Some(&b.cookie()))
+        .await;
+    assert_eq!(outcome(&response), conflict);
+    let response = s.redeem("ch-x2-x", &ticket_z, Some(&b.cookie())).await;
+    assert_eq!(outcome(&response), conflict);
+    assert!(!s.redeemed("ch-x2-x").await && !s.redeemed("ch-x2-z").await);
+    let (status, _) = s.redeem("ch-x2-x", &ticket_x, Some(&b.cookie())).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Used.
+    let response = s.redeem("ch-x2-x", &ticket_x, Some(&b.cookie())).await;
+    assert_eq!(outcome(&response), conflict);
+
+    // Expired by the database clock.
+    sqlx::query(
+        "UPDATE link_consent_challenges SET switch_ticket_expires_at = clock_timestamp() - interval '1 second' \
+          WHERE challenge_digest = encode(sha256(convert_to('ch-x2-z', 'UTF8')), 'hex')",
+    )
+    .execute(s.w.pool())
+    .await
+    .unwrap();
+    let response = s.redeem("ch-x2-z", &ticket_z, Some(&b.cookie())).await;
+    assert_eq!(outcome(&response), conflict);
+    assert!(!s.redeemed("ch-x2-z").await);
+
+    // Committed.
+    s.request("ch-x2-c", &A).await;
+    s.accepts("ch-x2-c").await;
+    let ticket_c = s.issue("ch-x2-c").await;
+    let screen = s.screen("ch-x2-c").await;
+    let (status, body) = s
+        .post(
+            s.mine(&screen, "ch-x2-c", "submission-x2c-0001", true),
+            Some(&s.me.cookie()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let response = s.redeem("ch-x2-c", &ticket_c, Some(&b.cookie())).await;
+    assert_eq!(outcome(&response), conflict);
+    assert!(!s.redeemed("ch-x2-c").await);
+    assert_eq!(s.accept_puts().await, 1, "only the consent itself");
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn x3_the_issuing_account_cannot_redeem_and_continues_the_challenge_as_is() {
+    let s = Scene::new().await;
+    s.request("ch-x3", &A).await;
+    s.accepts("ch-x3").await;
+    let screen = s.screen("ch-x3").await;
+    let ticket = s.issue("ch-x3").await;
+    let response = s.redeem("ch-x3", &ticket, Some(&s.me.cookie())).await;
+    assert_eq!(
+        outcome(&response),
+        (StatusCode::FORBIDDEN, Some("not_permitted"))
+    );
+    assert!(!s.redeemed("ch-x3").await);
+    let (status, body) = s
+        .post(
+            s.mine(&screen, "ch-x3", "submission-x3-0001", true),
+            Some(&s.me.cookie()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "A continues as is: {body}");
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn x4_hydra_failures_consume_nothing_and_the_retry_after_recovery_redeems() {
+    let s = Scene::new().await;
+    let b = s.actor().await;
+    for (n, (response, expected)) in [
+        (
+            ResponseTemplate::new(401).set_body_json(json!({"error": "request_unauthorized"})),
+            StatusCode::GONE,
+        ),
+        (ResponseTemplate::new(404), StatusCode::GONE),
+        (ResponseTemplate::new(500), StatusCode::BAD_GATEWAY),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let challenge = format!("ch-x4-{n}");
+        s.request(&challenge, &A).await;
+        let ticket = s.issue(&challenge).await;
+        s.request_fails(&challenge, response, 1).await;
+        let (status, body) = s.redeem(&challenge, &ticket, Some(&b.cookie())).await;
+        assert_eq!(status, expected, "{body}");
+        assert!(!s.redeemed(&challenge).await);
+        if expected == StatusCode::BAD_GATEWAY {
+            let (status, body) = s.redeem(&challenge, &ticket, Some(&b.cookie())).await;
+            assert_eq!(status, StatusCode::OK, "after the recovery: {body}");
+        }
+    }
+    s.nothing_committed().await;
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn x5_another_hydra_subject_or_client_consumes_nothing() {
+    let s = Scene::new().await;
+    let b = s.actor().await;
+    let other = s.actor().await;
+    let conflict = (StatusCode::CONFLICT, Some("switch_ticket_invalid"));
+    s.request("ch-x5-subject", &A).await;
+    let ticket = s.issue("ch-x5-subject").await;
+    s.request_as("ch-x5-subject", &other, &A, true, true, 1, None)
+        .await;
+    let response = s.redeem("ch-x5-subject", &ticket, Some(&b.cookie())).await;
+    assert_eq!(outcome(&response), conflict, "H differs from O");
+    assert!(!s.redeemed("ch-x5-subject").await);
+
+    s.request("ch-x5-client", &A).await;
+    let ticket = s.issue("ch-x5-client").await;
+    s.request_as("ch-x5-client", &s.me, &Y, true, true, 1, None)
+        .await;
+    let response = s.redeem("ch-x5-client", &ticket, Some(&b.cookie())).await;
+    assert_eq!(
+        outcome(&response),
+        conflict,
+        "another client than the recorded one"
+    );
+    assert!(!s.redeemed("ch-x5-client").await);
+    s.nothing_committed().await;
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn x6_a_request_url_that_cannot_be_continued_consumes_nothing() {
+    let s = Scene::new().await;
+    let b = s.actor().await;
+    let e = example("E11");
+    let mut urls: Vec<Value> = Vec::new();
+    for case in e["derive"]["negative"].as_array().unwrap() {
+        match case.get("variants") {
+            Some(variants) => urls.extend(
+                variants
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v["request_url"].clone()),
+            ),
+            None => urls.push(case["request_url"].clone()),
+        }
+    }
+    for (n, url) in urls.into_iter().enumerate() {
+        let challenge = format!("ch-x6-{n}");
+        s.request(&challenge, &A).await;
+        let ticket = s.issue(&challenge).await;
+        let url = match url {
+            Value::String(url) => json!(url.replace("client_E11", A.id)),
+            other => other,
+        };
+        s.request_with(&challenge, url.clone(), None, None).await;
+        let response = s.redeem(&challenge, &ticket, Some(&b.cookie())).await;
+        assert_eq!(
+            outcome(&response),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("switch_unavailable")),
+            "{url}"
+        );
+        assert!(!s.redeemed(&challenge).await, "{url}");
+    }
+    s.nothing_committed().await;
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn x7_a_busy_challenge_keeps_the_ticket_valid_for_the_retry() {
+    let s = Scene::new().await;
+    let b = s.actor().await;
+    s.request("ch-x7", &A).await;
+    let ticket = s.issue("ch-x7").await;
+    let lock = s.hold_lock("ch-x7").await;
+    let response = s.redeem("ch-x7", &ticket, Some(&b.cookie())).await;
+    assert_eq!(
+        outcome(&response),
+        (StatusCode::CONFLICT, Some("consent_in_progress"))
+    );
+    assert!(!s.redeemed("ch-x7").await);
+    lock.rollback().await.unwrap();
+    let (status, body) = s.redeem("ch-x7", &ticket, Some(&b.cookie())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn x8_a_reissue_after_the_precheck_makes_the_old_ticket_invalid() {
+    let s = Scene::new().await;
+    let b = s.actor().await;
+    s.request("ch-x8", &A).await;
+    let first = s.issue("ch-x8").await;
+    s.request_with(
+        "ch-x8",
+        json!(request_url_of(&A, "ch-x8")),
+        Some(600),
+        Some(1),
+    )
+    .await;
+    let b_cookie = b.cookie();
+    let (redeemed, second) = tokio::join!(s.redeem("ch-x8", &first, Some(&b_cookie)), async {
+        sleep(250).await;
+        s.issue("ch-x8").await
+    });
+    assert_eq!(
+        outcome(&redeemed),
+        (StatusCode::CONFLICT, Some("switch_ticket_invalid"))
+    );
+    assert!(!s.redeemed("ch-x8").await);
+    let (status, body) = s.redeem("ch-x8", &second, Some(&b.cookie())).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "only the new ticket is valid: {body}"
+    );
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn x9_a_response_lost_after_the_redemption_is_not_answered_again() {
+    let s = Scene::new().await;
+    let b = s.actor().await;
+    let ticket = s.switched("ch-lost", &b).await;
+    let response = s.get("ch-lost", Some(&b.cookie())).await;
+    assert_eq!(
+        outcome(&response),
+        (StatusCode::FORBIDDEN, Some("not_permitted"))
+    );
+    let response = s.redeem("ch-lost", &ticket, Some(&b.cookie())).await;
+    assert_eq!(
+        outcome(&response),
+        (StatusCode::CONFLICT, Some("switch_ticket_invalid"))
+    );
+    s.nothing_committed().await;
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn g2_a_redeemed_challenge_is_not_shown_and_hydra_is_not_asked() {
+    let s = Scene::new().await;
+    let b = s.actor().await;
+    s.switched("ch-g2", &b).await;
+    let gets = s.hydra_gets().await;
+    let response = s.get("ch-g2", Some(&s.me.cookie())).await;
+    assert_eq!(
+        outcome(&response),
+        (StatusCode::GONE, Some("consent_expired"))
+    );
+    assert_eq!(response.1["return_origin"], A.origin);
+    for cookie in [Some(b.cookie()), None] {
+        let response = s.get("ch-g2", cookie.as_deref()).await;
+        assert_eq!(
+            outcome(&response),
+            (StatusCode::FORBIDDEN, Some("not_permitted"))
+        );
+        assert!(response.1.get("return_origin").is_none() || response.1["return_origin"].is_null());
+    }
+    assert_eq!(s.hydra_gets().await, gets, "Hydra is not asked");
+    s.nothing_committed().await;
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn r1_5prime_a_new_submission_for_a_redeemed_challenge_is_gone_for_a_and_forbidden_for_b() {
+    let s = Scene::new().await;
+    let b = s.actor().await;
+    s.request("ch-p5", &A).await;
+    s.accepts("ch-p5").await;
+    let screen = s.screen("ch-p5").await;
+    let ticket = s.issue("ch-p5").await;
+    let (status, _) = s.redeem("ch-p5", &ticket, Some(&b.cookie())).await;
+    assert_eq!(status, StatusCode::OK);
+    let post = s.mine(&screen, "ch-p5", "sub-new", true);
+    let response = s.post(post.clone(), Some(&s.me.cookie())).await;
+    assert_eq!(
+        outcome(&response),
+        (StatusCode::GONE, Some("consent_expired"))
+    );
+    assert_eq!(response.1["return_origin"], A.origin);
+    let response = s.post(post, Some(&b.cookie())).await;
+    assert_eq!(
+        outcome(&response),
+        (StatusCode::FORBIDDEN, Some("not_permitted"))
+    );
+    s.nothing_committed().await;
+}
+
+/// The refusal recorded before the redemption keeps its answer afterwards (same snapshot, E11
+/// `recorded_before_redeem`); another body under the same id is a mismatch; a new id is 5'.
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn r1_a_refusal_recorded_before_the_redemption_keeps_its_answer() {
+    for recorded in [
+        "collection_moved",
+        "selection_stale",
+        "not_permitted",
+        "profile_unavailable",
+    ] {
+        let s = Scene::new().await;
+        let b = s.actor().await;
+        let challenge = format!("ch-rec-{recorded}");
+        if matches!(recorded, "collection_moved" | "selection_stale") {
+            s.consent("ch-rec-x", &X, true).await;
+        }
+        s.request(&challenge, &A).await;
+        s.accepts(&challenge).await;
+        let screen = s.screen(&challenge).await;
+        let mut post = s.mine(&screen, &challenge, "sub-rec", true);
+        let (status, code) = match recorded {
+            "collection_moved" => {
+                s.consent("ch-rec-y", &Y, false).await;
+                (StatusCode::CONFLICT, "collection_moved")
+            }
+            "selection_stale" => {
+                sqlx::query("UPDATE profile_links SET state = 'unlinked', unlinked_at = now(), unlink_reason = 'owner', perm_collection = false WHERE client_id = 'client-x'")
+                    .execute(s.w.pool())
+                    .await
+                    .unwrap();
+                (StatusCode::CONFLICT, "selection_stale")
+            }
+            "not_permitted" => {
+                post["profile_id"] = json!(b.profile.nanoid);
+                (StatusCode::FORBIDDEN, "not_permitted")
+            }
+            _ => {
+                post["profile_id"] = json!("no-such-profile");
+                (StatusCode::UNPROCESSABLE_ENTITY, "profile_unavailable")
+            }
+        };
+        let first = s.post(post.clone(), Some(&s.me.cookie())).await;
+        assert_eq!(outcome(&first), (status, Some(code)), "{recorded}");
+
+        let ticket = s.issue(&challenge).await;
+        let (redeemed, body) = s.redeem(&challenge, &ticket, Some(&b.cookie())).await;
+        assert_eq!(redeemed, StatusCode::OK, "{recorded}: {body}");
+
+        let again = s.post(post.clone(), Some(&s.me.cookie())).await;
+        assert_eq!(
+            outcome(&again),
+            (status, Some(code)),
+            "{recorded}: the same body"
+        );
+        let mut other = post.clone();
+        other["include_private"] = json!(false);
+        let mismatch = s.post(other, Some(&s.me.cookie())).await;
+        assert_eq!(
+            outcome(&mismatch),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Some("submission_mismatch")
+            ),
+            "{recorded}"
+        );
+        let mut fresh = post.clone();
+        fresh["submission_id"] = json!("sub-new");
+        let fresh_a = s.post(fresh.clone(), Some(&s.me.cookie())).await;
+        assert_eq!(
+            outcome(&fresh_a),
+            (StatusCode::GONE, Some("consent_expired")),
+            "{recorded}"
+        );
+        let fresh_b = s.post(fresh, Some(&b.cookie())).await;
+        assert_eq!(
+            outcome(&fresh_b),
+            (StatusCode::FORBIDDEN, Some("not_permitted")),
+            "{recorded}"
+        );
+        assert_eq!(
+            s.count("SELECT count(*) FROM link_consent_attempts WHERE client_id = 'client-a'")
+                .await,
+            0
+        );
+        let other_consents = match recorded {
+            "collection_moved" => 2,
+            "selection_stale" => 1,
+            _ => 0,
+        };
+        assert_eq!(
+            s.audits().await,
+            other_consents,
+            "{recorded}: only the preparing consents"
+        );
+    }
+}
+
+/// DR-1 (route): a selection that passed the look-up before the redemption is turned away at the
+/// commit and sends nothing to Hydra.
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn dr_1_a_selection_that_passed_the_lookup_before_the_redemption_is_gone_at_the_commit() {
+    let s = Scene::new().await;
+    let b = s.actor().await;
+    s.request("ch-dr1", &A).await;
+    s.accepts("ch-dr1").await;
+    let screen = s.screen("ch-dr1").await;
+    let ticket = s.issue("ch-dr1").await;
+    let post = s.mine(&screen, "ch-dr1", "sub-dr1", true);
+    s.request_with(
+        "ch-dr1",
+        json!(request_url_of(&A, "ch-dr1")),
+        Some(700),
+        Some(1),
+    )
+    .await;
+    let (a_cookie, b_cookie) = (s.me.cookie(), b.cookie());
+    let (selected, redeemed) = tokio::join!(s.post(post, Some(&a_cookie)), async {
+        sleep(300).await;
+        s.redeem("ch-dr1", &ticket, Some(&b_cookie)).await
+    });
+    assert_eq!(redeemed.0, StatusCode::OK, "{}", redeemed.1);
+    assert_eq!(
+        outcome(&selected),
+        (StatusCode::GONE, Some("consent_expired"))
+    );
+    assert_eq!(s.accept_puts().await, 0);
+    s.nothing_committed().await;
 }

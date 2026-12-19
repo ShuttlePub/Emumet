@@ -79,3 +79,16 @@ pub enum LinkConsentPostBody {
         include_private: bool,
     },
 }
+
+/// `POST /oauth2/consent/link/switch/ticket`: issue the one-time ticket for another account (D121).
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct LinkConsentSwitchTicketBody {
+    pub consent_challenge: String,
+}
+
+/// `POST /oauth2/consent/link/switch/redeem`: redeem the ticket with another account's session.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct LinkConsentSwitchRedeemBody {
+    pub consent_challenge: String,
+    pub switch_ticket: String,
+}

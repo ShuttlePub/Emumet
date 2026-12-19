@@ -237,6 +237,7 @@ impl OAuth2FlowGateway for HydraAdminClient {
                     .and_then(|value| value.as_str())
                     .map(String::from),
             },
+            request_url: request.request_url,
         })
     }
 
@@ -307,6 +308,8 @@ struct WireConsentRequest {
     requested_access_token_audience: Vec<String>,
     #[serde(default)]
     context: serde_json::Value,
+    #[serde(default)]
+    request_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

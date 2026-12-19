@@ -234,6 +234,68 @@ pub enum Prior {
     Resend(AttemptRecord),
     /// A new submission for a challenge another submission committed.
     CommittedByOther(AttemptRecord),
+    /// A new submission for a challenge whose switch ticket was redeemed (D121, R1 row 5'): the
+    /// challenge is a terminal state. `switch_subject` is the subject it was issued for.
+    Abandoned {
+        switch_subject: String,
+    },
+}
+
+/// A one-time ticket to continue a challenge with another account (D121).
+#[derive(Debug, Clone)]
+pub struct SwitchIssue {
+    pub challenge_digest: String,
+    /// Hex SHA-256 of the ticket; the ticket itself is never stored.
+    pub ticket_digest: String,
+    /// The subject of the session that asks (equal to the Hydra subject of the challenge).
+    pub subject: String,
+    pub client: ClientSnapshot,
+    /// Used only when the challenge has no row yet (same rule as the consent screen's GET).
+    pub challenge_expires_at: OffsetDateTime,
+    pub ticket_ttl: std::time::Duration,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SwitchIssueOutcome {
+    Issued,
+    /// Another transaction is processing the same challenge.
+    Busy,
+    /// The challenge is committed (an attempt exists).
+    Committed,
+    /// The challenge is redeemed; `switch_subject` is the subject it was issued for.
+    Redeemed {
+        switch_subject: String,
+    },
+}
+
+/// What a redemption needs to know before it asks Hydra (read outside the lock, only to choose the
+/// answer; the redemption itself re-checks under the lock).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SwitchPrecheck {
+    /// No row, no ticket, another ticket, used, expired by the database clock, or committed.
+    Invalid,
+    Valid {
+        client_id: String,
+        switch_subject: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct SwitchRedeem {
+    pub challenge_digest: String,
+    pub ticket_digest: String,
+    /// The client of the consent request as the provider describes it now.
+    pub client_id: String,
+    /// The subject of the consent request as the provider describes it now (equal to the stored one).
+    pub switch_subject: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchRedeemOutcome {
+    Redeemed,
+    Busy,
+    /// The conditional update changed no row.
+    Invalid,
 }
 
 #[derive(Debug, Clone)]
@@ -312,6 +374,36 @@ pub trait LinkConsentStore: Send + Sync + 'static {
         connection: &mut Self::Connection,
         request: &CommitRequest,
     ) -> impl Future<Output = error_stack::Result<CommitOutcome, KernelError>> + Send;
+
+    /// The subject a redeemed challenge was issued for; `None` while the challenge is not redeemed.
+    fn redeemed_switch_subject(
+        &self,
+        connection: &mut Self::Connection,
+        challenge_digest: &str,
+    ) -> impl Future<Output = error_stack::Result<Option<String>, KernelError>> + Send;
+
+    /// Issues (or re-issues) a switch ticket. Must be called inside a transaction: it takes the
+    /// challenge lock of the commit and re-reads the state under it.
+    fn issue_switch_ticket(
+        &self,
+        connection: &mut Self::Connection,
+        request: &SwitchIssue,
+    ) -> impl Future<Output = error_stack::Result<SwitchIssueOutcome, KernelError>> + Send;
+
+    fn precheck_switch_ticket(
+        &self,
+        connection: &mut Self::Connection,
+        challenge_digest: &str,
+        ticket_digest: &str,
+    ) -> impl Future<Output = error_stack::Result<SwitchPrecheck, KernelError>> + Send;
+
+    /// Consumes the ticket: one conditional update under the challenge lock. Must be called inside
+    /// a transaction.
+    fn redeem_switch_ticket(
+        &self,
+        connection: &mut Self::Connection,
+        request: &SwitchRedeem,
+    ) -> impl Future<Output = error_stack::Result<SwitchRedeemOutcome, KernelError>> + Send;
 
     /// Takes the accept lease (one accept per challenge at a time) and returns the attempt with the
     /// lease owner token. `None` when another holder's lease is still running. Finishing and

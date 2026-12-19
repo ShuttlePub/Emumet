@@ -265,6 +265,46 @@ the consent flow (`GET /oauth2/consent` for a request whose scope contains `emum
   (`owner`, `account_deactivated`, `operator`; nothing here writes `operator`) and
   `server/src/problem.rs` (problem+json with `code`).
 
+### Continuing a consent with another account (U7A `link-consent-switch-account-server`, D121)
+
+The consent screen's "log in with another account" lets another account continue the client's
+authorization request. The contract (tables R-T / R-X, G2, 5', derivation, orders) and example E11 are
+in the same host contract and in the copy under `docs/contracts/link-consent-api/`; this section is
+only the server's side of it.
+
+- **State** (migration `20261219000001`, four columns on `link_consent_challenges`): the digest and the
+  expiry (30 minutes, database clock) of the one-time ticket, `switch_ticket_used_at` and
+  `switch_subject` (the subject the ticket was issued for). A challenge is "issued" (ticket, not
+  redeemed), "redeemed" (terminal: nothing goes on) or "committed" (an attempt exists; terminal);
+  redeemed and committed exclude each other. The consent screen's GET (`record_challenge`) never
+  touches these columns.
+- **One lock.** Issue, re-issue, redemption and the consent commit all take the same
+  `pg_try_advisory_xact_lock` of the challenge inside their own transaction and re-read the state
+  after taking it (a busy lock is `409 consent_in_progress`; a ticket is never spent by it). Kratos,
+  Hydra and the continuation URL are all resolved before the lock; only the database is touched while
+  it is held. The redemption is one conditional `UPDATE` (digest, unused, unexpired, client, subject,
+  no attempt) and only exactly one row consumes the ticket.
+- **R1 and the redeemed state in one snapshot.** `prior_of` reads attempt, submission and the
+  challenge's switch state in ONE statement, so a recorded refusal (409 / 403 / 422
+  `profile_unavailable`) always answers as recorded; a redeemed challenge answers a not yet recorded
+  submission with `Prior::Abandoned` (410 for the subject the ticket was issued for, 403 for anyone
+  else). The same function is used before and under the lock; under the lock an abandoned
+  challenge writes nothing (no attempt, submission, link, audit or Hydra call).
+- **Continuation URL** (`application::service::link_consent::derive_resume_url`): from Hydra's
+  `request_url` of the consent request read at redemption time, never from the browser. Origin and
+  path must be exactly the provider's public authorization endpoint, which Emumet derives from the
+  existing `HYDRA_ISSUER_URL` (`kernel::config::HydraAuthorizeEndpoint`; no new variable, and it
+  must agree with the BFF's `HYDRA_PUBLIC_URL`), the `client_id` must be the consent request's, once.
+  Every `prompt` is replaced by `prompt=login`. A request that cannot be continued is `422
+  switch_unavailable` at issue time (before anything is logged out) and at redemption.
+- **Routes.** `POST /oauth2/consent/link/switch/ticket` and `.../switch/redeem`, reached through
+  `OAuth2Api` like the other consent routes.
+- **Tests.** DB: `driver/src/database/postgres/post_relay/tests/consent.rs` (`dr_1`-`dr_10`, with the
+  test-only stop points `switch_issue_locked` and `switch_redeem_locked`); route:
+  `server/src/route/oauth2/link_consent_tests.rs` (named by the row of the response table, with
+  the ordering cases driven by a delayed Hydra answer). Both are in the filters of the existing
+  `Home links lifecycle DB` job. Real Hydra: case 49 of the T1 suite (the `post-relay` e2e job).
+
 ### Migration and rehearsal of `20261215000001`
 
 Release procedure for every environment (LC-01; the acceptance for existing rows is a release-time
@@ -292,7 +332,7 @@ criteria (and prints both tables as `[LC-01]` lines).
 
 ### Tests against the real Ory stack
 
-`server/tests/e2e_post_relay/link_consent.rs` (cases 40-43, `bash e2e/post-relay/run.sh`, filter `T1_FILTER=case4`):
+`server/tests/e2e_post_relay/link_consent.rs` (cases 40-43 and 49, `bash e2e/post-relay/run.sh`, filter `T1_FILTER=case4`):
 real Hydra v2.3.0 stop/restart and consent expiry (`ttl.login_consent_request: 60s` in
 `e2e/post-relay/hydra.yml`), accept faults through `hydra_proxy.rs` (failure before Hydra, response lost,
 late response beyond the 10 s client timeout), re-consent without a Hydra revocation (old refresh still

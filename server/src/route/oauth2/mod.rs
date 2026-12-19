@@ -3,7 +3,11 @@ mod link_consent;
 mod login;
 
 pub(crate) use consent::{__path_get_consent, __path_post_consent, get_consent, post_consent};
-pub(crate) use link_consent::{__path_post_link_consent, post_link_consent};
+pub(crate) use link_consent::{
+    __path_post_link_consent, __path_post_link_consent_switch_redeem,
+    __path_post_link_consent_switch_ticket, post_link_consent, post_link_consent_switch_redeem,
+    post_link_consent_switch_ticket,
+};
 pub(crate) use login::{__path_login, login};
 
 use crate::handler::AppModule;
@@ -37,6 +41,14 @@ impl OAuth2Router for Router<AppModule> {
             .route("/oauth2/consent", get(get_consent))
             .route("/oauth2/consent", post(post_consent))
             .route("/oauth2/consent/link", post(post_link_consent))
+            .route(
+                "/oauth2/consent/link/switch/ticket",
+                post(post_link_consent_switch_ticket),
+            )
+            .route(
+                "/oauth2/consent/link/switch/redeem",
+                post(post_link_consent_switch_redeem),
+            )
     }
 }
 

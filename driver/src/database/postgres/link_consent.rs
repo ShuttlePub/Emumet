@@ -283,12 +283,17 @@ async fn prior_of(
     // lands between two separate reads would show a committed submission without its attempt.
     #[cfg(test)]
     stop::at(digest, "prior_between").await;
+    // The switch state of the challenge (D121) is read by the same statement, so that a recorded
+    // submission (a refusal included) is always weighed against the same snapshot as the redemption.
     let row = sqlx::query(
         "SELECT a.*, s.subject AS s_subject, s.body_digest AS s_body_digest, s.result AS s_result, \
-                s.profile_name AS s_profile_name, (s.submission_id IS NOT NULL) AS s_present \
+                s.profile_name AS s_profile_name, (s.submission_id IS NOT NULL) AS s_present, \
+                (ch.switch_ticket_used_at IS NOT NULL) AS ch_redeemed, \
+                ch.switch_subject AS ch_switch_subject \
            FROM (SELECT 1) one \
            LEFT JOIN link_consent_attempts a ON a.challenge_digest = $1 \
-           LEFT JOIN link_consent_submissions s ON s.challenge_digest = $1 AND s.submission_id = $2",
+           LEFT JOIN link_consent_submissions s ON s.challenge_digest = $1 AND s.submission_id = $2 \
+           LEFT JOIN link_consent_challenges ch ON ch.challenge_digest = $1",
     )
     .bind(digest)
     .bind(submission_id)
@@ -328,10 +333,31 @@ async fn prior_of(
             profile_name: s.get("s_profile_name"),
         }));
     }
-    Ok(match attempt {
-        Some(a) => Prior::CommittedByOther(a),
-        None => Prior::Fresh,
-    })
+    if let Some(a) = attempt {
+        return Ok(Prior::CommittedByOther(a));
+    }
+    if row.get::<Option<bool>, _>("ch_redeemed") == Some(true) {
+        let switch_subject: Option<String> = row.get("ch_switch_subject");
+        let switch_subject = switch_subject.ok_or_else(|| {
+            Report::new(KernelError::Internal)
+                .attach_printable("a redeemed challenge without its switch subject")
+        })?;
+        return Ok(Prior::Abandoned { switch_subject });
+    }
+    Ok(Prior::Fresh)
+}
+
+async fn try_lock_challenge(
+    c: &mut PostgresConnection,
+    digest: &str,
+) -> error_stack::Result<bool, KernelError> {
+    sqlx::query_scalar(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended('emumet/link-consent/' || $1, 0))",
+    )
+    .bind(digest)
+    .fetch_one(&mut **c)
+    .await
+    .convert_error()
 }
 
 async fn record_rejection(
@@ -506,14 +532,7 @@ impl LinkConsentStore for PostgresLinkConsentStore {
             return Err(Report::new(KernelError::Internal)
                 .attach_printable("a consent commit requires a transaction"));
         }
-        let locked: bool = sqlx::query_scalar(
-            "SELECT pg_try_advisory_xact_lock(hashtextextended('emumet/link-consent/' || $1, 0))",
-        )
-        .bind(&request.challenge_digest)
-        .fetch_one(&mut **c)
-        .await
-        .convert_error()?;
-        if !locked {
+        if !try_lock_challenge(c, &request.challenge_digest).await? {
             return Ok(CommitOutcome::Busy);
         }
         let prior = prior_of(
@@ -839,6 +858,135 @@ impl LinkConsentStore for PostgresLinkConsentStore {
                 .attach_printable("attempt vanished inside its commit")
         })?;
         Ok(CommitOutcome::Committed(record))
+    }
+
+    async fn redeemed_switch_subject(
+        &self,
+        c: &mut Self::Connection,
+        digest: &str,
+    ) -> error_stack::Result<Option<String>, KernelError> {
+        sqlx::query_scalar(
+            "SELECT switch_subject FROM link_consent_challenges \
+              WHERE challenge_digest = $1 AND switch_ticket_used_at IS NOT NULL",
+        )
+        .bind(digest)
+        .fetch_optional(&mut **c)
+        .await
+        .convert_error()
+    }
+
+    async fn issue_switch_ticket(
+        &self,
+        c: &mut Self::Connection,
+        request: &SwitchIssue,
+    ) -> error_stack::Result<SwitchIssueOutcome, KernelError> {
+        if !c.is_transaction() {
+            return Err(Report::new(KernelError::Internal)
+                .attach_printable("a switch ticket is issued inside a transaction"));
+        }
+        if !try_lock_challenge(c, &request.challenge_digest).await? {
+            return Ok(SwitchIssueOutcome::Busy);
+        }
+        #[cfg(test)]
+        stop::at(&request.challenge_digest, "switch_issue_locked").await;
+        if attempt_by_digest(c, &request.challenge_digest)
+            .await?
+            .is_some()
+        {
+            return Ok(SwitchIssueOutcome::Committed);
+        }
+        let written = sqlx::query(
+            "INSERT INTO link_consent_challenges (challenge_digest, client_id, origin, expires_at, \
+                switch_ticket_digest, switch_ticket_expires_at, switch_subject) \
+             VALUES ($1, $2, $3, $4, $5, clock_timestamp() + make_interval(secs => $6), $7) \
+             ON CONFLICT (challenge_digest) DO UPDATE SET \
+                switch_ticket_digest = EXCLUDED.switch_ticket_digest, \
+                switch_ticket_expires_at = EXCLUDED.switch_ticket_expires_at, \
+                switch_subject = COALESCE(link_consent_challenges.switch_subject, EXCLUDED.switch_subject) \
+             WHERE link_consent_challenges.switch_ticket_used_at IS NULL",
+        )
+        .bind(&request.challenge_digest)
+        .bind(&request.client.client_id)
+        .bind(&request.client.origin)
+        .bind(request.challenge_expires_at)
+        .bind(&request.ticket_digest)
+        .bind(request.ticket_ttl.as_secs_f64())
+        .bind(&request.subject)
+        .execute(&mut **c)
+        .await
+        .convert_error()?;
+        if written.rows_affected() == 1 {
+            return Ok(SwitchIssueOutcome::Issued);
+        }
+        match self
+            .redeemed_switch_subject(c, &request.challenge_digest)
+            .await?
+        {
+            Some(switch_subject) => Ok(SwitchIssueOutcome::Redeemed { switch_subject }),
+            None => Err(Report::new(KernelError::Internal).attach_printable(
+                "a switch ticket was not written and the challenge is not redeemed",
+            )),
+        }
+    }
+
+    async fn precheck_switch_ticket(
+        &self,
+        c: &mut Self::Connection,
+        digest: &str,
+        ticket_digest: &str,
+    ) -> error_stack::Result<SwitchPrecheck, KernelError> {
+        let row = sqlx::query(
+            "SELECT client_id, switch_subject FROM link_consent_challenges \
+              WHERE challenge_digest = $1 AND switch_ticket_digest = $2 \
+                AND switch_ticket_used_at IS NULL AND switch_ticket_expires_at > clock_timestamp() \
+                AND NOT EXISTS (SELECT 1 FROM link_consent_attempts WHERE challenge_digest = $1)",
+        )
+        .bind(digest)
+        .bind(ticket_digest)
+        .fetch_optional(&mut **c)
+        .await
+        .convert_error()?;
+        Ok(match row {
+            Some(row) => SwitchPrecheck::Valid {
+                client_id: row.get("client_id"),
+                switch_subject: row.get("switch_subject"),
+            },
+            None => SwitchPrecheck::Invalid,
+        })
+    }
+
+    async fn redeem_switch_ticket(
+        &self,
+        c: &mut Self::Connection,
+        request: &SwitchRedeem,
+    ) -> error_stack::Result<SwitchRedeemOutcome, KernelError> {
+        if !c.is_transaction() {
+            return Err(Report::new(KernelError::Internal)
+                .attach_printable("a switch ticket is redeemed inside a transaction"));
+        }
+        if !try_lock_challenge(c, &request.challenge_digest).await? {
+            return Ok(SwitchRedeemOutcome::Busy);
+        }
+        #[cfg(test)]
+        stop::at(&request.challenge_digest, "switch_redeem_locked").await;
+        let updated = sqlx::query(
+            "UPDATE link_consent_challenges SET switch_ticket_used_at = clock_timestamp() \
+              WHERE challenge_digest = $1 AND switch_ticket_digest = $2 AND switch_ticket_used_at IS NULL \
+                AND switch_ticket_expires_at > clock_timestamp() AND client_id = $3 AND switch_subject = $4 \
+                AND NOT EXISTS (SELECT 1 FROM link_consent_attempts WHERE challenge_digest = $1)",
+        )
+        .bind(&request.challenge_digest)
+        .bind(&request.ticket_digest)
+        .bind(&request.client_id)
+        .bind(&request.switch_subject)
+        .execute(&mut **c)
+        .await
+        .convert_error()?;
+        Ok(if updated.rows_affected() == 1 {
+            SwitchRedeemOutcome::Redeemed
+        } else {
+            SwitchRedeemOutcome::Invalid
+        })
     }
 
     async fn acquire_accept(

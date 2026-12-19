@@ -120,6 +120,9 @@ pub struct ConsentRequest {
     pub requested_access_token_audience: Vec<String>,
     /// What was attached to the login this consent follows.
     pub context: LoginContext,
+    /// The authorization request this consent belongs to, as the provider recorded it (the
+    /// continuation of the client's request when a link consent is continued by another account).
+    pub request_url: Option<String>,
 }
 
 /// Accepts a consent.

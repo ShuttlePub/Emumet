@@ -2,7 +2,9 @@
 use super::status_of;
 use crate::api::OAuth2Api;
 use crate::problem::Problem;
-use crate::schema::oauth2::{LinkConsentPostBody, OAuth2Response};
+use crate::schema::oauth2::{
+    LinkConsentPostBody, LinkConsentSwitchRedeemBody, LinkConsentSwitchTicketBody, OAuth2Response,
+};
 use application::service::link_consent::{
     AcceptedConsent, CommittedView, LinkConsentBegin, LinkConsentError, LinkSelection, PageGroup,
     PageProfile,
@@ -148,6 +150,12 @@ pub(super) fn error_response(error: LinkConsentError) -> Response {
                 .with("return_origin", return_origin)
                 .into_response()
         }
+        LinkConsentError::SwitchUnavailable => {
+            Problem::new(StatusCode::UNPROCESSABLE_ENTITY, "switch_unavailable").into_response()
+        }
+        LinkConsentError::SwitchTicketInvalid => {
+            Problem::new(StatusCode::CONFLICT, "switch_ticket_invalid").into_response()
+        }
         LinkConsentError::Unavailable(_) => {
             Problem::new(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable").into_response()
         }
@@ -245,6 +253,83 @@ pub(crate) async fn post_link_consent(
     };
     match result {
         Ok(accepted) => success_response(accepted),
+        Err(error) => error_response(error),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/oauth2/consent/link/switch/ticket",
+    description = "Issue the one-time ticket that lets another account continue this link consent (D121).",
+    request_body = LinkConsentSwitchTicketBody,
+    responses(
+        (status = 200, description = "{type: link_consent_switch_ticket, switch_ticket}"),
+        (status = 400, description = "invalid_request"),
+        (status = 403, description = "not_permitted"),
+        (status = 409, description = "consent_in_progress"),
+        (status = 410, description = "consent_expired"),
+        (status = 422, description = "switch_unavailable"),
+        (status = 503, description = "temporarily unavailable"),
+    ),
+    tag = "OAuth2",
+)]
+pub(crate) async fn post_link_consent_switch_ticket(
+    State(api): State<OAuth2Api>,
+    headers: HeaderMap,
+    body: Result<Json<LinkConsentSwitchTicketBody>, JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return Problem::new(StatusCode::BAD_REQUEST, "invalid_request").into_response();
+    };
+    match api
+        .issue_link_consent_switch_ticket(
+            ConsentChallenge::new(body.consent_challenge),
+            cookie_of(&headers),
+        )
+        .await
+    {
+        Ok(switch_ticket) => Json(json!({
+            "type": "link_consent_switch_ticket",
+            "switch_ticket": switch_ticket,
+        }))
+        .into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/oauth2/consent/link/switch/redeem",
+    description = "Redeem the switch ticket with another account's session; returns the URL that continues the client's authorization request (D121).",
+    request_body = LinkConsentSwitchRedeemBody,
+    responses(
+        (status = 200, description = "{redirect_to}"),
+        (status = 400, description = "invalid_request"),
+        (status = 403, description = "not_permitted"),
+        (status = 409, description = "switch_ticket_invalid / consent_in_progress"),
+        (status = 410, description = "consent_expired"),
+        (status = 422, description = "switch_unavailable"),
+        (status = 503, description = "temporarily unavailable"),
+    ),
+    tag = "OAuth2",
+)]
+pub(crate) async fn post_link_consent_switch_redeem(
+    State(api): State<OAuth2Api>,
+    headers: HeaderMap,
+    body: Result<Json<LinkConsentSwitchRedeemBody>, JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return Problem::new(StatusCode::BAD_REQUEST, "invalid_request").into_response();
+    };
+    match api
+        .redeem_link_consent_switch_ticket(
+            ConsentChallenge::new(body.consent_challenge),
+            body.switch_ticket,
+            cookie_of(&headers),
+        )
+        .await
+    {
+        Ok(redirect_to) => Json(json!({ "redirect_to": redirect_to })).into_response(),
         Err(error) => error_response(error),
     }
 }

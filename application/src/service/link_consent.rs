@@ -5,7 +5,8 @@
 //! of no return; a failure after it is retried from the stored content, never undone.
 use super::login_consent::login::verified_session;
 use super::login_consent::{ConsentOutcome, ConsentUseCase, LoginConsentError};
-use kernel::interfaces::config::DependOnPublicBaseUrl;
+use base64::Engine as _;
+use kernel::interfaces::config::{DependOnHydraAuthorizeEndpoint, DependOnPublicBaseUrl};
 use kernel::interfaces::database::{
     DatabaseConnection, DependOnTransactionManager, TransactionManager,
 };
@@ -26,6 +27,8 @@ const RESUME_PURPOSE: &str = "resume";
 const ACCEPT_LEASE: std::time::Duration = std::time::Duration::from_secs(20);
 /// Observed acceptance window of a consent request (V0-H2: about 30 minutes).
 const CHALLENGE_WINDOW: time::Duration = time::Duration::minutes(30);
+/// How long a switch ticket (D121) can be redeemed, by the database clock.
+const SWITCH_TICKET_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 #[derive(Debug)]
 pub enum LinkConsentError {
@@ -57,6 +60,11 @@ pub enum LinkConsentError {
     /// 5xx: a failure of Hydra or of the database. Safe to retry with the same input.
     Unavailable(String),
     Login(LoginConsentError),
+    /// 422 `switch_unavailable`: the challenge cannot be continued by another account (committed,
+    /// not a link consent, or no continuation URL can be derived). Nothing was written.
+    SwitchUnavailable,
+    /// 409 `switch_ticket_invalid`: the ticket does not (or no longer) redeem this challenge.
+    SwitchTicketInvalid,
 }
 
 impl From<error_stack::Report<KernelError>> for LinkConsentError {
@@ -268,6 +276,59 @@ pub fn inspect_request(
     })
 }
 
+/// The URL that continues the client's authorization request after another account logged in
+/// (D121, E11): the request the provider recorded, with every `prompt` replaced by `prompt=login`.
+/// `None` unless the recorded URL is an absolute http(s) URL without credentials whose origin and
+/// path are exactly the provider's authorization endpoint and that has exactly one `client_id`,
+/// the client of the consent request. Other parameters keep their order; the fragment is dropped.
+pub fn derive_resume_url(
+    request_url: &str,
+    client_id: &str,
+    authorize_endpoint: &str,
+) -> Option<String> {
+    let request = Url::parse(request_url).ok()?;
+    let endpoint = Url::parse(authorize_endpoint).ok()?;
+    if !matches!(request.scheme(), "http" | "https")
+        || request.host_str().is_none()
+        || !request.username().is_empty()
+        || request.password().is_some()
+        || request.origin().ascii_serialization() != endpoint.origin().ascii_serialization()
+        || request.path() != endpoint.path()
+    {
+        return None;
+    }
+    let mut client_ids = request
+        .query_pairs()
+        .filter(|(name, _)| name == "client_id");
+    let only = client_ids.next()?;
+    if client_ids.next().is_some() || only.1 != client_id {
+        return None;
+    }
+    let kept: Vec<(String, String)> = request
+        .query_pairs()
+        .filter(|(name, _)| name != "prompt")
+        .map(|(name, value)| (name.into_owned(), value.into_owned()))
+        .collect();
+    let mut resume = request.clone();
+    resume.set_fragment(None);
+    resume.set_query(None);
+    {
+        let mut query = resume.query_pairs_mut();
+        for (name, value) in &kept {
+            query.append_pair(name, value);
+        }
+        query.append_pair("prompt", "login");
+    }
+    Some(resume.to_string())
+}
+
+fn new_switch_ticket() -> String {
+    use rand::RngCore as _;
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
 fn mode_private_initial(mode: LinkMode, requests_private: bool, stored: bool) -> Option<bool> {
     match mode {
         LinkMode::New => Some(requests_private),
@@ -285,9 +346,253 @@ pub trait LinkConsentUseCase:
     + DependOnLinkConsentSealer
     + DependOnTransactionManager
     + DependOnPublicBaseUrl
+    + DependOnHydraAuthorizeEndpoint
     + Clone
     + 'static
 {
+    /// `POST /oauth2/consent/link/switch/ticket` (R-T): issues the one-time ticket that lets
+    /// another account continue this challenge. Returns the ticket.
+    fn link_consent_switch_ticket(
+        &self,
+        challenge: ConsentChallenge,
+        cookie_header: String,
+    ) -> impl Future<Output = Result<String, LinkConsentError>> + Send {
+        let this = self.clone();
+        async move { this.switch_ticket_inner(challenge, cookie_header).await }
+    }
+
+    /// `POST /oauth2/consent/link/switch/redeem` (R-X): consumes the ticket for another account's
+    /// session and returns the URL that continues the client's authorization request.
+    fn link_consent_switch_redeem(
+        &self,
+        challenge: ConsentChallenge,
+        switch_ticket: String,
+        cookie_header: String,
+    ) -> impl Future<Output = Result<String, LinkConsentError>> + Send {
+        let this = self.clone();
+        async move {
+            this.switch_redeem_inner(challenge, switch_ticket, cookie_header)
+                .await
+        }
+    }
+
+    fn switch_ticket_inner(
+        &self,
+        challenge: ConsentChallenge,
+        cookie_header: String,
+    ) -> impl Future<Output = Result<String, LinkConsentError>> + Send {
+        let this = self.clone();
+        async move {
+            // T1
+            let Some(subject) = this.session_subject(&cookie_header).await else {
+                return Err(LinkConsentError::NotPermitted);
+            };
+            let digest = this.digest_of(&challenge);
+            // T2, T3
+            let attempt = {
+                let digest = digest.clone();
+                this.read(move |c, w| {
+                    Box::pin(async move { w.link_consent_store().find_attempt(c, &digest).await })
+                })
+                .await?
+            };
+            if let Some(attempt) = attempt {
+                return Err(if attempt.subject == subject {
+                    LinkConsentError::SwitchUnavailable
+                } else {
+                    LinkConsentError::NotPermitted
+                });
+            }
+            this.reject_redeemed(&digest, &subject).await?;
+            // T4, T5
+            let request = this.hydra_request(&challenge, &digest).await?;
+            if request.subject != subject {
+                return Err(LinkConsentError::NotPermitted);
+            }
+            // T6: nothing is sent to Hydra for a challenge that cannot be continued.
+            if !is_link_consent(&request.requested_scope) {
+                return Err(LinkConsentError::SwitchUnavailable);
+            }
+            let Ok(client) = inspect_request(&request, this.public_base_url().as_str()) else {
+                return Err(LinkConsentError::SwitchUnavailable);
+            };
+            this.resume_url_of(&request, &client.client_id)?;
+            // T7, T8, T9
+            let ticket = new_switch_ticket();
+            let issue = SwitchIssue {
+                challenge_digest: digest.clone(),
+                ticket_digest: this.link_consent_sealer().digest(ticket.as_bytes()),
+                subject: subject.clone(),
+                client,
+                challenge_expires_at: OffsetDateTime::now_utc() + CHALLENGE_WINDOW,
+                ticket_ttl: SWITCH_TICKET_TTL,
+            };
+            let worker = this.clone();
+            let outcome = this
+                .transaction_manager()
+                .transaction(move |c| {
+                    Box::pin(async move {
+                        worker
+                            .link_consent_store()
+                            .issue_switch_ticket(c, &issue)
+                            .await
+                    })
+                })
+                .await
+                .map_err(LinkConsentError::from)?;
+            match outcome {
+                SwitchIssueOutcome::Issued => Ok(ticket),
+                SwitchIssueOutcome::Busy => Err(LinkConsentError::ConsentInProgress),
+                SwitchIssueOutcome::Committed => Err(LinkConsentError::SwitchUnavailable),
+                SwitchIssueOutcome::Redeemed { switch_subject } => Err(this
+                    .redeemed_answer(&digest, &subject, &switch_subject)
+                    .await),
+            }
+        }
+    }
+
+    fn switch_redeem_inner(
+        &self,
+        challenge: ConsentChallenge,
+        switch_ticket: String,
+        cookie_header: String,
+    ) -> impl Future<Output = Result<String, LinkConsentError>> + Send {
+        let this = self.clone();
+        async move {
+            // X1
+            let Some(subject) = this.session_subject(&cookie_header).await else {
+                return Err(LinkConsentError::NotPermitted);
+            };
+            let digest = this.digest_of(&challenge);
+            let ticket_digest = this.link_consent_sealer().digest(switch_ticket.as_bytes());
+            // X2
+            let precheck = {
+                let (digest, ticket_digest) = (digest.clone(), ticket_digest.clone());
+                this.read(move |c, w| {
+                    Box::pin(async move {
+                        w.link_consent_store()
+                            .precheck_switch_ticket(c, &digest, &ticket_digest)
+                            .await
+                    })
+                })
+                .await?
+            };
+            let SwitchPrecheck::Valid {
+                client_id,
+                switch_subject,
+            } = precheck
+            else {
+                return Err(LinkConsentError::SwitchTicketInvalid);
+            };
+            // X3: the account that issued the ticket came back; it continues the challenge as is.
+            if subject == switch_subject {
+                return Err(LinkConsentError::NotPermitted);
+            }
+            // X4, X5
+            let request = this.hydra_request(&challenge, &digest).await?;
+            let same_client = request.client.as_ref().and_then(|c| c.client_id.as_deref())
+                == Some(client_id.as_str());
+            if request.subject != switch_subject || !same_client {
+                return Err(LinkConsentError::SwitchTicketInvalid);
+            }
+            // X6
+            if !is_link_consent(&request.requested_scope) {
+                return Err(LinkConsentError::SwitchUnavailable);
+            }
+            let resume_url = this.resume_url_of(&request, &client_id)?;
+            // X7, X8, X9
+            let redeem = SwitchRedeem {
+                challenge_digest: digest,
+                ticket_digest,
+                client_id,
+                switch_subject,
+            };
+            let worker = this.clone();
+            let outcome = this
+                .transaction_manager()
+                .transaction(move |c| {
+                    Box::pin(async move {
+                        worker
+                            .link_consent_store()
+                            .redeem_switch_ticket(c, &redeem)
+                            .await
+                    })
+                })
+                .await
+                .map_err(LinkConsentError::from)?;
+            match outcome {
+                SwitchRedeemOutcome::Redeemed => Ok(resume_url),
+                SwitchRedeemOutcome::Busy => Err(LinkConsentError::ConsentInProgress),
+                SwitchRedeemOutcome::Invalid => Err(LinkConsentError::SwitchTicketInvalid),
+            }
+        }
+    }
+
+    /// The continuation URL of a consent request; `SwitchUnavailable` when there is none.
+    fn resume_url_of(
+        &self,
+        request: &ConsentRequest,
+        client_id: &str,
+    ) -> Result<String, LinkConsentError> {
+        request
+            .request_url
+            .as_deref()
+            .zip(self.hydra_authorize_endpoint().as_str())
+            .and_then(|(url, endpoint)| derive_resume_url(url, client_id, endpoint))
+            .ok_or(LinkConsentError::SwitchUnavailable)
+    }
+
+    /// 410 for the subject the challenge was issued for, 403 for anyone else.
+    fn redeemed_answer(
+        &self,
+        digest: &str,
+        subject: &str,
+        switch_subject: &str,
+    ) -> impl Future<Output = LinkConsentError> + Send {
+        let this = self.clone();
+        let digest = digest.to_owned();
+        let same = subject == switch_subject;
+        async move {
+            if same {
+                LinkConsentError::Expired {
+                    return_origin: this.return_origin(digest).await,
+                }
+            } else {
+                LinkConsentError::NotPermitted
+            }
+        }
+    }
+
+    /// Fails with the answer for a redeemed challenge (a terminal state), if it is one.
+    fn reject_redeemed(
+        &self,
+        digest: &str,
+        subject: &str,
+    ) -> impl Future<Output = Result<(), LinkConsentError>> + Send {
+        let this = self.clone();
+        let digest = digest.to_owned();
+        let subject = subject.to_owned();
+        async move {
+            let redeemed = {
+                let digest = digest.clone();
+                this.read(move |c, w| {
+                    Box::pin(async move {
+                        w.link_consent_store()
+                            .redeemed_switch_subject(c, &digest)
+                            .await
+                    })
+                })
+                .await?
+            };
+            match redeemed {
+                Some(switch_subject) => Err(this
+                    .redeemed_answer(&digest, &subject, &switch_subject)
+                    .await),
+                None => Ok(()),
+            }
+        }
+    }
+
     /// `GET /oauth2/consent`.
     fn link_consent_begin(
         &self,
@@ -483,6 +788,28 @@ pub trait LinkConsentUseCase:
                     &attempt.subject,
                     &attempt,
                 )?));
+            }
+            // G2: a redeemed challenge is a terminal state; Hydra is not asked.
+            let redeemed = {
+                let digest = digest.clone();
+                this.read(move |c, w| {
+                    Box::pin(async move {
+                        w.link_consent_store()
+                            .redeemed_switch_subject(c, &digest)
+                            .await
+                    })
+                })
+                .await?
+            };
+            if let Some(switch_subject) = redeemed {
+                let subject = this.session_subject(&cookie_header).await;
+                return Err(match subject {
+                    Some(subject) => {
+                        this.redeemed_answer(&digest, &subject, &switch_subject)
+                            .await
+                    }
+                    None => LinkConsentError::NotPermitted,
+                });
             }
             let request = this.hydra_request(&challenge, &digest).await?;
             if !is_link_consent(&request.requested_scope) {
@@ -750,6 +1077,9 @@ pub trait LinkConsentUseCase:
                 Prior::CommittedByOther(attempt) => Err(LinkConsentError::ConsentCommitted(
                     this.committed_view(&digest, &subject, &attempt)?,
                 )),
+                Prior::Abandoned { switch_subject } => Err(this
+                    .redeemed_answer(&digest, &subject, &switch_subject)
+                    .await),
             }
         }
     }
@@ -918,6 +1248,7 @@ impl<T> LinkConsentUseCase for T where
         + DependOnLinkConsentSealer
         + DependOnTransactionManager
         + DependOnPublicBaseUrl
+        + DependOnHydraAuthorizeEndpoint
         + Clone
         + 'static
 {
@@ -1006,6 +1337,7 @@ mod tests {
             ],
             requested_access_token_audience: vec![signing_audience(BASE)],
             context: LoginContext::default(),
+            request_url: None,
         }
     }
 
@@ -1124,5 +1456,82 @@ mod tests {
             Some(true)
         );
         assert_eq!(mode_private_initial(LinkMode::Skip, true, true), None);
+    }
+
+    const E11: &str = include_str!("../../../docs/contracts/link-consent-api/examples/E11.json");
+
+    fn e11_derive() -> serde_json::Value {
+        let example: serde_json::Value = serde_json::from_str(E11).unwrap();
+        example["derive"].clone()
+    }
+
+    #[test]
+    fn the_resume_url_of_every_positive_example_of_e11_is_derived() {
+        let derive = e11_derive();
+        let client_id = derive["inputs"]["client_id"].as_str().unwrap();
+        let endpoint = derive["inputs"]["authorize_endpoint"].as_str().unwrap();
+        let positives = derive["positive"].as_array().unwrap();
+        assert_eq!(positives.len(), 5);
+        for case in positives {
+            assert_eq!(
+                derive_resume_url(case["request_url"].as_str().unwrap(), client_id, endpoint)
+                    .as_deref(),
+                case["expect"].as_str(),
+                "{}",
+                case["id"]
+            );
+        }
+    }
+
+    #[test]
+    fn no_resume_url_is_derived_for_any_negative_example_of_e11() {
+        let derive = e11_derive();
+        let client_id = derive["inputs"]["client_id"].as_str().unwrap();
+        let endpoint = derive["inputs"]["authorize_endpoint"].as_str().unwrap();
+        let mut urls: Vec<Option<String>> = Vec::new();
+        for case in derive["negative"].as_array().unwrap() {
+            match case.get("variants") {
+                Some(variants) => urls.extend(
+                    variants
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v["request_url"].as_str().map(str::to_owned)),
+                ),
+                None => urls.push(case["request_url"].as_str().map(str::to_owned)),
+            }
+        }
+        assert_eq!(urls.len(), 8);
+        for url in urls {
+            let derived = url
+                .as_deref()
+                .and_then(|u| derive_resume_url(u, client_id, endpoint));
+            assert_eq!(derived, None, "{url:?}");
+        }
+    }
+
+    #[test]
+    fn the_endpoint_is_compared_exactly_and_the_parameters_keep_their_order() {
+        let endpoint = "https://hydra.example/hydra/oauth2/auth";
+        let derived = derive_resume_url(
+            "https://hydra.example/hydra/oauth2/auth?z=1&client_id=c&a=b%20c&prompt=none&scope=a+b",
+            "c",
+            endpoint,
+        );
+        assert_eq!(
+            derived.as_deref(),
+            Some("https://hydra.example/hydra/oauth2/auth?z=1&client_id=c&a=b+c&scope=a+b&prompt=login")
+        );
+        for url in [
+            "https://hydra.example/hydra/oauth2/auth/?client_id=c",
+            "https://hydra.example/hydra/oauth2/auth/extra?client_id=c",
+            "https://hydra.example:8443/hydra/oauth2/auth?client_id=c",
+            "https://hydra.example./hydra/oauth2/auth?client_id=c",
+            "https://hydra.example/hydra/oauth2/auth",
+            "https://hydra.example/hydra/oauth2/auth?client_id=",
+            "javascript:alert(1)",
+        ] {
+            assert_eq!(derive_resume_url(url, "c", endpoint), None, "{url}");
+        }
     }
 }

@@ -62,6 +62,27 @@ impl OAuth2Api {
             .await
     }
 
+    pub async fn issue_link_consent_switch_ticket(
+        &self,
+        challenge: ConsentChallenge,
+        cookie_header: &str,
+    ) -> Result<String, LinkConsentError> {
+        self.module
+            .link_consent_switch_ticket(challenge, cookie_header.to_owned())
+            .await
+    }
+
+    pub async fn redeem_link_consent_switch_ticket(
+        &self,
+        challenge: ConsentChallenge,
+        switch_ticket: String,
+        cookie_header: &str,
+    ) -> Result<String, LinkConsentError> {
+        self.module
+            .link_consent_switch_redeem(challenge, switch_ticket, cookie_header.to_owned())
+            .await
+    }
+
     pub async fn resume_link_consent(
         &self,
         challenge: ConsentChallenge,

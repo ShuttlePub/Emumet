@@ -396,6 +396,7 @@ async fn consent_request_is_mapped_with_client_and_login_email() {
             context: LoginContext {
                 email: Some("a@example.com".to_string())
             },
+            request_url: None,
         }
     );
 }
