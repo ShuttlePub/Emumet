@@ -12,7 +12,7 @@
     "authorize_endpoint": "https://hydra.example/oauth2/auth",
     "request_url": "https://hydra.example/oauth2/auth?client_id=client_E11&response_type=code&scope=openid+offline_access&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&state=st_E11&nonce=n_E11&code_challenge=cc_E11&code_challenge_method=S256",
     "resume_url": "https://hydra.example/oauth2/auth?client_id=client_E11&response_type=code&scope=openid+offline_access&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&state=st_E11&nonce=n_E11&code_challenge=cc_E11&code_challenge_method=S256&prompt=login",
-    "note": "ticket の値は記号 (tk_E11) を使う。実際の値は 256 bit の乱数の base64url。DB には digest だけを置く。ticket の期限は 30 分 (DB の時刻)"
+    "note": "request_url と resume_url は URL の導出 (T6・X6・導出の正例と負例) だけの例で、そのまま実際の認可要求として使うものではない (実際の要求には連携用の必須 scope などが付き、T9 の「link 用」の前提は consent request の側で満たされる)。ticket の値は記号 (tk_E11) を使う。実際の値は 256 bit の乱数の base64url。DB には digest だけを置く。ticket の期限は 30 分 (DB の時刻)"
   },
   "ticket": {
     "title": "R-T 発行。POST /oauth2/consent/link/switch/ticket {consent_challenge}。Kratos の cookie を転送する",

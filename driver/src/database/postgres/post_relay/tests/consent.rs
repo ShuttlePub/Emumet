@@ -2011,13 +2011,23 @@ async fn redeemed_of(d: &IsolatedDatabase, challenge: &str) -> Option<String> {
     out
 }
 
-/// (ticket digest, ticket used, switch subject) of the challenge's row.
-async fn switch_row(
-    d: &IsolatedDatabase,
-    challenge: &str,
-) -> (Option<String>, bool, Option<String>) {
+/// The four switch columns of the challenge's row, with the timestamps themselves (not only whether
+/// they are set), so that "unchanged" also means the expiry and the use time did not move.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+struct SwitchRow {
+    #[sqlx(rename = "switch_ticket_digest")]
+    digest: Option<String>,
+    #[sqlx(rename = "switch_ticket_expires_at")]
+    expires_at: Option<OffsetDateTime>,
+    #[sqlx(rename = "switch_ticket_used_at")]
+    used_at: Option<OffsetDateTime>,
+    #[sqlx(rename = "switch_subject")]
+    subject: Option<String>,
+}
+
+async fn switch_row(d: &IsolatedDatabase, challenge: &str) -> SwitchRow {
     sqlx::query_as(
-        "SELECT switch_ticket_digest, switch_ticket_used_at IS NOT NULL, switch_subject \
+        "SELECT switch_ticket_digest, switch_ticket_expires_at, switch_ticket_used_at, switch_subject \
            FROM link_consent_challenges WHERE challenge_digest = $1",
     )
     .bind(digest(challenge))
@@ -2098,7 +2108,7 @@ async fn dr_2_a_redemption_during_the_commit_is_busy_and_invalid_after_it() {
         redeem_ticket(&d, "ch-dr2", "t1", "client-a", "subject-a").await,
         SwitchRedeemOutcome::Busy
     );
-    assert!(!switch_row(&d, "ch-dr2").await.1);
+    assert!(switch_row(&d, "ch-dr2").await.used_at.is_none());
     proceed.notify_one();
     let attempt = committed(commit.await.unwrap());
     assert_eq!(
@@ -2109,7 +2119,7 @@ async fn dr_2_a_redemption_during_the_commit_is_busy_and_invalid_after_it() {
         precheck_ticket(&d, "ch-dr2", "t1").await,
         SwitchPrecheck::Invalid
     );
-    assert!(!switch_row(&d, "ch-dr2").await.1);
+    assert!(switch_row(&d, "ch-dr2").await.used_at.is_none());
     match run_commit(&d, &req).await {
         CommitOutcome::Prior(Prior::Resend(again)) => assert_eq!(again.id, attempt.id),
         other => panic!("expected the same committed consent, got {other:?}"),
@@ -2136,7 +2146,7 @@ async fn dr_3_a_reissued_ticket_replaces_the_one_that_passed_the_precheck() {
         redeem_ticket(&d, "ch-dr3", "t1", "client-a", "subject-a").await,
         SwitchRedeemOutcome::Invalid
     );
-    assert!(!switch_row(&d, "ch-dr3").await.1);
+    assert!(switch_row(&d, "ch-dr3").await.used_at.is_none());
     assert_eq!(
         redeem_ticket(&d, "ch-dr3", "t2", "client-a", "subject-a").await,
         SwitchRedeemOutcome::Redeemed
@@ -2159,8 +2169,8 @@ async fn dr_4_an_issue_after_the_redemption_is_refused_and_changes_nothing() {
         }
     );
     assert_eq!(switch_row(&d, "ch-dr4").await, before);
-    assert_eq!(before.0, Some(ticket_digest("t1")));
-    assert!(before.1);
+    assert_eq!(before.digest, Some(ticket_digest("t1")));
+    assert!(before.used_at.is_some());
     assert_eq!(
         redeemed_of(&d, "ch-dr4").await.as_deref(),
         Some("subject-a")
@@ -2177,7 +2187,9 @@ async fn dr_5_an_issue_in_flight_makes_the_commit_and_the_redemption_busy() {
     let c = client("client-a", HOST_A, false);
     let (shown, _) = choice(&d, "subject-a", &c, &p).await.unwrap();
 
-    // A first issue: the commit is busy, then the issue lands and the ticket redeems.
+    // A first issue: the commit is busy, then the issue lands and the same commit goes through
+    // (a committed challenge and a redeemed one are exclusive, so the redemption is checked on
+    // another challenge below).
     let req = request("subject-a", &c, &p, &shown.state, false, "ch-dr5a", "s1");
     let (reached, proceed) =
         super::super::super::link_consent::stop::arm(&digest("ch-dr5a"), "switch_issue_locked");
@@ -2189,10 +2201,10 @@ async fn dr_5_an_issue_in_flight_makes_the_commit_and_the_redemption_busy() {
     assert!(matches!(run_commit(&d, &req).await, CommitOutcome::Busy));
     proceed.notify_one();
     assert_eq!(issuing.await.unwrap(), SwitchIssueOutcome::Issued);
-    assert_eq!(
-        redeem_ticket(&d, "ch-dr5a", "t1", "client-a", "subject-a").await,
-        SwitchRedeemOutcome::Redeemed
-    );
+    assert_eq!(attempts_of(&d, &["ch-dr5a"]).await, 0);
+    committed(run_commit(&d, &req).await);
+    assert_eq!(attempts_of(&d, &["ch-dr5a"]).await, 1);
+    assert!(!links(&d, &p).await.is_empty());
 
     // A re-issue: the redemption of the old ticket is busy and, after the re-issue, invalid.
     issue_ticket(&d, "ch-dr5b", "t1", "subject-a", &c).await;
@@ -2280,7 +2292,7 @@ async fn dr_7_a_late_get_record_leaves_the_switch_columns_alone() {
             .unwrap();
         t.commit().await.unwrap();
         assert_eq!(switch_row(&d, &challenge).await, before);
-        assert_eq!(before.1, redeem);
+        assert_eq!(before.used_at.is_some(), redeem);
     }
 }
 
@@ -2307,7 +2319,7 @@ async fn dr_8_an_expired_ticket_is_not_redeemed() {
         redeem_ticket(&d, "ch-dr8", "t1", "client-a", "subject-a").await,
         SwitchRedeemOutcome::Invalid
     );
-    assert!(!switch_row(&d, "ch-dr8").await.1);
+    assert!(switch_row(&d, "ch-dr8").await.used_at.is_none());
     assert_eq!(
         issue_ticket(&d, "ch-dr8", "t2", "subject-a", &c).await,
         SwitchIssueOutcome::Issued
@@ -2347,7 +2359,7 @@ async fn a_committed_challenge_cannot_be_issued_and_a_foreign_redemption_consume
         redeem_ticket(&d, "ch-fo", "t1", "client-a", "subject-other").await,
         SwitchRedeemOutcome::Invalid
     );
-    assert!(!switch_row(&d, "ch-fo").await.1);
+    assert!(switch_row(&d, "ch-fo").await.used_at.is_none());
 }
 
 async fn record_unavailable(d: &IsolatedDatabase, req: &CommitRequest) {
@@ -2447,7 +2459,7 @@ async fn dr_10_a_refusal_in_flight_makes_the_redemption_busy_and_keeps_its_answe
         redeem_ticket(&d, "ch-dr10", "t1", "client-a", "subject-a").await,
         SwitchRedeemOutcome::Busy
     );
-    assert!(!switch_row(&d, "ch-dr10").await.1);
+    assert!(switch_row(&d, "ch-dr10").await.used_at.is_none());
     proceed.notify_one();
     assert_eq!(
         rejected(commit.await.unwrap()).kind,

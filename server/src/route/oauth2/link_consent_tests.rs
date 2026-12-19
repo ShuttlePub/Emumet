@@ -1584,8 +1584,19 @@ async fn only_a_request_unauthorized_401_of_the_accept_is_restart_required() {
 const TICKET_PATH: &str = "/oauth2/consent/link/switch/ticket";
 const REDEEM_PATH: &str = "/oauth2/consent/link/switch/redeem";
 
-/// (ticket digest, redeemed, switch subject) of the challenge's record.
-type SwitchRow = (Option<String>, bool, Option<String>);
+/// The switch columns of the challenge's record, with the timestamps themselves, so that
+/// "unchanged" also means the expiry and the use time did not move.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+struct SwitchRow {
+    #[sqlx(rename = "switch_ticket_digest")]
+    digest: Option<String>,
+    #[sqlx(rename = "switch_ticket_expires_at")]
+    expires_at: Option<time::OffsetDateTime>,
+    #[sqlx(rename = "switch_ticket_used_at")]
+    used_at: Option<time::OffsetDateTime>,
+    #[sqlx(rename = "switch_subject")]
+    subject: Option<String>,
+}
 
 fn outcome(response: &(StatusCode, Value)) -> (StatusCode, Option<&str>) {
     (response.0, response.1["code"].as_str())
@@ -1629,7 +1640,7 @@ impl Scene {
 
     async fn row(&self, challenge: &str) -> Option<SwitchRow> {
         sqlx::query_as(
-            "SELECT switch_ticket_digest, switch_ticket_used_at IS NOT NULL, switch_subject \
+            "SELECT switch_ticket_digest, switch_ticket_expires_at, switch_ticket_used_at, switch_subject \
                FROM link_consent_challenges \
               WHERE challenge_digest = encode(sha256(convert_to($1, 'UTF8')), 'hex')",
         )
@@ -1640,7 +1651,9 @@ impl Scene {
     }
 
     async fn redeemed(&self, challenge: &str) -> bool {
-        self.row(challenge).await.is_some_and(|row| row.1)
+        self.row(challenge)
+            .await
+            .is_some_and(|row| row.used_at.is_some())
     }
 
     async fn digest_of(&self, text: &str) -> String {
@@ -1653,6 +1666,31 @@ impl Scene {
 
     async fn hydra_gets(&self) -> usize {
         self.calls("GET", "/requests/consent").await.len()
+    }
+
+    async fn hydra_gets_of(&self, challenge: &str) -> usize {
+        self.calls("GET", "/requests/consent")
+            .await
+            .iter()
+            .filter(|r| {
+                r.url
+                    .query_pairs()
+                    .any(|(k, v)| k == "consent_challenge" && v == challenge)
+            })
+            .count()
+    }
+
+    /// Waits until Hydra has received one more consent-request GET of the challenge than `seen`
+    /// (the one its mock holds back), so that the next request is ordered after it without a fixed
+    /// delay.
+    async fn hydra_get_arrived(&self, challenge: &str, seen: usize) {
+        for _ in 0..500 {
+            if self.hydra_gets_of(challenge).await > seen {
+                return;
+            }
+            sleep(10).await;
+        }
+        panic!("Hydra never received the consent request GET of {challenge}");
     }
 
     /// Nothing but a switch ticket was written for any challenge.
@@ -1747,9 +1785,14 @@ async fn t9_the_ticket_is_stored_as_a_digest_and_a_reissue_replaces_it() {
     assert!(first
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
-    let (digest, used, subject) = s.row("ch-t9").await.unwrap();
+    let SwitchRow {
+        digest,
+        used_at,
+        subject,
+        ..
+    } = s.row("ch-t9").await.unwrap();
     assert_eq!(digest.as_deref(), Some(s.digest_of(&first).await.as_str()));
-    assert!(!used);
+    assert!(used_at.is_none());
     assert_eq!(subject.as_deref(), Some(s.me.subject.as_str()));
     let left: f64 = sqlx::query_scalar(
         "SELECT extract(epoch FROM (switch_ticket_expires_at - clock_timestamp()))::float8 \
@@ -1775,7 +1818,7 @@ async fn t9_the_ticket_is_stored_as_a_digest_and_a_reissue_replaces_it() {
     assert!(!s.redeemed("ch-t9").await);
     let (status, body) = s.redeem("ch-t9", &second, Some(&b.cookie())).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(s.row("ch-t9").await.unwrap().2, subject);
+    assert_eq!(s.row("ch-t9").await.unwrap().subject, subject);
 }
 
 #[test_with::env(DATABASE_URL)]
@@ -1819,7 +1862,7 @@ async fn t2_a_committed_challenge_cannot_be_switched() {
     );
     assert_eq!(s.hydra_writes().await, writes);
     assert!(
-        s.row("ch-t2").await.is_some_and(|row| row.0.is_none()),
+        s.row("ch-t2").await.is_some_and(|row| row.digest.is_none()),
         "no ticket"
     );
     assert_eq!(s.audits().await, 1, "only the consent itself");
@@ -1832,7 +1875,7 @@ async fn t3_a_redeemed_challenge_is_terminal_for_the_issue() {
     let b = s.actor().await;
     s.switched("ch-t3", &b).await;
     let before = s.row("ch-t3").await.unwrap();
-    assert!(before.1);
+    assert!(before.used_at.is_some());
     let response = s.ticket("ch-t3", Some(&s.me.cookie())).await;
     assert_eq!(
         outcome(&response),
@@ -1847,7 +1890,7 @@ async fn t3_a_redeemed_challenge_is_terminal_for_the_issue() {
     assert_eq!(
         s.row("ch-t3").await.unwrap(),
         before,
-        "digest, used and subject are unchanged"
+        "digest, expiry, use time and subject are unchanged"
     );
     s.nothing_committed().await;
 }
@@ -1871,7 +1914,7 @@ async fn t4_hydra_failures_issue_nothing() {
         assert_eq!(status, expected, "{body}");
     }
     assert!(
-        s.row("ch-t4").await.is_some_and(|row| row.0.is_none()),
+        s.row("ch-t4").await.is_some_and(|row| row.digest.is_none()),
         "no ticket"
     );
     s.nothing_committed().await;
@@ -2003,9 +2046,10 @@ async fn t8_a_commit_or_a_redemption_after_the_prechecks_is_answered_from_the_lo
         Some(1),
     )
     .await;
+    let seen = s.hydra_gets_of("ch-t8-redeemed").await;
     let (a_cookie, b_cookie) = (s.me.cookie(), b.cookie());
     let (issued, redeemed) = tokio::join!(s.ticket("ch-t8-redeemed", Some(&a_cookie)), async {
-        sleep(250).await;
+        s.hydra_get_arrived("ch-t8-redeemed", seen).await;
         s.redeem("ch-t8-redeemed", &ticket, Some(&b_cookie)).await
     });
     assert_eq!(redeemed.0, StatusCode::OK, "{}", redeemed.1);
@@ -2014,7 +2058,11 @@ async fn t8_a_commit_or_a_redemption_after_the_prechecks_is_answered_from_the_lo
         (StatusCode::GONE, Some("consent_expired"))
     );
     let after = s.row("ch-t8-redeemed").await.unwrap();
-    assert_eq!((after.0, after.2), (before.0, before.2));
+    assert_eq!(
+        (after.digest, after.expires_at, after.subject),
+        (before.digest, before.expires_at, before.subject)
+    );
+    assert!(before.used_at.is_none() && after.used_at.is_some());
 
     // A commit lands while the issue waits for Hydra: 422 and no ticket.
     let s = Scene::new().await;
@@ -2025,9 +2073,10 @@ async fn t8_a_commit_or_a_redemption_after_the_prechecks_is_answered_from_the_lo
         Some(1),
     )
     .await;
+    let seen = s.hydra_gets_of("ch-t8-committed").await;
     let a_cookie = s.me.cookie();
     let (issued, ()) = tokio::join!(s.ticket("ch-t8-committed", Some(&a_cookie)), async {
-        sleep(300).await;
+        s.hydra_get_arrived("ch-t8-committed", seen).await;
         s.consent("ch-t8-committed", &A, true).await;
     });
     assert_eq!(
@@ -2037,7 +2086,7 @@ async fn t8_a_commit_or_a_redemption_after_the_prechecks_is_answered_from_the_lo
     assert!(s
         .row("ch-t8-committed")
         .await
-        .is_some_and(|row| row.0.is_none()));
+        .is_some_and(|row| row.digest.is_none()));
     assert_eq!(s.audits().await, 1, "only the consent itself");
 }
 
@@ -2364,9 +2413,10 @@ async fn x8_a_reissue_after_the_precheck_makes_the_old_ticket_invalid() {
         Some(1),
     )
     .await;
+    let seen = s.hydra_gets_of("ch-x8").await;
     let b_cookie = b.cookie();
     let (redeemed, second) = tokio::join!(s.redeem("ch-x8", &first, Some(&b_cookie)), async {
-        sleep(250).await;
+        s.hydra_get_arrived("ch-x8", seen).await;
         s.issue("ch-x8").await
     });
     assert_eq!(
@@ -2496,6 +2546,9 @@ async fn r1_a_refusal_recorded_before_the_redemption_keeps_its_answer() {
         };
         let first = s.post(post.clone(), Some(&s.me.cookie())).await;
         assert_eq!(outcome(&first), (status, Some(code)), "{recorded}");
+        let links = s.count("SELECT count(*) FROM profile_links").await;
+        let puts = s.accept_puts().await;
+        let writes = s.hydra_writes().await;
 
         let ticket = s.issue(&challenge).await;
         let (redeemed, body) = s.redeem(&challenge, &ticket, Some(&b.cookie())).await;
@@ -2537,6 +2590,21 @@ async fn r1_a_refusal_recorded_before_the_redemption_keeps_its_answer() {
                 .await,
             0
         );
+        assert_eq!(
+            s.count("SELECT count(*) FROM profile_links").await,
+            links,
+            "{recorded}: no link is written by the redemption or the re-sends"
+        );
+        assert_eq!(
+            s.accept_puts().await,
+            puts,
+            "{recorded}: no accept PUT by the redemption or the re-sends"
+        );
+        assert_eq!(
+            s.hydra_writes().await,
+            writes,
+            "{recorded}: nothing is sent to Hydra"
+        );
         let other_consents = match recorded {
             "collection_moved" => 2,
             "selection_stale" => 1,
@@ -2548,6 +2616,78 @@ async fn r1_a_refusal_recorded_before_the_redemption_keeps_its_answer() {
             "{recorded}: only the preparing consents"
         );
     }
+}
+
+/// DR-2 (route): the consent was committed first, so B's redemption of the ticket issued for the
+/// same challenge is refused (X2) without consuming it, and A can still resume the committed
+/// consent with its `resume_token`, which changes nothing that was committed.
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn dr_2_a_commit_that_came_first_refuses_the_redemption_and_keeps_the_resume() {
+    let s = Scene::new().await;
+    let b = s.actor().await;
+    s.request("ch-dr2", &A).await;
+    s.accepts("ch-dr2").await;
+    let screen = s.screen("ch-dr2").await;
+    let ticket = s.issue("ch-dr2").await;
+    let before_row = s.row("ch-dr2").await.unwrap();
+    let (status, body) = s
+        .post(
+            s.mine(&screen, "ch-dr2", "submission-dr2-0001", true),
+            Some(&s.me.cookie()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let link = s.link("client-a").await;
+    let attempts = s
+        .count("SELECT count(*) FROM link_consent_attempts WHERE client_id = 'client-a'")
+        .await;
+    assert_eq!(attempts, 1);
+    let puts = s.accept_puts().await;
+    assert_eq!(puts, 1);
+
+    let redeemed = s.redeem("ch-dr2", &ticket, Some(&b.cookie())).await;
+    assert_eq!(
+        outcome(&redeemed),
+        (StatusCode::CONFLICT, Some("switch_ticket_invalid"))
+    );
+    assert_eq!(
+        s.row("ch-dr2").await.unwrap(),
+        before_row,
+        "nothing consumed"
+    );
+
+    let (status, body) = s
+        .post(
+            s.mine(&screen, "ch-dr2", "submission-dr2-0002", false),
+            Some(&s.me.cookie()),
+        )
+        .await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (StatusCode::CONFLICT, Some("consent_committed"))
+    );
+    let token = body["resume_token"].as_str().unwrap().to_owned();
+    let (status, done) = s
+        .post(
+            json!({"consent_challenge": "ch-dr2", "resume_token": token}),
+            Some(&s.me.cookie()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["mode"], "new");
+    assert_eq!(
+        s.link("client-a").await,
+        link,
+        "the committed content is unchanged"
+    );
+    assert_eq!(
+        s.count("SELECT count(*) FROM link_consent_attempts WHERE client_id = 'client-a'")
+            .await,
+        attempts
+    );
+    assert_eq!(s.audits().await, 1);
+    assert_eq!(s.row("ch-dr2").await.unwrap(), before_row);
 }
 
 /// DR-1 (route): a selection that passed the look-up before the redemption is turned away at the
@@ -2569,9 +2709,10 @@ async fn dr_1_a_selection_that_passed_the_lookup_before_the_redemption_is_gone_a
         Some(1),
     )
     .await;
+    let seen = s.hydra_gets_of("ch-dr1").await;
     let (a_cookie, b_cookie) = (s.me.cookie(), b.cookie());
     let (selected, redeemed) = tokio::join!(s.post(post, Some(&a_cookie)), async {
-        sleep(300).await;
+        s.hydra_get_arrived("ch-dr1", seen).await;
         s.redeem("ch-dr1", &ticket, Some(&b_cookie)).await
     });
     assert_eq!(redeemed.0, StatusCode::OK, "{}", redeemed.1);
