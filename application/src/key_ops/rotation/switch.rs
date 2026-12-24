@@ -31,6 +31,9 @@ pub enum SwitchKind {
     PublishInstance,
     /// SI: the instance's new key signs (normal after PUB, immediate from prepared).
     SwitchInstance,
+    /// Rebuild of a marked key (E1-P RB2): the new key signs at once, the old one is revoked, no
+    /// Update is sent.
+    Rebuild,
 }
 
 /// An Update activity a switch asks for (E1-R UP1): body, key it is fixed to, and destinations.
@@ -51,6 +54,7 @@ pub struct PlannedUpdate {
 #[derive(Debug, Clone)]
 pub struct UnitPlan {
     pub unit_id: i64,
+    pub batch_id: i64,
     pub owner: KeyOwner,
     /// The outcome when the unit ended in this switch.
     pub ended: Option<UnitOutcome>,
@@ -104,7 +108,10 @@ pub async fn switch_keys<D: KeyRotating>(
     }
     // The Profile row and the relationship lock come after (4) and before (5).
     let mut present: HashMap<KeyOwner, bool> = HashMap::new();
-    if matches!(kind, SwitchKind::Lock | SwitchKind::SwitchNow) {
+    if matches!(
+        kind,
+        SwitchKind::Lock | SwitchKind::SwitchNow | SwitchKind::Rebuild
+    ) {
         let profiles: Vec<ProfileId> = owners
             .iter()
             .filter_map(|owner| match owner {
@@ -157,11 +164,49 @@ pub async fn switch_keys<D: KeyRotating>(
             .await?,
         );
     }
+    finish_batches(deps, conn, &plans, now).await?;
     Ok(SwitchPlan {
         now,
         too_early: false,
         units: plans,
     })
+}
+
+/// A batch ends in the transaction in which its last unit ended (E1-R BK1); a batch that still has
+/// a unit in flight stays as it is.
+async fn finish_batches<D: KeyRotating>(
+    deps: &D,
+    conn: &mut Conn<D>,
+    plans: &[UnitPlan],
+    now: OffsetDateTime,
+) -> error_stack::Result<(), KernelError> {
+    let repository = deps.key_ops_repository();
+    let mut batches: Vec<i64> = plans.iter().map(|plan| plan.batch_id).collect();
+    batches.sort_unstable();
+    batches.dedup();
+    for batch_id in batches {
+        let switched = plans
+            .iter()
+            .any(|plan| plan.batch_id == batch_id && plan.ended == Some(UnitOutcome::Switched));
+        let all_ended = repository
+            .batch_units(conn, batch_id)
+            .await?
+            .iter()
+            .all(|unit| unit.stage == UnitStage::Ended);
+        repository
+            .update_batch(
+                conn,
+                batch_id,
+                &BatchUpdate {
+                    stage: all_ended.then_some(BatchStage::Finished),
+                    finished_at: all_ended.then_some(now),
+                    switched_at: switched.then_some(now),
+                    ..Default::default()
+                },
+            )
+            .await?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -190,6 +235,7 @@ async fn switch_unit<D: KeyRotating>(
 
     let ended = |outcome: UnitOutcome, bumped: bool| UnitPlan {
         unit_id: unit.id,
+        batch_id: unit.batch_id,
         owner: unit.owner.clone(),
         ended: Some(outcome),
         gen_bumped: bumped,
@@ -229,11 +275,17 @@ async fn switch_unit<D: KeyRotating>(
         return Ok(ended(UnitOutcome::SkippedMarked, false));
     }
 
-    // SW3 rows 3 and 4: a Profile without a row, or one that is not published, switches at once.
-    if matches!(kind, SwitchKind::Lock | SwitchKind::SwitchNow) {
+    // SW3 rows 3 and 4: a Profile without a row, or one that is not published, switches at once
+    // (a rebuild only checks for the row: it never sends an Update).
+    if matches!(
+        kind,
+        SwitchKind::Lock | SwitchKind::SwitchNow | SwitchKind::Rebuild
+    ) {
         if let KeyOwner::Profile(profile) = &unit.owner {
             let outcome = if !profile_exists {
                 Some(UnitOutcome::NoActor)
+            } else if kind == SwitchKind::Rebuild {
+                None
             } else {
                 let has_username = deps
                     .profile_query()
@@ -244,7 +296,7 @@ async fn switch_unit<D: KeyRotating>(
                     .then_some(UnitOutcome::Restricted)
             };
             if let Some(outcome) = outcome {
-                let revoke_old = kind == SwitchKind::SwitchNow;
+                let revoke_old = matches!(kind, SwitchKind::SwitchNow | SwitchKind::Rebuild);
                 swap_keys(deps, conn, old, new, now, revoke_old, config).await?;
                 repository.bump_owner_gen(conn, &unit.owner).await?;
                 let revoke_after = (!revoke_old).then(|| now + config.revoke_after);
@@ -295,6 +347,7 @@ async fn switch_unit<D: KeyRotating>(
                 .await?;
             Ok(UnitPlan {
                 unit_id: unit.id,
+                batch_id: unit.batch_id,
                 owner: unit.owner.clone(),
                 ended: None,
                 gen_bumped: true,
@@ -339,11 +392,18 @@ async fn switch_unit<D: KeyRotating>(
             finish_unit(deps, conn, unit, UnitOutcome::Switched, now, None).await?;
             Ok(UnitPlan {
                 unit_id: unit.id,
+                batch_id: unit.batch_id,
                 owner: unit.owner.clone(),
                 ended: Some(UnitOutcome::Switched),
                 gen_bumped: true,
                 update,
             })
+        }
+        SwitchKind::Rebuild => {
+            swap_keys(deps, conn, old, new, now, true, config).await?;
+            repository.bump_owner_gen(conn, &unit.owner).await?;
+            finish_unit(deps, conn, unit, UnitOutcome::Switched, now, None).await?;
+            Ok(ended(UnitOutcome::Switched, true))
         }
         SwitchKind::PublishInstance => {
             if !repository
@@ -378,6 +438,7 @@ async fn switch_unit<D: KeyRotating>(
                 .await?;
             Ok(UnitPlan {
                 unit_id: unit.id,
+                batch_id: unit.batch_id,
                 owner: unit.owner.clone(),
                 ended: None,
                 gen_bumped: false,
@@ -450,7 +511,7 @@ async fn discard_new_key<D: KeyRotating>(
     Ok(())
 }
 
-/// Ends a unit and releases its reservation; the batch ends with it (a rotation is one unit).
+/// Ends a unit and releases its reservation. The batch ends with its last unit (`finish_batches`).
 async fn finish_unit<D: KeyRotating>(
     deps: &D,
     conn: &mut Conn<D>,
@@ -475,18 +536,6 @@ async fn finish_unit<D: KeyRotating>(
         )
         .await?;
     repository.release_unit_targets(conn, unit.id, now).await?;
-    repository
-        .update_batch(
-            conn,
-            unit.batch_id,
-            &BatchUpdate {
-                stage: Some(BatchStage::Finished),
-                switched_at: (outcome == UnitOutcome::Switched).then_some(now),
-                finished_at: Some(now),
-                ..Default::default()
-            },
-        )
-        .await?;
     Ok(())
 }
 

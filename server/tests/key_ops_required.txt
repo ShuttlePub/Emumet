@@ -156,3 +156,38 @@ application lib run key_ops::tests::pools::together_and_cancelled_they_never_exc
 
 # MP-1: two server processes on one isolated database (I-3, test-mode build)
 server test:key_ops_multiprocess run+test-mode mp1_a_warm_process_follows_another_process_rotation_lock_and_mark
+
+# S4: the bulk rotation (BK1, CM1, EN1, OUT: T5, T21, T22, T27, T29, X13, X14, X18, X19, Ba) and the rebuild of marked keys (E1-P RB1 to RB4, EP7, T9, T31)
+application lib run key_ops::tests::bulk::t5_fifty_profiles_are_one_batch_and_fifty_one_are_two
+application lib run key_ops::tests::bulk::t5_the_instance_switches_while_the_first_profile_batch_still_waits
+application lib run key_ops::tests::bulk::t5_the_keys_of_a_batch_are_prepared_in_parallel_up_to_the_pool
+application lib run key_ops::tests::bulk::lock_and_switch_agree_on_units_generations_and_updates
+application lib run key_ops::tests::bulk::an_immediate_bulk_rotation_switches_batch_by_batch_and_keeps_delivering
+application lib run key_ops::tests::bulk::x13a_an_emergency_rotation_of_the_instance_is_busy_while_the_bulk_holds_it
+application lib run key_ops::tests::bulk::x13b_a_bulk_rotation_cannot_start_while_the_instance_is_reserved
+application lib run key_ops::tests::bulk::x13c_an_emergency_rotation_that_comes_first_makes_the_bulk_unit_superseded
+application lib run key_ops::tests::bulk::x5_an_emergency_rotation_of_the_instance_starts_once_its_switch_is_done
+application lib run key_ops::tests::bulk::x14_a_unit_released_by_the_bulk_rotation_is_asked_for_by_the_four_rows_of_en1
+application lib run key_ops::tests::bulk::x14_an_emergency_rotation_of_a_released_unit_starts_by_r7
+application lib run key_ops::tests::bulk::x18_a_profile_that_was_released_at_the_lock_signs_with_the_new_key_when_it_is_enabled_again
+application lib run key_ops::tests::bulk::x18_a_profile_that_is_enabled_before_its_lock_is_locked_like_the_others
+application lib run key_ops::tests::bulk::x19_a_profile_that_is_stopped_before_the_lock_switches_at_the_lock
+application lib run key_ops::tests::bulk::x19_a_profile_that_is_stopped_after_the_lock_stays_locked_and_the_switch_follows_the_schedule
+application lib run key_ops::tests::bulk::t27_marks_before_the_start_of_a_batch_skip_the_unit_and_create_nothing
+application lib run key_ops::tests::bulk::t27_a_mark_made_while_the_keys_of_a_batch_are_prepared_skips_the_unit_at_the_lock
+application lib run key_ops::tests::bulk::t27_a_mark_after_the_lock_cuts_the_update_of_that_unit_and_the_switch_stays_on_schedule
+application lib run key_ops::tests::bulk::a_bulk_rotation_without_any_work_ends_in_its_start_transaction
+application lib run key_ops::tests::bulk::only_the_instance_runs_when_there_is_no_profile_key_and_its_wait_is_the_estimate
+application lib run key_ops::tests::bulk::units_that_all_end_at_their_batch_start_finish_the_batches_and_the_operation_there
+application lib run key_ops::tests::bulk::units_that_all_end_in_the_lock_finish_the_operation_in_that_transaction
+application lib run key_ops::tests::bulk::the_screen_values_of_a_bulk_rotation_come_from_preview_and_progress
+application lib run key_ops::tests::bulk::a_bulk_start_with_a_stale_confirmation_is_refused
+application lib run key_ops::tests::bulk::ba_keys_prepared_under_an_older_write_version_are_redone_for_the_whole_batch
+application lib run key_ops::tests::bulk::a_runner_that_took_over_a_bulk_rotation_goes_on_where_it_stopped
+application lib run key_ops::tests::rebuild::marked_keys_are_replaced_in_one_go_without_an_update_or_a_notification
+application lib run key_ops::tests::rebuild::only_a_marked_active_key_that_is_listed_once_can_be_chosen
+application lib run key_ops::tests::rebuild::a_stale_digest_or_a_changed_plan_is_refused_without_a_trace
+application lib run key_ops::tests::rebuild::a_request_that_overlaps_a_reserved_key_is_busy_as_a_whole
+application lib run key_ops::tests::rebuild::a_profile_without_its_row_and_the_instance_are_rebuilt_and_the_row_less_one_is_counted_as_no_actor
+application lib run key_ops::tests::rebuild::fifty_one_keys_make_two_batches_and_a_taken_over_runner_does_not_make_a_second_key
+application lib run key_ops::tests::rebuild::the_list_shows_what_waits_for_a_rebuild_and_who_holds_it

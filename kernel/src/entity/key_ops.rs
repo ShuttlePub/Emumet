@@ -549,6 +549,47 @@ pub struct DeliveryOutcomeRow {
     pub decided_at: OffsetDateTime,
 }
 
+/// The class of a key in the remaining set (E1-0 1.2, E1-P RB3): marked by a failed authentication,
+/// marked because its master key version is lost, or not marked but not yet under the write version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KeyStateClass {
+    Aead,
+    VersionLost,
+    Pending,
+}
+
+impl KeyStateClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Aead => "aead",
+            Self::VersionLost => "version_lost",
+            Self::Pending => "pending",
+        }
+    }
+}
+
+/// What the delivery of the Update activities of an operation (or of one of its batches) came to:
+/// the number of jobs that were created and the decisions made so far as `(outcome, reason, count)`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DeliverySummary {
+    pub total: i64,
+    pub decisions: Vec<(String, String, i64)>,
+}
+
+impl DeliverySummary {
+    pub fn decided(&self) -> i64 {
+        self.decisions.iter().map(|(_, _, count)| count).sum()
+    }
+
+    pub fn count_of(&self, outcome: &str) -> i64 {
+        self.decisions
+            .iter()
+            .filter(|(candidate, _, _)| candidate == outcome)
+            .map(|(_, _, count)| count)
+            .sum()
+    }
+}
+
 /// The delivery counts of a rotation unit (E1-R CT1 to CT3). The parts add up to `total`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DeliveryCounts {

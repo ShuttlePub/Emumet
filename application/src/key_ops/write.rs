@@ -58,6 +58,25 @@ pub async fn ensure_eligible<D: KeyObserving>(
     }
 }
 
+/// Whether this process may write key material now, read inside a transaction: the write version
+/// is set, this process's observation is valid and current (OB7), and it can see the password of
+/// the write version. Nothing is locked or written (an emergency rotation asks this at its start,
+/// E1-0 2.2 R6).
+pub async fn can_write_in<D: KeyObserving>(
+    deps: &D,
+    executor: &mut <<D as DependOnDatabaseConnection>::DatabaseConnection as DatabaseConnection>::Connection,
+) -> error_stack::Result<bool, KernelError> {
+    let runtime = deps.key_runtime();
+    let repository = deps.master_key_repository();
+    let Some(version) = repository.state(executor).await?.write_version else {
+        return Ok(false);
+    };
+    if !repository.is_eligible(executor, runtime.boot_id()).await? {
+        return Ok(false);
+    }
+    Ok(runtime.ring().password_for(version).is_some())
+}
+
 /// The write version and its password, if this process may write now.
 pub async fn write_ticket<D: KeyObserving>(
     deps: &D,

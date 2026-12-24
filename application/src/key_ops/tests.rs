@@ -7,9 +7,11 @@
 //! pay for key generation.
 
 mod actor;
+mod bulk;
 mod decision;
 mod degraded;
 mod pools;
+mod rebuild;
 mod rotation;
 mod selection;
 mod startup;

@@ -8,18 +8,17 @@
 use super::switch::{finish_switch, switch_keys, SwitchKind};
 use super::{Conn, KeyRotating, RotationConfig};
 use crate::key_ops::write::{ensure_eligible, retry_key_write};
-use kernel::activitypub::ActorUrlBuilder;
 use kernel::interfaces::crypto::SigningKeyGenerator;
 use kernel::interfaces::database::{DatabaseConnection, TransactionManager};
-use kernel::interfaces::read_model::ProfileQuery;
 use kernel::interfaces::repository::{
     is_version_unavailable, BatchUpdate, InstanceIdentityRepository, KeyOpsRepository, LockMode,
     MasterKeyRepository, ProfileSigningKeyRepository, UnitUpdate,
 };
 use kernel::prelude::entity::{
     Batch, BatchStage, Completion, DeliveryCounts, InstanceOrigin, InstanceSigningKey,
-    InstanceSigningKeyId, KeyLifecycle, KeyOpaque, KeyOwner, KeyRef, KeyState, KeyTransition,
-    Operation, OperationMode, OperationState, ProfileSigningKey, SigningKeyId, Unit, UnitStage,
+    InstanceSigningKeyId, KeyLifecycle, KeyOwner, KeyRef, KeyState, KeyTransition, Operation,
+    OperationKind, OperationMode, OperationState, ProfileSigningKey, SigningKeyId, Unit,
+    UnitOutcome, UnitStage,
 };
 use kernel::KernelError;
 use time::OffsetDateTime;
@@ -147,37 +146,125 @@ async fn enter<D: KeyRotating>(
     Ok(Ok(operation))
 }
 
+/// The next thing a lane does (E1-R BK1). A lane is one stream of batches: the Profile batches in
+/// order, or the instance's own batch which runs next to them.
 enum Action {
-    Prepare,
-    Switch(SwitchKind, Option<OffsetDateTime>),
-    Settle,
+    /// The batch of a bulk rotation starts (TX1): reservations, `superseded`, `skipped_marked`.
+    StartBatch(i64),
+    /// P for every unit that has no key yet.
+    Prepare(Vec<Unit>),
+    /// L, S, S', PUB, SI or the rebuild switch for these units (one transaction).
+    Switch(SwitchKind, Vec<i64>, Option<OffsetDateTime>),
+    /// J_u of the locked units and J of the batch (CT1, CT2).
+    Settle(i64),
 }
 
-fn choose_action(operation: &Operation, unit: &Unit, batch: &Batch) -> Option<Action> {
-    let profile = matches!(unit.owner, KeyOwner::Profile(_));
-    let normal = operation.mode == OperationMode::Normal;
-    match (unit.stage, profile, normal) {
-        (UnitStage::Pending, _, _) => Some(Action::Prepare),
-        (UnitStage::Prepared, true, true) => Some(Action::Switch(SwitchKind::Lock, None)),
-        (UnitStage::Prepared, true, false) => Some(Action::Switch(SwitchKind::SwitchNow, None)),
-        (UnitStage::Prepared, false, true) => {
-            Some(Action::Switch(SwitchKind::PublishInstance, None))
-        }
-        (UnitStage::Prepared, false, false) => {
-            Some(Action::Switch(SwitchKind::SwitchInstance, None))
-        }
-        (UnitStage::Locked, true, true) => match batch.stage {
-            BatchStage::Settled => Some(Action::Switch(SwitchKind::SwitchLocked, batch.switch_due)),
-            _ => Some(Action::Settle),
-        },
-        (UnitStage::Published, false, true) => {
-            Some(Action::Switch(SwitchKind::SwitchInstance, batch.switch_due))
-        }
-        _ => None,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    Profile,
+    Instance,
+}
+
+fn is_instance_batch(units: &[Unit]) -> bool {
+    units
+        .first()
+        .is_some_and(|unit| matches!(unit.owner, KeyOwner::Instance))
+}
+
+fn choose_action(operation: &Operation, batch: &Batch, units: &[Unit]) -> Option<Action> {
+    let open: Vec<&Unit> = units
+        .iter()
+        .filter(|unit| unit.stage != UnitStage::Ended)
+        .collect();
+    if open.is_empty() {
+        return None;
     }
+    let instance = is_instance_batch(units);
+    let normal = operation.mode == OperationMode::Normal;
+    if operation.kind == OperationKind::Bulk && !instance && batch.stage == BatchStage::Pending {
+        return Some(Action::StartBatch(batch.id));
+    }
+    let pending: Vec<Unit> = open
+        .iter()
+        .filter(|unit| unit.stage == UnitStage::Pending)
+        .map(|unit| (*unit).clone())
+        .collect();
+    if !pending.is_empty() {
+        return Some(Action::Prepare(pending));
+    }
+    let ids = |stage: UnitStage| -> Vec<i64> {
+        open.iter()
+            .filter(|unit| unit.stage == stage)
+            .map(|unit| unit.id)
+            .collect()
+    };
+    let prepared = ids(UnitStage::Prepared);
+    if !prepared.is_empty() {
+        let kind = match (operation.kind, instance, normal) {
+            (OperationKind::Rebuild, _, _) => SwitchKind::Rebuild,
+            (_, false, true) => SwitchKind::Lock,
+            (_, false, false) => SwitchKind::SwitchNow,
+            (_, true, true) => SwitchKind::PublishInstance,
+            (_, true, false) => SwitchKind::SwitchInstance,
+        };
+        return Some(Action::Switch(kind, prepared, None));
+    }
+    let locked = ids(UnitStage::Locked);
+    if !locked.is_empty() {
+        return match batch.stage {
+            BatchStage::Settled => Some(Action::Switch(
+                SwitchKind::SwitchLocked,
+                locked,
+                batch.switch_due,
+            )),
+            _ => Some(Action::Settle(batch.id)),
+        };
+    }
+    let published = ids(UnitStage::Published);
+    if !published.is_empty() {
+        return Some(Action::Switch(
+            SwitchKind::SwitchInstance,
+            published,
+            batch.switch_due,
+        ));
+    }
+    None
 }
 
-/// Runs the operation as far as it can go now.
+/// The batch each lane works on now, with its units: the first Profile batch that has not finished
+/// (the next one starts only when the one before it has finished) and the instance's batch.
+async fn lane_batch<D: KeyRotating>(
+    deps: &D,
+    operation_id: i64,
+    lane: Lane,
+) -> error_stack::Result<Option<(Batch, Vec<Unit>)>, KernelError> {
+    let mut conn = deps.database_connection().connection().await?;
+    let repository = deps.key_ops_repository();
+    let batches = repository.batches(&mut conn, operation_id).await?;
+    let candidate = match lane {
+        Lane::Profile => batches
+            .into_iter()
+            .find(|batch| batch.stage != BatchStage::Finished),
+        Lane::Instance => batches
+            .into_iter()
+            .next_back()
+            .filter(|batch| batch.stage != BatchStage::Finished),
+    };
+    let Some(batch) = candidate else {
+        return Ok(None);
+    };
+    let units = repository.batch_units(&mut conn, batch.id).await?;
+    if is_instance_batch(&units) != (lane == Lane::Instance) {
+        return Ok(None);
+    }
+    Ok(Some((batch, units)))
+}
+
+/// How many passes over the lanes one call makes at most.
+const MAX_PASSES: usize = 4096;
+
+/// Runs the operation as far as it can go now. The Profile lane and the instance lane each take one
+/// step per pass, so the instance part never waits for a Profile batch (and the other way round).
 pub async fn drive_operation<D: KeyRotating>(
     deps: &D,
     operation_id: i64,
@@ -188,38 +275,53 @@ pub async fn drive_operation<D: KeyRotating>(
         Ok(lease) => lease,
         Err(outcome) => return Ok(outcome),
     };
-    for _ in 0..16 {
-        let (operation, batch, unit) = {
-            let mut conn = deps.database_connection().connection().await?;
-            let repository = deps.key_ops_repository();
-            let Some(operation) = repository
-                .find_operation(&mut conn, operation_id, LockMode::None)
-                .await?
-            else {
+    for _ in 0..MAX_PASSES {
+        let mut progressed = false;
+        let mut waiting: Option<Option<OffsetDateTime>> = None;
+        for lane in [Lane::Profile, Lane::Instance] {
+            let operation = {
+                let mut conn = deps.database_connection().connection().await?;
+                deps.key_ops_repository()
+                    .find_operation(&mut conn, operation_id, LockMode::None)
+                    .await?
+            };
+            let Some(operation) = operation else {
                 return Ok(DriveOutcome::Finished);
             };
             if operation.state == OperationState::Completed {
                 return Ok(DriveOutcome::Finished);
             }
-            let batch = repository.batches(&mut conn, operation_id).await?.remove(0);
-            let unit = repository.units(&mut conn, operation_id).await?.remove(0);
-            (operation, batch, unit)
-        };
-        let Some(action) = choose_action(&operation, &unit, &batch) else {
-            return Ok(DriveOutcome::Waiting(None));
-        };
-        let step = match action {
-            Action::Prepare => prepare_step(deps, &lease, &unit, config).await?,
-            Action::Switch(kind, gate) => {
-                switch_step(deps, &lease, unit.id, kind, gate, config).await?
+            let Some((batch, units)) = lane_batch(deps, operation_id, lane).await? else {
+                continue;
+            };
+            let Some(action) = choose_action(&operation, &batch, &units) else {
+                continue;
+            };
+            let step = match action {
+                Action::StartBatch(batch_id) => {
+                    start_batch_step(deps, &lease, batch_id, config).await?
+                }
+                Action::Prepare(units) => prepare_units(deps, &lease, units, config).await?,
+                Action::Switch(kind, ids, gate) => {
+                    switch_step(deps, &lease, &ids, kind, gate, config).await?
+                }
+                Action::Settle(batch_id) => settle_step(deps, &lease, batch_id, config).await?,
+            };
+            match step {
+                Step::Progressed => progressed = true,
+                Step::Waiting(at) => {
+                    waiting = Some(match (waiting, at) {
+                        (None, at) => at,
+                        (Some(None), _) | (Some(_), None) => None,
+                        (Some(Some(first)), Some(second)) => Some(first.min(second)),
+                    });
+                }
+                Step::Lost => return Ok(DriveOutcome::Lost),
+                Step::NotEligible => return Ok(DriveOutcome::NotEligible),
             }
-            Action::Settle => settle_step(deps, &lease, unit.id, config).await?,
-        };
-        match step {
-            Step::Progressed => continue,
-            Step::Waiting(at) => return Ok(DriveOutcome::Waiting(at)),
-            Step::Lost => return Ok(DriveOutcome::Lost),
-            Step::NotEligible => return Ok(DriveOutcome::NotEligible),
+        }
+        if !progressed {
+            return Ok(DriveOutcome::Waiting(waiting.unwrap_or(None)));
         }
     }
     Ok(DriveOutcome::Waiting(None))
@@ -245,6 +347,53 @@ pub async fn drive_runnable<D: KeyRotating>(
         outcomes.push((id, drive_operation(deps, id, worker, config).await?));
     }
     Ok(outcomes)
+}
+
+/// P for the units of a batch: every unit is prepared on its own (EP2), in parallel. The work
+/// itself runs in the key pool, so the pool's capacity is the limit of the parallelism, not the size
+/// of the batch (E1-0 1.6).
+async fn prepare_units<D: KeyRotating>(
+    deps: &D,
+    lease: &Lease,
+    units: Vec<Unit>,
+    config: &RotationConfig,
+) -> error_stack::Result<Step, KernelError> {
+    if let [unit] = units.as_slice() {
+        return prepare_step(deps, lease, unit, config).await;
+    }
+    let mut tasks = tokio::task::JoinSet::new();
+    for unit in units {
+        let (deps, lease, config) = (deps.clone(), lease.clone(), *config);
+        tasks.spawn(async move { prepare_step(&deps, &lease, &unit, &config).await });
+    }
+    let mut result = Step::Progressed;
+    let mut failure = None;
+    while let Some(joined) = tasks.join_next().await {
+        let step = match joined {
+            Ok(Ok(step)) => step,
+            Ok(Err(report)) => {
+                failure.get_or_insert(report);
+                continue;
+            }
+            Err(error) => {
+                failure.get_or_insert(
+                    error_stack::Report::new(KernelError::Internal)
+                        .attach_printable(format!("a prepare task failed: {error}")),
+                );
+                continue;
+            }
+        };
+        result = match (result, step) {
+            (Step::Lost, _) | (_, Step::Lost) => Step::Lost,
+            (Step::NotEligible, _) | (_, Step::NotEligible) => Step::NotEligible,
+            (Step::Waiting(at), _) | (_, Step::Waiting(at)) => Step::Waiting(at),
+            (Step::Progressed, Step::Progressed) => Step::Progressed,
+        };
+    }
+    match failure {
+        Some(report) => Err(report),
+        None => Ok(result),
+    }
 }
 
 /// P: generates the new key outside any transaction (key slot) under the write version and stores
@@ -297,19 +446,14 @@ async fn prepare_step<D: KeyRotating>(
                         let now = deps.key_ops_repository().now(conn).await?;
                         let key = match &unit.owner {
                             KeyOwner::Profile(profile) => {
-                                let projection = deps
-                                    .profile_query()
-                                    .find_by_id(conn, profile)
-                                    .await?
-                                    .ok_or_else(|| {
-                                        error_stack::Report::new(KernelError::NotFound)
-                                            .attach_printable("no such Profile")
-                                    })?;
-                                let key_id_uri = ActorUrlBuilder::for_profile(
-                                    kernel::interfaces::config::DependOnPublicBaseUrl::public_base_url(&deps).as_str(),
-                                    projection.nanoid().as_ref(),
+                                let key_id_uri = super::planned_profile_key_id_uri(
+                                    &deps,
+                                    conn,
+                                    profile,
+                                    &unit.old_key,
+                                    &unit.planned_opaque,
                                 )
-                                .key_id(&KeyOpaque::parse(&unit.planned_opaque)?);
+                                .await?;
                                 let key = ProfileSigningKey::new(
                                     SigningKeyId::default(),
                                     profile.clone(),
@@ -422,33 +566,41 @@ async fn mark_prepared<D: KeyRotating>(
         .await
 }
 
-/// L, S, S', PUB and SI: one control transaction each (SW1).
+/// L, S, S', PUB, SI and the rebuild switch: one control transaction for all the units given (SW1).
+/// A unit that has ended meanwhile is left out.
 async fn switch_step<D: KeyRotating>(
     deps: &D,
     lease: &Lease,
-    unit_id: i64,
+    unit_ids: &[i64],
     kind: SwitchKind,
     gate: Option<OffsetDateTime>,
     config: &RotationConfig,
 ) -> error_stack::Result<Step, KernelError> {
-    let (lease, config, tx_deps) = (lease.clone(), *config, deps.clone());
+    let (lease, config, tx_deps, unit_ids) =
+        (lease.clone(), *config, deps.clone(), unit_ids.to_vec());
     deps.transaction_manager()
         .transaction(move |conn: &mut Conn<D>| {
             let deps = tx_deps;
+            let unit_ids = unit_ids.clone();
             Box::pin(async move {
                 let operation = match enter(&deps, conn, &lease, true, &config).await? {
                     Ok(operation) => operation,
                     Err(step) => return Ok(step),
                 };
                 let repository = deps.key_ops_repository();
-                let Some(unit) = repository.find_unit(conn, unit_id).await? else {
-                    return Ok(Step::Progressed);
-                };
-                if unit.stage == UnitStage::Ended {
+                let mut units = Vec::new();
+                for id in &unit_ids {
+                    if let Some(unit) = repository.find_unit(conn, *id).await? {
+                        if unit.stage != UnitStage::Ended {
+                            units.push(unit);
+                        }
+                    }
+                }
+                if units.is_empty() {
                     return Ok(Step::Progressed);
                 }
                 let plan =
-                    switch_keys(&deps, conn, &operation, &[unit], kind, gate, &config).await?;
+                    switch_keys(&deps, conn, &operation, &units, kind, gate, &config).await?;
                 if plan.too_early {
                     return Ok(Step::Waiting(gate));
                 }
@@ -468,52 +620,184 @@ async fn switch_step<D: KeyRotating>(
         .await
 }
 
-/// CM1: the operation is done in the transaction in which its last unit ended; the notification
-/// (NO1) and the audit row (NO2) are written with it.
-async fn complete_if_done<D: KeyRotating>(
+/// The start of a batch of a bulk rotation (E1-R BK1, 0-2.3), one control transaction: a unit whose
+/// key is not the active key of its owner any more, or whose target is reserved by an operation
+/// that came first, is `superseded`; a marked key is `skipped_marked` (no new key, no reservation);
+/// every other unit takes its reservation. A batch whose units all ended here ends here.
+async fn start_batch_step<D: KeyRotating>(
+    deps: &D,
+    lease: &Lease,
+    batch_id: i64,
+    config: &RotationConfig,
+) -> error_stack::Result<Step, KernelError> {
+    let (lease, config, tx_deps) = (lease.clone(), *config, deps.clone());
+    deps.transaction_manager()
+        .transaction(move |conn: &mut Conn<D>| {
+            let deps = tx_deps;
+            Box::pin(async move {
+                let operation = match enter(&deps, conn, &lease, true, &config).await? {
+                    Ok(operation) => operation,
+                    Err(step) => return Ok(step),
+                };
+                let repository = deps.key_ops_repository();
+                let batches = repository.batches(conn, operation.id).await?;
+                let Some(batch) = batches.into_iter().find(|batch| batch.id == batch_id) else {
+                    return Ok(Step::Progressed);
+                };
+                if batch.stage != BatchStage::Pending {
+                    return Ok(Step::Progressed);
+                }
+                let now = repository.now(conn).await?;
+                let units = repository.batch_units(conn, batch_id).await?;
+                let mut reserved = 0usize;
+                for unit in &units {
+                    if unit.stage == UnitStage::Ended {
+                        continue;
+                    }
+                    let keys = repository
+                        .owner_keys(conn, &unit.owner, LockMode::None)
+                        .await?;
+                    let active = keys.iter().find(|key| {
+                        key.state() == KeyState::Active
+                            && key.scheme == kernel::prelude::entity::DEFAULT_KEY_SCHEME
+                    });
+                    let target = unit.owner.target();
+                    let outcome = match active {
+                        Some(active) if active.key == unit.old_key => {
+                            if repository.target_holder(conn, &target).await?.is_some() {
+                                Some(UnitOutcome::Superseded)
+                            } else if active.is_marked() {
+                                Some(UnitOutcome::SkippedMarked)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => Some(UnitOutcome::Superseded),
+                    };
+                    match outcome {
+                        Some(outcome) => {
+                            repository
+                                .update_unit(
+                                    conn,
+                                    unit.id,
+                                    &UnitUpdate {
+                                        stage: Some(UnitStage::Ended),
+                                        outcome: Some(outcome),
+                                        ended_at: Some(now),
+                                        ..Default::default()
+                                    },
+                                )
+                                .await?;
+                        }
+                        None => {
+                            if !repository
+                                .acquire_target(
+                                    conn,
+                                    operation.id,
+                                    "operation",
+                                    &target,
+                                    Some(unit.id),
+                                    now,
+                                )
+                                .await?
+                            {
+                                return Err(error_stack::Report::new(KernelError::Concurrency)
+                                    .attach_printable(
+                                        "a target was reserved while the control lock was held",
+                                    ));
+                            }
+                            reserved += 1;
+                        }
+                    }
+                }
+                repository
+                    .update_batch(
+                        conn,
+                        batch_id,
+                        &BatchUpdate {
+                            stage: Some(if reserved == 0 {
+                                BatchStage::Finished
+                            } else {
+                                BatchStage::Preparing
+                            }),
+                            finished_at: (reserved == 0).then_some(now),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                repository
+                    .set_operation_stage(conn, operation.id, "preparing", now)
+                    .await?;
+                complete_if_done(&deps, conn, &operation, now).await?;
+                Ok(Step::Progressed)
+            })
+        })
+        .await
+}
+
+/// CM1: the operation is done in the first transaction in which no unit is left (a single rotation
+/// ends with its unit, a bulk one with the last unit of the last batch or of the instance, a bulk
+/// one without work already in its start transaction); NO1 and NO2 are written with it. A rebuild
+/// writes NO2 only: it has no notification of its own (E1-R CM1 names none).
+pub(crate) async fn complete_if_done<D: KeyRotating>(
     deps: &D,
     conn: &mut Conn<D>,
     operation: &Operation,
     now: OffsetDateTime,
 ) -> error_stack::Result<(), KernelError> {
     let repository = deps.key_ops_repository();
-    let units = repository.units(conn, operation.id).await?;
-    if units.is_empty() || units.iter().any(|unit| unit.stage != UnitStage::Ended) {
+    if repository.unfinished_unit_count(conn, operation.id).await? > 0 {
         return Ok(());
     }
-    let mut results = Vec::new();
-    for unit in &units {
-        let old = repository.find_key(conn, &unit.old_key).await?;
-        let new = match &unit.new_key {
-            Some(key) => repository.find_key(conn, key).await?,
-            None => None,
-        };
-        results.push(serde_json::json!({
-            "target": unit.owner.target(),
-            "outcome": unit.outcome.map(|outcome| outcome.as_str()),
-            "old_key": old.map(|key| key.key_id_uri),
-            "new_key": new.map(|key| key.key_id_uri),
-            "switched_at": unit.switched_at,
-            "revoke_after": unit.revoke_after,
-            "counts": unit.counts,
-        }));
-    }
-    let result = serde_json::json!({ "units": results });
+    let result = if operation.kind == OperationKind::Bulk {
+        let outcomes: serde_json::Map<String, serde_json::Value> = repository
+            .unit_outcome_counts(conn, operation.id)
+            .await?
+            .into_iter()
+            .map(|(outcome, count)| (outcome, serde_json::Value::from(count)))
+            .collect();
+        serde_json::json!({ "outcomes": outcomes })
+    } else {
+        let mut results = Vec::new();
+        for unit in &repository.units(conn, operation.id).await? {
+            let old = repository.find_key(conn, &unit.old_key).await?;
+            let new = match &unit.new_key {
+                Some(key) => repository.find_key(conn, key).await?,
+                None => None,
+            };
+            results.push(serde_json::json!({
+                "target": unit.owner.target(),
+                "outcome": unit.outcome.map(|outcome| outcome.as_str()),
+                "old_key": old.map(|key| key.key_id_uri),
+                "new_key": new.map(|key| key.key_id_uri),
+                "switched_at": unit.switched_at,
+                "revoke_after": unit.revoke_after,
+                "counts": unit.counts,
+            }));
+        }
+        serde_json::json!({ "units": results })
+    };
     repository
         .complete_operation(conn, operation.id, Completion::Done, &result, now)
         .await?;
-    deps.master_key_repository()
-        .open_notification(
-            conn,
-            "key_rotation_finished",
-            &operation.id.to_string(),
-            Completion::Done.as_str(),
-        )
-        .await?;
+    if operation.kind != OperationKind::Rebuild {
+        deps.master_key_repository()
+            .open_notification(
+                conn,
+                "key_rotation_finished",
+                &operation.id.to_string(),
+                Completion::Done.as_str(),
+            )
+            .await?;
+    }
     repository
         .record_event(
             conn,
-            "rotation_finished",
+            if operation.kind == OperationKind::Rebuild {
+                "rebuild_finished"
+            } else {
+                "rotation_finished"
+            },
             operation.initiator.as_str(),
             Some(operation.id),
             Completion::Done.as_str(),
@@ -522,13 +806,15 @@ async fn complete_if_done<D: KeyRotating>(
         .await
 }
 
-/// CT1 and CT2 for the unit of a normal Profile rotation: when every Update is decided, or when the
-/// deadline B_u has come and the rest is cut off, the counts are fixed and the switch is scheduled
-/// two minutes after the last decision.
+/// CT1 and CT2 for the locked units of a batch of a normal Profile rotation. J_u: when every Update
+/// of a unit is decided, or when its deadline B_u has come and the rest is cut off, the counts of the
+/// unit are fixed. J: when every locked unit of the batch has its counts, the switch is scheduled two
+/// minutes after the last of them. The owners' rows are taken (3) shared first, in ascending order,
+/// and the clock is read after them (TM3).
 async fn settle_step<D: KeyRotating>(
     deps: &D,
     lease: &Lease,
-    unit_id: i64,
+    batch_id: i64,
     config: &RotationConfig,
 ) -> error_stack::Result<Step, KernelError> {
     let (lease, config, tx_deps) = (lease.clone(), *config, deps.clone());
@@ -541,14 +827,11 @@ async fn settle_step<D: KeyRotating>(
                     Err(step) => return Ok(step),
                 };
                 let repository = deps.key_ops_repository();
-                let Some(unit) = repository.find_unit(conn, unit_id).await? else {
-                    return Ok(Step::Progressed);
-                };
                 let batch = repository
                     .batches(conn, operation.id)
                     .await?
                     .into_iter()
-                    .find(|batch| batch.id == unit.batch_id)
+                    .find(|batch| batch.id == batch_id)
                     .ok_or_else(|| {
                         error_stack::Report::new(KernelError::Internal)
                             .attach_printable("the unit's batch is missing")
@@ -556,70 +839,42 @@ async fn settle_step<D: KeyRotating>(
                 if batch.stage != BatchStage::Locked {
                     return Ok(Step::Progressed);
                 }
+                let mut locked: Vec<Unit> = repository
+                    .batch_units(conn, batch_id)
+                    .await?
+                    .into_iter()
+                    .filter(|unit| unit.stage == UnitStage::Locked)
+                    .collect();
+                locked.sort_by_key(|unit| unit.owner.id());
                 // (3) SH: a mark that is being committed is waited for.
-                repository
-                    .owner_state(conn, &unit.owner, LockMode::Share)
-                    .await?;
+                for unit in &locked {
+                    repository
+                        .owner_state(conn, &unit.owner, LockMode::Share)
+                        .await?;
+                }
                 let now = repository.now(conn).await?;
                 let locked_at = batch.locked_at.unwrap_or(now);
                 let deadline = batch.deadline.unwrap_or(now);
-                let (b_u, reason) = match (&unit.frozen_b_u, &unit.frozen_reason) {
-                    (Some(at), Some(reason)) => (*at, reason.clone()),
-                    _ => {
-                        let marked = repository
-                            .find_key(conn, &unit.old_key)
-                            .await?
-                            .and_then(|key| key.undecryptable)
-                            .map(|(at, _)| at)
-                            .filter(|at| *at >= locked_at && *at < deadline);
-                        match marked {
-                            Some(at) => (at, "key_marked".to_string()),
-                            None => (deadline, "key_rotation_cutoff".to_string()),
-                        }
+                let mut settled_times = Vec::new();
+                let mut open = false;
+                for unit in &locked {
+                    if let Some(at) = unit.settled_at {
+                        settled_times.push(at);
+                        continue;
                     }
-                };
-                let job_counts = repository.unit_job_counts(conn, unit.id).await?;
-                if job_counts.open > 0 {
-                    if now < b_u {
-                        return Ok(Step::Waiting(None));
+                    match settle_unit(conn, &deps, unit, locked_at, deadline, now).await? {
+                        Some(at) => settled_times.push(at),
+                        None => open = true,
                     }
-                    repository
-                        .cancel_unit_jobs(conn, unit.id, &reason, now)
-                        .await?;
                 }
-                let outcomes = repository.unit_outcomes(conn, unit.id).await?;
-                let counts = count_with_deadline(&outcomes, b_u, job_counts.total);
-                let all_before = outcomes.iter().all(|outcome| outcome.decided_at < b_u);
-                let settled_at = if job_counts.total == 0 {
-                    locked_at
-                } else if all_before {
-                    outcomes
-                        .iter()
-                        .map(|outcome| outcome.decided_at)
-                        .max()
-                        .map_or(locked_at, |last| last.max(locked_at))
-                } else {
-                    b_u
-                };
-                repository
-                    .update_unit(
-                        conn,
-                        unit.id,
-                        &UnitUpdate {
-                            frozen_b_u: Some((b_u, reason)),
-                            settled_at: Some(settled_at),
-                            counts: Some(serde_json::to_value(counts).map_err(|error| {
-                                error_stack::Report::new(KernelError::Internal)
-                                    .attach_printable(error.to_string())
-                            })?),
-                            ..Default::default()
-                        },
-                    )
-                    .await?;
+                if open {
+                    return Ok(Step::Waiting(None));
+                }
+                let settled_at = settled_times.into_iter().max().unwrap_or(locked_at);
                 repository
                     .update_batch(
                         conn,
-                        unit.batch_id,
+                        batch_id,
                         &BatchUpdate {
                             stage: Some(BatchStage::Settled),
                             settled_at: Some(settled_at),
@@ -635,6 +890,72 @@ async fn settle_step<D: KeyRotating>(
             })
         })
         .await
+}
+
+/// J_u of one locked unit. `None` when its Updates are not all decided and B_u has not come.
+async fn settle_unit<D: KeyRotating>(
+    conn: &mut Conn<D>,
+    deps: &D,
+    unit: &Unit,
+    locked_at: OffsetDateTime,
+    deadline: OffsetDateTime,
+    now: OffsetDateTime,
+) -> error_stack::Result<Option<OffsetDateTime>, KernelError> {
+    let repository = deps.key_ops_repository();
+    let (b_u, reason) = match (&unit.frozen_b_u, &unit.frozen_reason) {
+        (Some(at), Some(reason)) => (*at, reason.clone()),
+        _ => {
+            let marked = repository
+                .find_key(conn, &unit.old_key)
+                .await?
+                .and_then(|key| key.undecryptable)
+                .map(|(at, _)| at)
+                .filter(|at| *at >= locked_at && *at < deadline);
+            match marked {
+                Some(at) => (at, "key_marked".to_string()),
+                None => (deadline, "key_rotation_cutoff".to_string()),
+            }
+        }
+    };
+    let job_counts = repository.unit_job_counts(conn, unit.id).await?;
+    if job_counts.open > 0 {
+        if now < b_u {
+            return Ok(None);
+        }
+        repository
+            .cancel_unit_jobs(conn, unit.id, &reason, now)
+            .await?;
+    }
+    let outcomes = repository.unit_outcomes(conn, unit.id).await?;
+    let counts = count_with_deadline(&outcomes, b_u, job_counts.total);
+    let all_before = outcomes.iter().all(|outcome| outcome.decided_at < b_u);
+    let settled_at = if job_counts.total == 0 {
+        locked_at
+    } else if all_before {
+        outcomes
+            .iter()
+            .map(|outcome| outcome.decided_at)
+            .max()
+            .map_or(locked_at, |last| last.max(locked_at))
+    } else {
+        b_u
+    };
+    repository
+        .update_unit(
+            conn,
+            unit.id,
+            &UnitUpdate {
+                frozen_b_u: Some((b_u, reason)),
+                settled_at: Some(settled_at),
+                counts: Some(serde_json::to_value(counts).map_err(|error| {
+                    error_stack::Report::new(KernelError::Internal)
+                        .attach_printable(error.to_string())
+                })?),
+                ..Default::default()
+            },
+        )
+        .await?;
+    Ok(Some(settled_at))
 }
 
 /// CT1: the decisions before the deadline are counted as they were; what was decided after it (or

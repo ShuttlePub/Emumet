@@ -8,9 +8,9 @@
 use crate::crypto::EncryptedPrivateKey;
 use crate::database::{Connection, DatabaseConnection, DependOnDatabaseConnection};
 use crate::entity::{
-    Batch, BatchId, BatchStage, CasOutcome, Completion, DeliveryOutcomeRow, KeyOwner, KeyRecord,
-    KeyRef, KeyTransition, MasterKeyVersionId, NewOperation, NewUnit, Operation, OperationId,
-    OwnerState, ProfileId, Unit, UnitId, UnitOutcome, UnitStage,
+    Batch, BatchId, BatchStage, CasOutcome, Completion, DeliveryOutcomeRow, DeliverySummary,
+    KeyOwner, KeyRecord, KeyRef, KeyStateClass, KeyTransition, MasterKeyVersionId, NewOperation,
+    NewUnit, Operation, OperationId, OwnerState, ProfileId, Unit, UnitId, UnitOutcome, UnitStage,
 };
 use crate::KernelError;
 use std::future::Future;
@@ -450,6 +450,71 @@ pub trait KeyOpsRepository: Sync + Send + 'static {
         reason: &str,
         detail: &serde_json::Value,
     ) -> impl Future<Output = error_stack::Result<(), KernelError>> + Send;
+
+    /// Every active key of both tables: the Profile keys in id order (also of Profiles without a
+    /// row), then the instance key. No lock. The one query the snapshot of a bulk rotation and its
+    /// digest are made from (E1-0 5.2).
+    fn active_keys(
+        &self,
+        executor: &mut Self::Connection,
+    ) -> impl Future<Output = error_stack::Result<Vec<KeyRecord>, KernelError>> + Send;
+
+    /// The units of one batch in id order.
+    fn batch_units(
+        &self,
+        executor: &mut Self::Connection,
+        batch_id: BatchId,
+    ) -> impl Future<Output = error_stack::Result<Vec<Unit>, KernelError>> + Send;
+
+    /// How many units of the operation have not ended.
+    fn unfinished_unit_count(
+        &self,
+        executor: &mut Self::Connection,
+        operation_id: OperationId,
+    ) -> impl Future<Output = error_stack::Result<i64, KernelError>> + Send;
+
+    /// The ended units of the operation by outcome.
+    fn unit_outcome_counts(
+        &self,
+        executor: &mut Self::Connection,
+        operation_id: OperationId,
+    ) -> impl Future<Output = error_stack::Result<Vec<(String, i64)>, KernelError>> + Send;
+
+    /// The Update jobs that were created for the operation (or one batch) and what was decided
+    /// about them (E1-R CT3). Read from the decisions each time.
+    fn delivery_summary(
+        &self,
+        executor: &mut Self::Connection,
+        operation_id: OperationId,
+        batch_id: Option<BatchId>,
+    ) -> impl Future<Output = error_stack::Result<DeliverySummary, KernelError>> + Send;
+
+    /// Rows of the remaining set (a ciphertext that is marked or not under `write_version`) of both
+    /// tables, Profile keys first, optionally of one class (E1-P RB3). No lock.
+    fn remaining_keys(
+        &self,
+        executor: &mut Self::Connection,
+        write_version: Option<MasterKeyVersionId>,
+        class: Option<KeyStateClass>,
+        limit: i64,
+        offset: i64,
+    ) -> impl Future<Output = error_stack::Result<Vec<KeyRecord>, KernelError>> + Send;
+
+    /// How many rows of the remaining set are in each class: (aead, version_lost, pending).
+    fn remaining_key_counts(
+        &self,
+        executor: &mut Self::Connection,
+        write_version: Option<MasterKeyVersionId>,
+    ) -> impl Future<Output = error_stack::Result<(i64, i64, i64), KernelError>> + Send;
+
+    /// The unfinished rebuild unit that is replacing `key`, if there is one: (operation, unit,
+    /// planned opaque).
+    fn open_rebuild_unit(
+        &self,
+        executor: &mut Self::Connection,
+        key: &KeyRef,
+    ) -> impl Future<Output = error_stack::Result<Option<(OperationId, UnitId, String)>, KernelError>>
+           + Send;
 
     /// Profile keys of the revoked-after sweeper: retired keys whose `revoke_after` has passed.
     fn keys_due_for_revoke(

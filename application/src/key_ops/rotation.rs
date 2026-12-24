@@ -6,12 +6,14 @@
 //! stages under a lease; every change of keys, locks and generations happens in [`switch`], the one
 //! transaction part that follows the lock order of E1-0 1.5.
 
+pub mod bulk;
+pub mod rebuild;
 pub mod runner;
 pub mod switch;
 pub mod worker;
 
 use super::signing::KeySigning;
-use super::write::write_ticket;
+use super::write::can_write_in;
 use kernel::interfaces::config::DependOnPublicBaseUrl;
 use kernel::interfaces::crypto::DependOnSigningKeyGenerator;
 use kernel::interfaces::database::{
@@ -19,8 +21,8 @@ use kernel::interfaces::database::{
 };
 use kernel::interfaces::read_model::{DependOnProfileQuery, ProfileQuery};
 use kernel::interfaces::repository::{
-    is_not_eligible, is_version_unavailable, DependOnImageRepository,
-    DependOnProfileRelationshipLock, KeyOpsRepository, LockMode, MasterKeyRepository,
+    DependOnImageRepository, DependOnProfileRelationshipLock, KeyOpsRepository, LockMode,
+    MasterKeyRepository,
 };
 use kernel::prelude::entity::{
     Initiator, InstanceSigningKeyId, KeyOpaque, KeyOwner, KeyRecord, KeyRef, KeyState,
@@ -69,6 +71,8 @@ pub struct RotationConfig {
     pub instance_publish_wait: Duration,
     /// How long a runner's lease lasts.
     pub lease: Duration,
+    /// How many Profile keys one batch of a bulk rotation (or a rebuild) holds (E1-0 D148).
+    pub batch_size: usize,
 }
 
 impl Default for RotationConfig {
@@ -79,6 +83,7 @@ impl Default for RotationConfig {
             revoke_after: Duration::hours(24),
             instance_publish_wait: Duration::minutes(15),
             lease: Duration::seconds(30),
+            batch_size: 50,
         }
     }
 }
@@ -258,6 +263,37 @@ pub(crate) async fn planned_key_id_uri<D: KeyRotating>(
     }
 }
 
+/// The `keyId` a new key of a Profile will have. A Profile that has no row any more (its keys
+/// survive it) keeps the actor id of its old key.
+pub(crate) async fn planned_profile_key_id_uri<D: KeyRotating>(
+    deps: &D,
+    conn: &mut Conn<D>,
+    profile: &ProfileId,
+    old_key: &KeyRef,
+    planned_opaque: &str,
+) -> error_stack::Result<String, KernelError> {
+    let opaque = KeyOpaque::parse(planned_opaque)?;
+    if let Some(projection) = deps.profile_query().find_by_id(conn, profile).await? {
+        return Ok(kernel::activitypub::ActorUrlBuilder::for_profile(
+            deps.public_base_url().as_str(),
+            projection.nanoid().as_ref(),
+        )
+        .key_id(&opaque));
+    }
+    let old = deps
+        .key_ops_repository()
+        .find_key(conn, old_key)
+        .await?
+        .ok_or_else(|| {
+            error_stack::Report::new(KernelError::NotFound).attach_printable("no such key")
+        })?;
+    let (actor, _) = old.key_id_uri.rsplit_once('#').ok_or_else(|| {
+        error_stack::Report::new(KernelError::Internal)
+            .attach_printable("the key id has no fragment")
+    })?;
+    Ok(format!("{actor}#key-{opaque}"))
+}
+
 /// What the confirmation screen shows and the digest that the start must still match (E1-0 5.2).
 /// Fails with `Rejected` when the owner has no active key.
 pub async fn preview_rotation<D: KeyRotating>(
@@ -311,16 +347,6 @@ pub async fn start_rotation<D: KeyRotating>(
     request: &StartRequest,
 ) -> error_stack::Result<StartOutcome, KernelError> {
     let class = OperationClass::of(request.rotation.target.kind(), request.rotation.mode);
-    if class == OperationClass::Emergency {
-        // R6: an emergency rotation writes a key at once, so this process must be able to.
-        match write_ticket(deps).await {
-            Ok(_) => {}
-            Err(report) if is_version_unavailable(&report) || is_not_eligible(&report) => {
-                return Ok(StartOutcome::VersionUnavailable)
-            }
-            Err(report) => return Err(report),
-        }
-    }
     let worker = deps.clone();
     let request = request.clone();
     deps.transaction_manager()
@@ -372,6 +398,11 @@ async fn start_in_transaction<D: KeyRotating>(
             ));
         }
     }
+    // R6: an emergency rotation writes a key at once, so this process must be able to (after R3 and
+    // R5, E1-0 2.2).
+    if class == OperationClass::Emergency && !can_write_in(deps, conn).await? {
+        return Ok(StartOutcome::VersionUnavailable);
+    }
     // R7: start.
     let now = repository.now(conn).await?;
     let operation = repository
@@ -388,6 +419,16 @@ async fn start_in_transaction<D: KeyRotating>(
         )
         .await?;
     let batch = repository.insert_batch(conn, operation.id, 1).await?;
+    repository
+        .update_batch(
+            conn,
+            batch.id,
+            &kernel::interfaces::repository::BatchUpdate {
+                stage: Some(kernel::prelude::entity::BatchStage::Preparing),
+                ..Default::default()
+            },
+        )
+        .await?;
     let unit = repository
         .insert_unit(
             conn,
@@ -435,7 +476,7 @@ async fn start_in_transaction<D: KeyRotating>(
     })
 }
 
-async fn busy_info<D: KeyRotating>(
+pub(crate) async fn busy_info<D: KeyRotating>(
     deps: &D,
     conn: &mut Conn<D>,
     owner: &KeyOwner,
@@ -452,11 +493,18 @@ async fn busy_info<D: KeyRotating>(
                 .lease_expires_at
                 .is_none_or(|expires| expires <= now)
     });
+    let unit_batch = repository
+        .units(conn, holder)
+        .await?
+        .into_iter()
+        .find(|unit| unit.owner == *owner)
+        .map(|unit| unit.batch_id);
     let switch_due = repository
         .batches(conn, holder)
         .await?
         .into_iter()
-        .find_map(|batch| batch.switch_due);
+        .find(|batch| Some(batch.id) == unit_batch)
+        .and_then(|batch| batch.switch_due);
     let locked = repository
         .owner_state(conn, owner, LockMode::None)
         .await?
@@ -534,6 +582,8 @@ pub struct RotationResult {
     pub deadline: Option<OffsetDateTime>,
     pub switch_due: Option<OffsetDateTime>,
     pub units: Vec<UnitResult>,
+    /// The progress of a bulk rotation (E1-R OUT C-17, C-35); `None` for the other operations.
+    pub bulk: Option<bulk::BulkProgress>,
 }
 
 /// The progress or the result of an operation (also after it ended). The delivery counts of a unit
@@ -552,10 +602,22 @@ pub async fn rotation_result<D: KeyRotating>(
         return Ok(None);
     };
     let batches = repository.batches(&mut conn, operation_id).await?;
-    let batch = batches.first();
+    let raw_units = repository.units(&mut conn, operation_id).await?;
+    let bulk = if operation.kind == OperationKind::Bulk {
+        Some(bulk::progress(deps, &mut conn, &operation, &batches, &raw_units).await?)
+    } else {
+        None
+    };
+    let batch = match &bulk {
+        Some(progress) => batches
+            .iter()
+            .find(|batch| Some(batch.id) == progress.current_batch_id)
+            .or(batches.first()),
+        None => batches.first(),
+    };
     let mut units = Vec::new();
-    for unit in repository.units(&mut conn, operation_id).await? {
-        units.push(unit_result(deps, &mut conn, &operation, &unit).await?);
+    for unit in &raw_units {
+        units.push(unit_result(deps, &mut conn, &operation, unit).await?);
     }
     Ok(Some(RotationResult {
         id: operation.id,
@@ -568,6 +630,7 @@ pub async fn rotation_result<D: KeyRotating>(
         deadline: batch.and_then(|batch| batch.deadline),
         switch_due: batch.and_then(|batch| batch.switch_due),
         units,
+        bulk,
     }))
 }
 

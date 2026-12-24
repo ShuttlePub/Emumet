@@ -10,10 +10,11 @@ use kernel::interfaces::repository::{
     UnitJobCounts, UnitUpdate,
 };
 use kernel::prelude::entity::{
-    Batch, BatchStage, CasOutcome, Completion, DeliveryOutcomeRow, Initiator, InstanceSigningKeyId,
-    KeyOwner, KeyRecord, KeyRef, KeyTransition, MasterKeyVersionId, NewOperation, NewUnit,
-    Operation, OperationClass, OperationKind, OperationMode, OperationState, OwnerState, ProfileId,
-    SigningKeyId, UndecryptableReason, Unit, UnitOutcome, UnitStage,
+    Batch, BatchStage, CasOutcome, Completion, DeliveryOutcomeRow, DeliverySummary, Initiator,
+    InstanceSigningKeyId, KeyOwner, KeyRecord, KeyRef, KeyStateClass, KeyTransition,
+    MasterKeyVersionId, NewOperation, NewUnit, Operation, OperationClass, OperationKind,
+    OperationMode, OperationState, OwnerState, ProfileId, SigningKeyId, UndecryptableReason, Unit,
+    UnitOutcome, UnitStage,
 };
 use kernel::KernelError;
 use sqlx::PgConnection;
@@ -1346,6 +1347,183 @@ impl KeyOpsRepository for PostgresKeyOpsRepository {
         .await
         .convert_error()?;
         Ok(())
+    }
+
+    async fn active_keys(
+        &self,
+        executor: &mut Self::Connection,
+    ) -> error_stack::Result<Vec<KeyRecord>, KernelError> {
+        let con: &mut PgConnection = executor;
+        let mut out = Vec::new();
+        for select in [profile_select(), instance_select()] {
+            let rows = sqlx::query_as::<_, KeyRow>(&format!(
+                "{select} WHERE activated_at IS NOT NULL AND retired_at IS NULL AND revoked_at IS NULL ORDER BY id"
+            ))
+            .fetch_all(&mut *con)
+            .await
+            .convert_error()?;
+            for row in rows {
+                out.push(KeyRecord::try_from(row)?);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn batch_units(
+        &self,
+        executor: &mut Self::Connection,
+        batch_id: i64,
+    ) -> error_stack::Result<Vec<Unit>, KernelError> {
+        let con: &mut PgConnection = executor;
+        sqlx::query_as::<_, UnitRow>(&format!(
+            "SELECT {UNIT_COLUMNS} FROM key_rotation_units WHERE batch_id = $1 ORDER BY id"
+        ))
+        .bind(batch_id)
+        .fetch_all(con)
+        .await
+        .convert_error()?
+        .into_iter()
+        .map(Unit::try_from)
+        .collect()
+    }
+
+    async fn unfinished_unit_count(
+        &self,
+        executor: &mut Self::Connection,
+        operation_id: i64,
+    ) -> error_stack::Result<i64, KernelError> {
+        let con: &mut PgConnection = executor;
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM key_rotation_units WHERE operation_id = $1 AND stage <> 'ended'",
+        )
+        .bind(operation_id)
+        .fetch_one(con)
+        .await
+        .convert_error()
+    }
+
+    async fn unit_outcome_counts(
+        &self,
+        executor: &mut Self::Connection,
+        operation_id: i64,
+    ) -> error_stack::Result<Vec<(String, i64)>, KernelError> {
+        let con: &mut PgConnection = executor;
+        sqlx::query_as(
+            "SELECT outcome, COUNT(*) FROM key_rotation_units \
+             WHERE operation_id = $1 AND outcome IS NOT NULL GROUP BY outcome ORDER BY outcome",
+        )
+        .bind(operation_id)
+        .fetch_all(con)
+        .await
+        .convert_error()
+    }
+
+    async fn delivery_summary(
+        &self,
+        executor: &mut Self::Connection,
+        operation_id: i64,
+        batch_id: Option<i64>,
+    ) -> error_stack::Result<DeliverySummary, KernelError> {
+        let con: &mut PgConnection = executor;
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM((counts->>'total')::bigint), 0)::bigint FROM key_rotation_units \
+             WHERE operation_id = $1 AND ($2::bigint IS NULL OR batch_id = $2)",
+        )
+        .bind(operation_id)
+        .bind(batch_id)
+        .fetch_one(&mut *con)
+        .await
+        .convert_error()?;
+        let decisions: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT o.outcome, o.reason, COUNT(*) FROM key_delivery_outcomes o \
+             JOIN key_rotation_units u ON u.id = o.unit_id \
+             WHERE u.operation_id = $1 AND ($2::bigint IS NULL OR u.batch_id = $2) \
+             GROUP BY o.outcome, o.reason ORDER BY o.outcome, o.reason",
+        )
+        .bind(operation_id)
+        .bind(batch_id)
+        .fetch_all(con)
+        .await
+        .convert_error()?;
+        Ok(DeliverySummary { total, decisions })
+    }
+
+    async fn remaining_keys(
+        &self,
+        executor: &mut Self::Connection,
+        write_version: Option<MasterKeyVersionId>,
+        class: Option<KeyStateClass>,
+        limit: i64,
+        offset: i64,
+    ) -> error_stack::Result<Vec<KeyRecord>, KernelError> {
+        let con: &mut PgConnection = executor;
+        let class_filter = match class {
+            None => "",
+            Some(KeyStateClass::Aead) => " AND undecryptable_reason = 'aead'",
+            Some(KeyStateClass::VersionLost) => " AND undecryptable_reason = 'version_lost'",
+            Some(KeyStateClass::Pending) => " AND undecryptable_at IS NULL",
+        };
+        let condition = format!(
+            " WHERE encrypted_private_key IS NOT NULL \
+              AND (undecryptable_at IS NOT NULL OR pw_version IS DISTINCT FROM $1){class_filter}"
+        );
+        let rows = sqlx::query_as::<_, KeyRow>(&format!(
+            "SELECT * FROM ({}{condition} UNION ALL {}{condition}) AS k \
+             ORDER BY owner_kind DESC, created_at, id LIMIT $2 OFFSET $3",
+            profile_select(),
+            instance_select()
+        ))
+        .bind(write_version.map(MasterKeyVersionId::get))
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(con)
+        .await
+        .convert_error()?;
+        rows.into_iter().map(KeyRecord::try_from).collect()
+    }
+
+    async fn remaining_key_counts(
+        &self,
+        executor: &mut Self::Connection,
+        write_version: Option<MasterKeyVersionId>,
+    ) -> error_stack::Result<(i64, i64, i64), KernelError> {
+        let con: &mut PgConnection = executor;
+        let condition = "WHERE encrypted_private_key IS NOT NULL \
+              AND (undecryptable_at IS NOT NULL OR pw_version IS DISTINCT FROM $1)";
+        sqlx::query_as(&format!(
+            "SELECT COUNT(*) FILTER (WHERE undecryptable_reason = 'aead'), \
+                    COUNT(*) FILTER (WHERE undecryptable_reason = 'version_lost'), \
+                    COUNT(*) FILTER (WHERE undecryptable_at IS NULL) \
+             FROM (SELECT undecryptable_reason, undecryptable_at FROM profile_signing_keys {condition} \
+                   UNION ALL SELECT undecryptable_reason, undecryptable_at FROM instance_signing_keys {condition}) AS k"
+        ))
+        .bind(write_version.map(MasterKeyVersionId::get))
+        .fetch_one(con)
+        .await
+        .convert_error()
+    }
+
+    async fn open_rebuild_unit(
+        &self,
+        executor: &mut Self::Connection,
+        key: &KeyRef,
+    ) -> error_stack::Result<Option<(i64, i64, String)>, KernelError> {
+        let con: &mut PgConnection = executor;
+        let kind = match key {
+            KeyRef::Profile(_) => "profile",
+            KeyRef::Instance(_) => "instance",
+        };
+        sqlx::query_as(
+            "SELECT u.operation_id, u.id, u.planned_opaque FROM key_rotation_units u \
+             JOIN key_operations o ON o.id = u.operation_id \
+             WHERE o.kind = 'rebuild' AND o.state <> 'completed' AND u.stage <> 'ended' \
+               AND u.owner_kind = $1 AND u.old_key_id = $2 ORDER BY u.id LIMIT 1",
+        )
+        .bind(kind)
+        .bind(key.text())
+        .fetch_optional(con)
+        .await
+        .convert_error()
     }
 
     async fn keys_due_for_revoke(
