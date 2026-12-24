@@ -15,9 +15,9 @@ use crate::key_ops::reencrypt::{
 use crate::key_ops::rotation::rebuild::{
     preview_rebuild, start_rebuild, RebuildItem, StartRebuildRequest,
 };
-use crate::key_ops::rotation::{drive_operation, DriveOutcome, StartOutcome};
+use crate::key_ops::rotation::{drive_operation, DriveOutcome, RotationTarget, StartOutcome};
 use crate::profile_signing_key::EnsureProfileSigningKeysUseCase;
-use kernel::prelude::entity::{Initiator, KeyOwner, KeyRef, ProfileId};
+use kernel::prelude::entity::{Initiator, KeyOwner, KeyRef, OperationMode, ProfileId};
 use zeroize::Zeroizing;
 
 pub(super) const B: &[u8] = b"password-b";
@@ -602,4 +602,58 @@ async fn a_runner_that_stopped_in_the_middle_is_taken_over_without_a_second_conv
             .await,
         1
     );
+}
+
+/// X6: an emergency rotation that comes before the conversion of a Profile takes that Profile out of
+/// the conversion. Its new key is saved under the write version at once and its old key is erased, so
+/// nothing is converted twice and the operation still ends on its own (R7: nothing is reserved yet).
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn x6_an_emergency_rotation_that_comes_first_takes_the_profile_out_of_the_conversion() {
+    let (w, p) = world(3).await;
+    let op = w.start_reencrypt_op(&p, B).await;
+    p.observe().await;
+    let profile = w.profiles[0];
+    let before = w.active_uri(profile).await;
+    let emergency = w
+        .single(
+            &p,
+            RotationTarget::Profile(ProfileId::new(profile)),
+            OperationMode::Immediate,
+        )
+        .await;
+    let StartOutcome::Started {
+        operation_id: emergency_op,
+    } = emergency
+    else {
+        panic!("an emergency rotation is not refused by a re-encryption: {emergency:?}")
+    };
+    assert_eq!(
+        drive_operation(&p, emergency_op, "w2", &w.config)
+            .await
+            .unwrap(),
+        DriveOutcome::Finished
+    );
+    let emergency_key = w.active_uri(profile).await;
+    assert_ne!(emergency_key, before);
+    // The key of the emergency rotation was saved under the write version, never under the old one.
+    assert_eq!(
+        w.env
+            .count(&format!(
+                "SELECT count(*) FROM profile_signing_keys WHERE profile_id = {profile} \
+                   AND encrypted_private_key IS NOT NULL AND pw_version = 1"
+            ))
+            .await,
+        0,
+        "only the old key could still be under version 1, and it was erased by the switch"
+    );
+    w.drive_to_end(&[&p], op).await;
+    assert_eq!(w.rows_under(1).await, 0);
+    assert_eq!(
+        w.active_uri(profile).await,
+        emergency_key,
+        "the conversion did not touch the key of the emergency rotation"
+    );
+    assert_eq!(w.reservations().await, 0);
+    assert_eq!(w.operation_state(op).await, ("completed".to_string(), None));
 }
