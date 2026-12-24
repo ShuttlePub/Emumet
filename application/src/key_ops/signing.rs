@@ -24,8 +24,8 @@ use kernel::interfaces::crypto::{
 };
 use kernel::interfaces::database::{DependOnTransactionManager, TransactionManager};
 use kernel::interfaces::repository::{
-    DependOnInstanceIdentityRepository, DependOnMasterKeyRepository,
-    DependOnProfileSigningKeyRepository, MasterKeyRepository,
+    DependOnInstanceIdentityRepository, DependOnKeyOpsRepository, DependOnMasterKeyRepository,
+    DependOnProfileSigningKeyRepository, KeyOpsRepository, LockMode, MasterKeyRepository,
 };
 use kernel::prelude::entity::{
     InstanceIdentityRepository, InstanceSigningKeyId, MasterKeyVersionId, ProfileId,
@@ -35,6 +35,7 @@ use kernel::KernelError;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
+use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
@@ -74,6 +75,18 @@ pub fn signing_unavailable(reason: SigningUnavailable) -> Report<KernelError> {
     Report::new(context)
         .attach(reason)
         .attach_printable(reason.to_string())
+}
+
+/// When a [`SigningUnavailable::Locked`] owner's keys are expected to be available again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LockedUntil(pub OffsetDateTime);
+
+pub fn locked(retry_after: OffsetDateTime) -> Report<KernelError> {
+    signing_unavailable(SigningUnavailable::Locked).attach(LockedUntil(retry_after))
+}
+
+pub fn locked_until(report: &Report<KernelError>) -> Option<OffsetDateTime> {
+    report.downcast_ref::<LockedUntil>().map(|until| until.0)
 }
 
 /// The reason a report carries, if it is a "cannot sign right now" report.
@@ -286,6 +299,7 @@ impl KeyTarget {
 /// What the choice needs of a stored active key.
 #[derive(Debug, Clone)]
 pub struct KeyView {
+    pub owner: SigningOwner,
     pub target: KeyTarget,
     pub revision: i64,
     pub key_id_uri: String,
@@ -318,6 +332,7 @@ pub trait KeySigning:
     + DependOnKeyEncryptor
     + DependOnProfileSigningKeyRepository
     + DependOnInstanceIdentityRepository
+    + DependOnKeyOpsRepository
 {
 }
 
@@ -332,6 +347,7 @@ impl<T> KeySigning for T where
         + DependOnKeyEncryptor
         + DependOnProfileSigningKeyRepository
         + DependOnInstanceIdentityRepository
+        + DependOnKeyOpsRepository
 {
 }
 
@@ -342,6 +358,32 @@ pub async fn select_from_view<D: KeySigning>(
     deps: &D,
     conn: &mut Conn<D>,
     view: Option<KeyView>,
+) -> error_stack::Result<Selection, KernelError> {
+    select_from_view_with(deps, conn, view, FixedKey::none()).await
+}
+
+/// A job fixed to a key (E1-R SG1, third column): the owner lock is passed only for the Update of
+/// the rotation that holds it, and the cache entry must be the fixed revision.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FixedKey {
+    pub lock_operation: Option<i64>,
+    pub revision: Option<i64>,
+}
+
+impl FixedKey {
+    pub const fn none() -> Self {
+        Self {
+            lock_operation: None,
+            revision: None,
+        }
+    }
+}
+
+pub async fn select_from_view_with<D: KeySigning>(
+    deps: &D,
+    conn: &mut Conn<D>,
+    view: Option<KeyView>,
+    fixed: FixedKey,
 ) -> error_stack::Result<Selection, KernelError> {
     let Some(view) = view else {
         return Err(signing_unavailable(SigningUnavailable::NoActiveKey));
@@ -355,8 +397,21 @@ pub async fn select_from_view<D: KeySigning>(
     {
         return Err(signing_unavailable(SigningUnavailable::Degraded));
     }
+    if let SigningOwner::Profile(profile_id) = &view.owner {
+        if let Some(retry_after) =
+            lock_retry_after(deps, conn, profile_id, fixed.lock_operation).await?
+        {
+            return Err(locked(retry_after));
+        }
+    }
     if view.marked {
         return Err(signing_unavailable(SigningUnavailable::Undecryptable));
+    }
+    if fixed
+        .revision
+        .is_some_and(|revision| revision != view.revision)
+    {
+        return Err(signing_unavailable(SigningUnavailable::NoActiveKey));
     }
     let cache_key = (view.target.cache_id(), view.revision);
     if let Some(material) = runtime.cache().get(&cache_key).await {
@@ -475,6 +530,7 @@ pub async fn select_signing_key<D: KeySigning>(
             .into_iter()
             .find(|key| key.lifecycle.scheme == scheme)
             .map(|key| KeyView {
+                owner: owner.clone(),
                 target: KeyTarget::Profile(key.id().clone()),
                 revision: key.revision,
                 key_id_uri: key.key_id_uri.clone(),
@@ -490,6 +546,7 @@ pub async fn select_signing_key<D: KeySigning>(
             .into_iter()
             .find(|key| key.is_active() && key.lifecycle.scheme == scheme)
             .map(|key| KeyView {
+                owner: SigningOwner::Instance,
                 target: KeyTarget::Instance(key.id().clone()),
                 revision: *key.revision(),
                 key_id_uri: key.key_id_uri.clone(),
@@ -500,6 +557,88 @@ pub async fn select_signing_key<D: KeySigning>(
             }),
     };
     select_from_view(deps, conn, view).await
+}
+
+/// Rule 3: when the Profile's keys are locked by a rotation, when the keys are expected to be
+/// available again (`switch_due` of the locked batch, else the lock deadline plus two minutes). The
+/// lock of `exempt_operation` does not apply (the Update that rotation sends).
+async fn lock_retry_after<D: KeySigning>(
+    deps: &D,
+    conn: &mut Conn<D>,
+    profile_id: &ProfileId,
+    exempt_operation: Option<i64>,
+) -> error_stack::Result<Option<OffsetDateTime>, KernelError> {
+    let repository = deps.key_ops_repository();
+    let owner = kernel::prelude::entity::KeyOwner::Profile(profile_id.clone());
+    let Some(state) = repository.owner_state(conn, &owner, LockMode::None).await? else {
+        return Ok(None);
+    };
+    let Some(operation_id) = state.lock_op_id else {
+        return Ok(None);
+    };
+    if exempt_operation == Some(operation_id) {
+        return Ok(None);
+    }
+    let switch_due = repository
+        .batches(conn, operation_id)
+        .await?
+        .into_iter()
+        .find_map(|batch| batch.switch_due);
+    let fallback = state
+        .lock_deadline
+        .map(|deadline| deadline + time::Duration::minutes(2));
+    Ok(Some(switch_due.or(fallback).unwrap_or_else(|| {
+        OffsetDateTime::now_utc() + time::Duration::minutes(2)
+    })))
+}
+
+/// The key a rotation's Update job is fixed to (E1-R SG1, third column). The lock of the rotation
+/// itself is let through; a key that has no ciphertext any more, or whose revision is not the
+/// fixed one, is `NoActiveKey`.
+pub async fn select_fixed_profile_key<D: KeySigning>(
+    deps: &D,
+    conn: &mut Conn<D>,
+    profile_id: &ProfileId,
+    key_id: &str,
+    revision: i64,
+    lock_operation: i64,
+) -> error_stack::Result<Selection, KernelError> {
+    let id = key_id
+        .parse::<i64>()
+        .map(SigningKeyId::new)
+        .map_err(|_| signing_unavailable(SigningUnavailable::NoActiveKey))?;
+    let found = deps
+        .profile_signing_key_repository()
+        .find_by_id(conn, &id)
+        .await;
+    let key = match found {
+        Ok(key) if key.profile_id() == profile_id && key.encrypted_private_key().is_some() => key,
+        Ok(_) => return Err(signing_unavailable(SigningUnavailable::NoActiveKey)),
+        Err(report) if report.current_context() == &KernelError::NotFound => {
+            return Err(signing_unavailable(SigningUnavailable::NoActiveKey))
+        }
+        Err(report) => return Err(report),
+    };
+    let view = KeyView {
+        owner: SigningOwner::Profile(profile_id.clone()),
+        target: KeyTarget::Profile(key.id().clone()),
+        revision: key.revision,
+        key_id_uri: key.key_id_uri.clone(),
+        algorithm: *key.algorithm(),
+        pw_version: key.lifecycle.pw_version,
+        encrypted: key.encrypted_private_key().clone(),
+        marked: key.lifecycle.is_marked(),
+    };
+    select_from_view_with(
+        deps,
+        conn,
+        Some(view),
+        FixedKey {
+            lock_operation: Some(lock_operation),
+            revision: Some(revision),
+        },
+    )
+    .await
 }
 
 /// The scheme of every key that exists today.

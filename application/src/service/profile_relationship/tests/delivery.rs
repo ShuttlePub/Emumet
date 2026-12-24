@@ -526,13 +526,19 @@ async fn a_missing_signing_key_delays_the_delivery_without_sending_anything() {
 
     let report = env.cycle("w").await;
 
-    assert_eq!((report.attempted, report.retrying), (1, 1));
+    // A Profile with no row in the owner state (it never had a key) is not permitted to send: the job
+    // goes back without counting the attempt (E1-R B5 unclaim); nothing is signed or sent.
+    assert_eq!(
+        (report.attempted, report.retrying, report.deferred),
+        (0, 0, 1)
+    );
     assert!(
         env.inbox_requests().await.is_empty(),
         "an unsigned request is never sent"
     );
     let job = &env.jobs_of(&alice.profile_id).await[0];
-    assert_eq!(job.last_result, Some(DeliveryResultClass::SigningFailed));
+    assert_eq!(job.attempt_count, 0);
+    assert_eq!(job.state, ProfileDeliveryJobState::Pending);
 
     env.create_key(&alice.profile_id, &alice.nanoid).await;
     env.advance_clock(Duration::seconds(61));

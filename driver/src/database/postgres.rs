@@ -14,6 +14,9 @@ mod image;
 mod instance_identity;
 #[cfg(any(test, feature = "test-mode"))]
 pub mod isolated_db;
+mod key_ops;
+#[cfg(test)]
+mod key_ops_tests;
 mod link_consent;
 mod link_management;
 mod master_key;

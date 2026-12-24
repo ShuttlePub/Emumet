@@ -21,6 +21,9 @@ pub struct ProfileDeliveryPolicy {
     pub lease_duration: Duration,
     /// 1 回の配送サイクルで処理する最大件数 (lease は 1 件ずつ取る)。
     pub batch_size: i64,
+    /// 401 を受けたときに、初回の後に再送する回数 (E1-R RT1。既定 3)。総試行の上限 `max_attempts` と
+    /// 先に達した方で終わる。401 以外の失敗は数えない。
+    pub unauthorized_retries: i32,
 }
 
 impl Default for ProfileDeliveryPolicy {
@@ -33,6 +36,7 @@ impl Default for ProfileDeliveryPolicy {
             retry_after_cap: Duration::hours(6),
             lease_duration: Duration::seconds(120),
             batch_size: 10,
+            unauthorized_retries: 3,
         }
     }
 }
@@ -127,8 +131,27 @@ pub fn decide_profile_delivery(
     now: OffsetDateTime,
     policy: &ProfileDeliveryPolicy,
     jitter: f64,
+    unauthorized_count: i32,
 ) -> DeliveryAttemptOutcome {
-    let (classification, result) = classify(observation);
+    let (classification, result) = match observation {
+        ProfileSendObservation::Response { status: 401, .. } => {
+            // RT1: 401 is retried `unauthorized_retries` times after the first; the count is only
+            // advanced by 401, so it does not eat the budget of other failures.
+            if unauthorized_count < policy.unauthorized_retries {
+                (
+                    Classification::Transient,
+                    DeliveryResultClass::HttpUnauthorized,
+                )
+            } else {
+                return DeliveryAttemptOutcome::Failed {
+                    reason: DeliveryFailureReason::RetriesExhausted,
+                    result: DeliveryResultClass::HttpUnauthorized,
+                    http_status: observed_status(observation),
+                };
+            }
+        }
+        _ => classify(observation),
+    };
     let http_status = observed_status(observation);
     match classification {
         Classification::Success => DeliveryAttemptOutcome::Delivered { http_status },
@@ -183,7 +206,7 @@ mod tests {
         let policy = ProfileDeliveryPolicy::default();
         for status in [200, 201, 202, 204] {
             assert_eq!(
-                decide_profile_delivery(&response(status), 1, now(), &policy, 0.5),
+                decide_profile_delivery(&response(status), 1, now(), &policy, 0.5, 0),
                 DeliveryAttemptOutcome::Delivered {
                     http_status: Some(i32::from(status))
                 }
@@ -204,7 +227,7 @@ mod tests {
             ProfileSendObservation::DnsFailed,
             ProfileSendObservation::SigningFailed,
         ] {
-            let outcome = decide_profile_delivery(&observation, 1, now(), &policy, 1.0);
+            let outcome = decide_profile_delivery(&observation, 1, now(), &policy, 1.0, 0);
             let DeliveryAttemptOutcome::Retry {
                 next_attempt_at, ..
             } = outcome
@@ -213,7 +236,7 @@ mod tests {
             };
             assert_eq!(next_attempt_at, now() + Duration::seconds(60));
         }
-        let third = decide_profile_delivery(&response(500), 3, now(), &policy, 1.0);
+        let third = decide_profile_delivery(&response(500), 3, now(), &policy, 1.0, 0);
         assert!(matches!(
             third,
             DeliveryAttemptOutcome::Retry { next_attempt_at, .. }
@@ -249,14 +272,13 @@ mod tests {
         for (observation, result) in [
             (response(301), DeliveryResultClass::HttpRedirect),
             (response(400), DeliveryResultClass::HttpClientError),
-            (response(401), DeliveryResultClass::HttpClientError),
             (response(410), DeliveryResultClass::HttpClientError),
             (
                 ProfileSendObservation::InvalidTarget,
                 DeliveryResultClass::InvalidTarget,
             ),
         ] {
-            let outcome = decide_profile_delivery(&observation, 1, now(), &policy, 0.5);
+            let outcome = decide_profile_delivery(&observation, 1, now(), &policy, 0.5, 0);
             assert!(
                 matches!(
                     outcome,
@@ -278,11 +300,11 @@ mod tests {
             ..ProfileDeliveryPolicy::default()
         };
         assert!(matches!(
-            decide_profile_delivery(&response(503), 2, now(), &policy, 0.5),
+            decide_profile_delivery(&response(503), 2, now(), &policy, 0.5, 0),
             DeliveryAttemptOutcome::Retry { .. }
         ));
         assert!(matches!(
-            decide_profile_delivery(&response(503), 3, now(), &policy, 0.5),
+            decide_profile_delivery(&response(503), 3, now(), &policy, 0.5, 0),
             DeliveryAttemptOutcome::Failed {
                 reason: DeliveryFailureReason::RetriesExhausted,
                 result: DeliveryResultClass::HttpServerError,
@@ -299,7 +321,7 @@ mod tests {
             retry_after: Some(Duration::minutes(30)),
         };
         assert!(matches!(
-            decide_profile_delivery(&honored, 1, now(), &policy, 0.0),
+            decide_profile_delivery(&honored, 1, now(), &policy, 0.0, 0),
             DeliveryAttemptOutcome::Retry { next_attempt_at, .. }
                 if next_attempt_at == now() + Duration::minutes(30)
         ));
@@ -308,7 +330,7 @@ mod tests {
             retry_after: Some(Duration::days(30)),
         };
         assert!(matches!(
-            decide_profile_delivery(&capped, 1, now(), &policy, 0.0),
+            decide_profile_delivery(&capped, 1, now(), &policy, 0.0, 0),
             DeliveryAttemptOutcome::Retry { next_attempt_at, .. }
                 if next_attempt_at == now() + policy.retry_after_cap
         ));
@@ -317,9 +339,93 @@ mod tests {
             retry_after: Some(Duration::days(1)),
         };
         assert!(matches!(
-            decide_profile_delivery(&ignored, 1, now(), &policy, 1.0),
+            decide_profile_delivery(&ignored, 1, now(), &policy, 1.0, 0),
             DeliveryAttemptOutcome::Retry { next_attempt_at, .. }
                 if next_attempt_at == now() + Duration::seconds(60)
         ));
+    }
+}
+
+#[cfg(test)]
+mod unauthorized_tests {
+    use super::*;
+
+    fn now() -> OffsetDateTime {
+        OffsetDateTime::UNIX_EPOCH + Duration::days(20_000)
+    }
+
+    fn status(status: u16) -> ProfileSendObservation {
+        ProfileSendObservation::Response {
+            status,
+            retry_after: None,
+        }
+    }
+
+    #[test]
+    fn a_401_is_retried_the_configured_number_of_times_and_then_fails() {
+        let policy = ProfileDeliveryPolicy::default();
+        assert_eq!(policy.unauthorized_retries, 3);
+        for seen in 0..3 {
+            let outcome =
+                decide_profile_delivery(&status(401), 1 + seen, now(), &policy, 0.5, seen);
+            assert!(
+                matches!(
+                    outcome,
+                    DeliveryAttemptOutcome::Retry {
+                        result: DeliveryResultClass::HttpUnauthorized,
+                        http_status: Some(401),
+                        ..
+                    }
+                ),
+                "after {seen} earlier 401: {outcome:?}"
+            );
+        }
+        assert_eq!(
+            decide_profile_delivery(&status(401), 4, now(), &policy, 0.5, 3),
+            DeliveryAttemptOutcome::Failed {
+                reason: DeliveryFailureReason::RetriesExhausted,
+                result: DeliveryResultClass::HttpUnauthorized,
+                http_status: Some(401),
+            }
+        );
+    }
+
+    #[test]
+    fn the_total_attempt_limit_still_ends_a_401_that_is_within_its_own_count() {
+        let policy = ProfileDeliveryPolicy::default();
+        assert!(matches!(
+            decide_profile_delivery(&status(401), policy.max_attempts, now(), &policy, 0.5, 0),
+            DeliveryAttemptOutcome::Failed {
+                reason: DeliveryFailureReason::RetriesExhausted,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn other_client_errors_and_the_retryable_statuses_are_decided_as_before() {
+        let policy = ProfileDeliveryPolicy::default();
+        for code in [400u16, 403, 404, 410, 422] {
+            assert!(
+                matches!(
+                    decide_profile_delivery(&status(code), 1, now(), &policy, 0.5, 0),
+                    DeliveryAttemptOutcome::Failed {
+                        reason: DeliveryFailureReason::PermanentError,
+                        result: DeliveryResultClass::HttpClientError,
+                        ..
+                    }
+                ),
+                "{code}"
+            );
+        }
+        for code in [408u16, 429, 500, 503] {
+            assert!(
+                matches!(
+                    decide_profile_delivery(&status(code), 1, now(), &policy, 0.5, 3),
+                    DeliveryAttemptOutcome::Retry { .. }
+                ),
+                "{code}"
+            );
+        }
     }
 }

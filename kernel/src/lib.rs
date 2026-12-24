@@ -321,6 +321,13 @@ macro_rules! impl_database_delegation {
             }
         }
 
+        impl $crate::interfaces::repository::DependOnKeyOpsRepository for $impl_type {
+            type KeyOpsRepository = <$db_type as $crate::interfaces::repository::DependOnKeyOpsRepository>::KeyOpsRepository;
+            fn key_ops_repository(&self) -> &Self::KeyOpsRepository {
+                $crate::interfaces::repository::DependOnKeyOpsRepository::key_ops_repository(&self.$field)
+            }
+        }
+
         impl $crate::interfaces::repository::DependOnInstanceIdentityRepository for $impl_type {
             type InstanceIdentityRepository = <$db_type as $crate::interfaces::repository::DependOnInstanceIdentityRepository>::InstanceIdentityRepository;
             fn instance_identity_repository(&self) -> &Self::InstanceIdentityRepository {

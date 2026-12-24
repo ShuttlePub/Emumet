@@ -973,12 +973,14 @@ async fn provisioning_does_not_touch_profile_keys() {
 #[tokio::test]
 async fn migration_applies_to_a_database_that_already_has_the_current_schema() {
     kernel::ensure_generator_initialized();
-    // The three E1 migrations alter `instance_signing_keys`, so they are applied together with it.
+    // The five E1 migrations alter `instance_signing_keys`, so they are applied together with it.
     let iso = IsolatedDatabase::create_without_migrations(&[
         20261122000100,
         20261224000001,
         20261224000002,
         20261224000003,
+        20261224000004,
+        20261224000005,
     ])
     .await;
     let tables_before: i64 = sqlx::query_scalar(

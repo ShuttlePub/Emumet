@@ -202,6 +202,7 @@ pub trait UnlockInstanceSigningKeyUseCase:
             let keys = repository.find_signing_keys(&mut executor).await?;
             let key = select_active_key(&origin, &identity, &keys)?;
             let view = KeyView {
+                owner: crate::key_ops::signing::SigningOwner::Instance,
                 target: KeyTarget::Instance(key.id().clone()),
                 revision: *key.revision(),
                 key_id_uri: key.key_id_uri.clone(),

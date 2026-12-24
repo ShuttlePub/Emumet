@@ -65,9 +65,6 @@ pub enum ProfileDeliveryStep {
     Deferred,
 }
 
-/// 試行に数えずに戻した job が再び due になるまでの時間。
-const KEY_UNAVAILABLE_RETRY_DELAY: time::Duration = time::Duration::seconds(30);
-
 /// 時刻・乱数・停止判定の注入点。
 pub struct ProfileDeliveryEnv<'a> {
     pub clock: &'a (dyn Fn() -> OffsetDateTime + Sync),
@@ -225,44 +222,70 @@ pub trait DeliverProfileActivitiesUseCase:
             signed_headers.insert("date".to_string(), date.clone());
             signed_headers.insert("digest".to_string(), digest.clone());
             signed_headers.insert("content-type".to_string(), ACTIVITY_JSON.to_string());
-            let signature = match self
-                .sign_as_profile(
-                    &claim.sender,
-                    HttpSigningRequest {
-                        method: "POST".to_string(),
-                        url: claim.target_inbox.as_str().to_string(),
-                        headers: signed_headers,
-                        body: Some(body.clone()),
-                    },
-                )
-                .await
+            // The domain block (D8G) is judged under the relationship lock before anything is signed:
+            // a cancelled job is never signed. A block committed after this is seen by the decision
+            // transaction below (G1: the job is no longer in flight under this lease).
+            if self
+                .cancel_if_recipient_domain_blocked(claim, clock())
+                .await?
             {
-                Ok(signature) => signature,
-                Err(error) => {
-                    if matches!(
-                        crate::key_ops::signing::unavailable(&error),
-                        Some(
-                            crate::key_ops::signing::SigningUnavailable::Degraded
-                                | crate::key_ops::signing::SigningUnavailable::VersionUnavailable
-                        )
-                    ) {
-                        tracing::warn!(error = ?error, "profile delivery deferred: signing key unreadable");
-                        let now = clock();
+                return Ok(ProfileDeliveryStep::DomainBlocked);
+            }
+            let request = HttpSigningRequest {
+                method: "POST".to_string(),
+                url: claim.target_inbox.as_str().to_string(),
+                headers: signed_headers,
+                body: Some(body.clone()),
+            };
+            // Sign outside any transaction, then ask for permission (E1-R G1 to G9). A key that is not
+            // the active one by the time the permission is decided is signed with again (G8).
+            let renewed_at = clock();
+            let mut resigns = 0u8;
+            let signature = loop {
+                let (signed, input) = self.sign_for_job(claim, request.clone()).await;
+                match crate::key_ops::decision::decide_send(
+                    self,
+                    claim,
+                    &input,
+                    policy.lease_duration,
+                    resigns < 2,
+                )
+                .await?
+                {
+                    crate::key_ops::decision::Decision::Resign => resigns += 1,
+                    crate::key_ops::decision::Decision::Permit => match signed {
+                        Some(signature) => break signature,
+                        None => {
+                            return Ok(ProfileDeliveryStep::Observed(
+                                ProfileSendObservation::SigningFailed,
+                            ))
+                        }
+                    },
+                    crate::key_ops::decision::Decision::LeaseLost => {
                         let mut connection = self.database_connection().connection().await?;
-                        self.profile_delivery_job_repository()
-                            .defer_uncounted(
-                                &mut connection,
-                                claim,
-                                now,
-                                KEY_UNAVAILABLE_RETRY_DELAY,
-                            )
-                            .await?;
-                        return Ok(ProfileDeliveryStep::Deferred);
+                        let cancelled = self
+                            .profile_delivery_job_repository()
+                            .find_by_id(&mut connection, &claim.id)
+                            .await?
+                            .is_some_and(|job| job.state == ProfileDeliveryJobState::Cancelled);
+                        return Ok(if cancelled {
+                            ProfileDeliveryStep::Cancelled
+                        } else {
+                            ProfileDeliveryStep::LeaseLost
+                        });
                     }
-                    tracing::warn!(error = ?error, "profile delivery signing failed");
-                    return Ok(ProfileDeliveryStep::Observed(
-                        ProfileSendObservation::SigningFailed,
-                    ));
+                    crate::key_ops::decision::Decision::Cancelled(_) => {
+                        return Ok(ProfileDeliveryStep::Cancelled)
+                    }
+                    crate::key_ops::decision::Decision::Unclaimed => {
+                        return Ok(ProfileDeliveryStep::Deferred)
+                    }
+                    crate::key_ops::decision::Decision::SigningFailed => {
+                        tracing::warn!("profile delivery signing failed");
+                        return Ok(ProfileDeliveryStep::Observed(
+                            ProfileSendObservation::SigningFailed,
+                        ));
+                    }
                 }
             };
             let mut headers = vec![
@@ -276,38 +299,6 @@ pub trait DeliverProfileActivitiesUseCase:
                     continue;
                 }
                 headers.push((lower, value.clone()));
-            }
-            // 署名の直後・送信の直前に、domain block (D8G) を関係ロック下で再判定する (ロック規約は
-            // `domain_follow_guard`)。該当すれば送信せずに取り消す。この判定の後に block が
-            // commit されても、直後の `renew_lease` が block 適用側 (D8R) の取消を検出して送信しない。
-            // 送信済みの activity は取り戻せない。
-            if self
-                .cancel_if_recipient_domain_blocked(claim, clock())
-                .await?
-            {
-                return Ok(ProfileDeliveryStep::DomainBlocked);
-            }
-            // 署名までに時間が経っていても、送信の直前に lease を再確認して延長する。取消・期限切れ・
-            // 他 worker による回収があれば送信しない。
-            let renewed_at = clock();
-            let renewed = {
-                let mut connection = self.database_connection().connection().await?;
-                self.profile_delivery_job_repository()
-                    .renew_lease(&mut connection, claim, renewed_at, policy.lease_duration)
-                    .await?
-            };
-            if !renewed {
-                let mut connection = self.database_connection().connection().await?;
-                let cancelled = self
-                    .profile_delivery_job_repository()
-                    .find_by_id(&mut connection, &claim.id)
-                    .await?
-                    .is_some_and(|job| job.state == ProfileDeliveryJobState::Cancelled);
-                return Ok(if cancelled {
-                    ProfileDeliveryStep::Cancelled
-                } else {
-                    ProfileDeliveryStep::LeaseLost
-                });
             }
             // 送信は、更新に使った時刻から決まる絶対期限 (延長後の lease の終わりから安全マージンを引いた
             // 時刻) までに制限する。更新の SQL がロック待ちなどで遅れて期限・マージンを使い切っていたら
@@ -398,6 +389,7 @@ pub trait DeliverProfileActivitiesUseCase:
                     finished_at,
                     policy,
                     (env.jitter)(),
+                    claim.unauthorized_count,
                 );
                 let recorded = {
                     let mut connection = self.database_connection().connection().await?;

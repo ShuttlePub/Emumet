@@ -360,6 +360,85 @@ impl<T> GetProfilePublicKeyUseCase for T where
 /// [`crate::key_ops::signing::SigningUnavailable`] reason (see
 /// [`crate::key_ops::signing::unavailable`]) and the caller decides whether the attempt counts.
 pub trait SignProfileRequestUseCase: KeySigning + DependOnHttpSigner {
+    /// Signs the request of a claimed delivery job (E1-R SG1). An Update fixed to a key signs with that
+    /// key (and the lock of its own rotation lets it through); every other job signs with the active
+    /// key. Never fails: what happened is returned as the input of the decision transaction.
+    fn sign_for_job<'a>(
+        &'a self,
+        claim: &'a kernel::prelude::entity::ClaimedProfileDeliveryJob,
+        request: HttpSigningRequest,
+    ) -> impl Future<
+        Output = (
+            Option<HttpSigningResponse>,
+            crate::key_ops::decision::SigningInput,
+        ),
+    > + Send
+           + 'a {
+        use crate::key_ops::decision::{signing_input_of, SigningInput};
+        async move {
+            let selected = async {
+                let mut executor = self.database_connection().connection().await?;
+                match &claim.key_update {
+                    Some(fixed) => {
+                        crate::key_ops::signing::select_fixed_profile_key(
+                            self,
+                            &mut executor,
+                            &claim.sender,
+                            &fixed.signing_key_id,
+                            fixed.signing_key_revision,
+                            fixed.operation_id,
+                        )
+                        .await
+                    }
+                    None => {
+                        select_signing_key(
+                            self,
+                            &mut executor,
+                            &SigningOwner::Profile(claim.sender.clone()),
+                            SCHEME,
+                        )
+                        .await
+                    }
+                }
+            }
+            .await;
+            let selection = match selected {
+                Ok(selection) => selection,
+                Err(error) => return (None, signing_input_of(&error)),
+            };
+            let key = match &selection.target {
+                crate::key_ops::signing::KeyTarget::Profile(id) => {
+                    kernel::prelude::entity::KeyRef::Profile(id.clone())
+                }
+                crate::key_ops::signing::KeyTarget::Instance(id) => {
+                    kernel::prelude::entity::KeyRef::Instance(id.clone())
+                }
+            };
+            match self
+                .http_signer()
+                .sign(
+                    &request,
+                    selection.material.pem(),
+                    &selection.key_id_uri,
+                    &selection.algorithm,
+                )
+                .await
+            {
+                Ok(signature) => (
+                    Some(signature),
+                    SigningInput::Signed {
+                        key,
+                        revision: selection.revision,
+                    },
+                ),
+                Err(error) => {
+                    tracing::warn!(error = ?error, "signing a delivery request failed");
+                    (None, SigningInput::Internal)
+                }
+            }
+        }
+    }
+
     fn sign_as_profile(
         &self,
         profile_id: &ProfileId,
