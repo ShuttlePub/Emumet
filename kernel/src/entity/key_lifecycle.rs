@@ -144,6 +144,19 @@ impl KeyLifecycle {
         }
     }
 
+    /// A key that is only prepared: written under `pw_version`, not published and not signing.
+    pub fn new_prepared(pw_version: MasterKeyVersionId) -> Self {
+        Self {
+            scheme: DEFAULT_KEY_SCHEME.to_string(),
+            published_at: None,
+            activated_at: None,
+            revoke_after: None,
+            erased_at: None,
+            pw_version: Some(pw_version),
+            undecryptable: None,
+        }
+    }
+
     pub fn state(
         &self,
         retired_at: Option<OffsetDateTime>,

@@ -1095,6 +1095,43 @@ impl KeyOpsRepository for PostgresKeyOpsRepository {
         Ok(result.rows_affected() == 1)
     }
 
+    async fn update_destinations(
+        &self,
+        executor: &mut Self::Connection,
+        sender: &ProfileId,
+    ) -> error_stack::Result<(Vec<String>, i64), KernelError> {
+        let con: &mut PgConnection = executor;
+        let inboxes: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT j.target_inbox \
+             FROM profile_follows f \
+             JOIN profile_delivery_jobs j ON j.follow_id = f.id AND j.sender_profile_id = $1 \
+             WHERE f.state = 'accepted' \
+               AND ((f.follower_profile_id = $1 AND f.followee_actor_url IS NOT NULL \
+                     AND j.activity_type = 'Follow') \
+                 OR (f.followee_profile_id = $1 AND f.follower_actor_url IS NOT NULL \
+                     AND j.activity_type = 'Accept')) \
+             ORDER BY 1",
+        )
+        .bind(*sender.as_ref())
+        .fetch_all(&mut *con)
+        .await
+        .convert_error()?;
+        let without_inbox: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM profile_follows f \
+             WHERE f.state = 'accepted' \
+               AND ((f.follower_profile_id = $1 AND f.followee_actor_url IS NOT NULL) \
+                 OR (f.followee_profile_id = $1 AND f.follower_actor_url IS NOT NULL)) \
+               AND NOT EXISTS (SELECT 1 FROM profile_delivery_jobs j \
+                                WHERE j.follow_id = f.id AND j.sender_profile_id = $1 \
+                                  AND j.activity_type IN ('Follow', 'Accept'))",
+        )
+        .bind(*sender.as_ref())
+        .fetch_one(con)
+        .await
+        .convert_error()?;
+        Ok((inboxes, without_inbox))
+    }
+
     async fn lock_job_for_decision(
         &self,
         executor: &mut Self::Connection,

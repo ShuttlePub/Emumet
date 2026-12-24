@@ -9,6 +9,7 @@
 mod actor;
 mod decision;
 mod degraded;
+mod rotation;
 mod selection;
 mod startup;
 mod support;

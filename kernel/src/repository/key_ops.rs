@@ -390,6 +390,16 @@ pub trait KeyOpsRepository: Sync + Send + 'static {
         now: OffsetDateTime,
     ) -> impl Future<Output = error_stack::Result<(), KernelError>> + Send;
 
+    /// The distinct inboxes an Update of `sender` goes to (E1-R UP1): the inbox of the Follow job of
+    /// each accepted follow of a remote actor the sender follows, and of the Accept job of each
+    /// accepted follow by a remote actor. The second value is the number of such follows that have
+    /// no inbox on record. Under the relationship lock the caller holds.
+    fn update_destinations(
+        &self,
+        executor: &mut Self::Connection,
+        sender: &ProfileId,
+    ) -> impl Future<Output = error_stack::Result<(Vec<String>, i64), KernelError>> + Send;
+
     /// Cancels a job that is not at an end, clearing its lease (E1-R OC2). False when it is already
     /// at an end. Takes (7).
     fn cancel_job(
