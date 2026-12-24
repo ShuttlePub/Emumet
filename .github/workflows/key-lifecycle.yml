@@ -1,0 +1,48 @@
+name: Key lifecycle
+
+# E1 (K2): the tests the key lifecycle depends on, run one by one against PostgreSQL 16. The raw
+# output of a run stays in a private directory of the runner and is never printed or uploaded; what
+# the job publishes is rebuilt by e2e/key-evidence-summary.sh from the names in
+# server/tests/key_ops_required.txt and the validated result of each (E1-V 6.1).
+
+on:
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  key-ops-db:
+    name: Key lifecycle tests with PostgreSQL
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:16@sha256:1a6ab3f5345eb6dbe04a1349529caabdb0ab09293a09590fad07b2246bfa4b54
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: key_ops
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-timeout 2s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Self-test of the evidence summary (redaction and range checks)
+        run: bash e2e/key-evidence-summary.sh self-test
+      - name: Run every required test alone and publish only the checked result
+        env:
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/key_ops
+        run: bash e2e/key-evidence-summary.sh run server/tests/key_ops_required.txt "$RUNNER_TEMP/key-ops-db.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: key-ops-db
+          path: ${{ runner.temp }}/key-ops-db.json
+          if-no-files-found: error

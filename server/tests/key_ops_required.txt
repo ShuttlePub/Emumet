@@ -1,0 +1,119 @@
+# The tests the key lifecycle depends on (E1-V 4 and 6.1). Each line: <package> <target> <mode> <name>.
+# `key-ops-db` (.github/workflows/key-lifecycle.yml) runs every line alone with `--exact`, checks that
+# the name is in the target's `--list`, and publishes only the validated result (e2e/key-evidence-summary.sh).
+# A test that is added for a later stage is added here in that stage; a renamed or deleted test makes the job fail.
+#
+# S1 proofs (P-1, P-2, P-5) rerun on the CI database, and the barrier they rely on
+server test:key_ops_proof run isolation_level_is_recorded
+server test:key_ops_proof run p1a_save_before_start_commit_changes_digest
+server test:key_ops_proof run p1a_save_before_start_rollback_allows_start
+server test:key_ops_proof run p1b_stale_write_version_is_rejected_then_retried
+server test:key_ops_proof run p1c_completion_and_save_without_deadlock_complete_first
+server test:key_ops_proof run p1c_completion_and_save_without_deadlock_save_first
+server test:key_ops_proof run p1d_save_after_preview_is_state_changed
+server test:key_ops_proof run p2_verdicts_name_lease_and_degraded_reasons
+server test:key_ops_proof run p2a_immediate_switch_refuses_the_stale_signature
+server test:key_ops_proof run p2b_aead_mark_refuses_the_stale_signature
+server test:key_ops_proof run p2c_wait_inside_the_deadline_is_allowed
+server test:key_ops_proof run p2c_wait_past_the_deadline_is_refused_for_the_deadline_only
+server test:key_ops_proof run p2d_locked_owner_jobs_are_not_claimed_and_not_counted
+server test:key_ops_proof run p5_erased_ciphertext_is_dropped
+server test:key_ops_proof run p5_marked_row_waits_for_rebuild
+server test:key_ops_proof run p5_reencrypted_row_is_done
+server test:key_ops_proof run p5_revision_only_is_retried
+server test:key_ops_proof run p5_untouched_row_is_written_by_the_cas
+server test:key_ops_proof run barrier::tests::a_step_reached_before_the_wait_is_not_lost
+server test:key_ops_proof run barrier::tests::a_step_that_is_never_reached_times_out
+server test:key_ops_proof run barrier::tests::a_waiter_is_released_only_by_its_own_step
+
+# PL-a..c (the pools), the capacity decision and the cgroup reader
+application lib run key_ops::pool::tests::pl_a_running_never_exceeds_the_capacity
+application lib run key_ops::pool::tests::pl_b_dropping_callers_keeps_the_slot_until_the_work_ends
+application lib run key_ops::pool::tests::pl_c_the_pools_are_independent
+application lib run key_ops::capacity::tests::a_shortage_runs_with_one_and_says_so
+application lib run key_ops::capacity::tests::it_takes_the_smallest_of_configuration_cpu_and_memory
+application lib run key_ops::capacity::tests::the_default_is_min_u_4_and_out_of_range_rounds_to_u
+application lib run key_ops::capacity::tests::the_measured_constants_follow_the_m_a_rules
+application lib run key_ops::capacity::tests::the_source_of_the_memory_figure_is_kept
+application lib run key_ops::cgroup::tests::a_missing_cgroup_is_unreadable_and_falls_back_to_mem_available
+application lib run key_ops::cgroup::tests::no_limit_means_mem_available_and_is_not_unreadable
+application lib run key_ops::cgroup::tests::rss_and_mem_available_parse_kib_fields
+application lib run key_ops::cgroup::tests::v1_limit_is_read
+application lib run key_ops::cgroup::tests::v2_limit_is_read_from_the_own_cgroup_then_the_root
+
+# TI (the first version), Wa (the write gate), SEL (selection from the database), DG (degraded start), the signing cache
+application lib run key_ops::tests::startup::an_empty_database_gets_its_first_version_from_current
+application lib run key_ops::tests::startup::an_initialised_database_starts_without_current_and_a_missing_password_only_degrades
+application lib run key_ops::tests::startup::an_uninitialised_database_without_a_current_password_stops_and_writes_nothing
+application lib run key_ops::tests::startup::ciphertext_without_a_version_stops_the_initialisation_and_writes_nothing
+application lib run key_ops::tests::startup::simultaneous_starts_with_different_current_passwords_agree_on_one_first_version
+application lib run key_ops::tests::write::a_save_is_refused_until_the_versions_are_initialised_and_goes_through_after
+application lib run key_ops::tests::write::a_save_prepared_under_an_older_version_is_rejected_and_redone_as_a_whole
+application lib run key_ops::tests::write::an_instance_identity_stops_the_start_when_there_is_neither_key_nor_a_visible_version
+application lib run key_ops::tests::write::an_instance_identity_that_cannot_be_written_yet_is_deferred_when_key_ciphertext_exists
+application lib run key_ops::tests::write::no_transaction_is_held_while_a_key_is_generated
+application lib run key_ops::tests::write::the_gate_rejects_the_stale_row_itself_and_three_failed_attempts_leave_nothing_saved
+application lib run key_ops::tests::write::the_self_repair_saves_one_key_for_a_profile_without_one_and_nothing_else
+application lib run key_ops::tests::selection::a_ciphertext_that_does_not_authenticate_is_marked_once_and_never_regenerated
+application lib run key_ops::tests::selection::a_save_neither_waits_for_nor_deadlocks_with_a_holder_of_the_owner_row
+application lib run key_ops::tests::selection::the_choice_follows_the_database_even_when_the_key_is_warm_in_the_cache
+application lib run key_ops::tests::selection::the_owner_state_row_exists_with_its_initial_generation_and_no_lock_is_ever_reported
+application lib run key_ops::tests::degraded::a_key_in_the_warm_cache_of_a_process_that_lost_its_version_signs_until_no_usable_key_is_left
+application lib run key_ops::tests::degraded::a_process_that_misses_only_some_versions_signs_with_the_rest_and_notifies_once
+application lib run key_ops::tests::degraded::a_process_that_sees_no_version_of_an_active_key_is_degraded_and_changes_nothing
+application lib run key_ops::tests::degraded::a_version_that_only_next_holds_is_enough_to_start_and_sign
+application lib run key_ops::tests::degraded::no_key_at_all_is_not_a_degraded_state
+application lib run key_ops::signing::tests::an_expired_entry_is_reloaded_and_a_failure_then_is_an_error_not_a_stale_key
+application lib run key_ops::signing::tests::cache_hits_do_not_reload_and_misses_are_single_flight
+application lib run key_ops::signing::tests::cache_is_keyed_by_key_id_and_revision_and_bounded
+application lib run key_ops::signing::tests::key_material_debug_never_prints_the_private_key
+application lib run key_ops::signing::tests::unavailable_reasons_round_trip_through_the_report
+application lib run instance_identity::tests::a_corrupted_private_key_is_marked_undecryptable_and_never_regenerated
+application lib run instance_identity::tests::a_process_that_cannot_see_the_key_version_starts_degraded_and_regenerates_nothing
+
+# K7 (publicKey as an object or an array): the resolution, and the inbox path (#[ignore]: they set AP_TEST_ALLOWED_FETCH_HOSTS themselves)
+application lib run service::activitypub::remote_actor::tests::k7_a_key_without_owner_resolves_in_both_shapes
+application lib run service::activitypub::remote_actor::tests::k7_an_array_of_two_keys_resolves
+application lib run service::activitypub::remote_actor::tests::k7_an_object_public_key_resolves
+application lib run service::activitypub::remote_actor::tests::k7_other_shapes_and_missing_fields_are_rejected
+server bin:server ignored route::activitypub::profile_inbox::tests::k7_follow_is_accepted_when_the_public_key_is_one_object
+server bin:server ignored route::activitypub::profile_inbox::tests::k7_follow_is_accepted_when_the_signing_key_is_not_the_first_array_element
+
+# K8 (RSA-3072 through aws-lc-rs) and the master key ring and gate in the driver
+driver test:rsa3072_k8 run k8_algorithm_names_the_scheme_and_the_key_length
+driver test:rsa3072_k8 run k8_generated_key_is_rsa3072_with_a_spki_public_key_pem
+driver test:rsa3072_k8 run k8_openssl_command_line_interoperates_in_both_directions
+driver test:rsa3072_k8 run k8_pkcs8_round_trip_and_immediate_encryption
+driver lib run crypto::rsa::tests::pem_round_trip_and_rejection
+driver lib run crypto::rsa::tests::prepared_signer_signs_like_the_per_call_signer_and_checks_the_algorithm
+driver lib run crypto::rsa::tests::raw_generation_defaults_to_rsa3072
+driver lib run crypto::rsa::tests::sign_and_verify
+driver lib run crypto::ring::tests::a_lost_version_is_never_visible
+driver lib run crypto::ring::tests::a_version_is_visible_through_either_slot_by_fingerprint
+driver lib run crypto::ring::tests::an_unusable_slot_is_reported_and_does_not_hide_the_other
+driver lib run database::postgres::master_key::gate_tests::ciphertext_is_saved_only_under_the_current_write_version_in_both_key_tables
+driver lib run database::postgres::profile_signing_key::test::one_active_key_per_profile_and_revocation_allows_rotation
+driver lib run database::postgres::profile_signing_key::test::a_signature_made_with_the_stored_profile_key_verifies
+driver lib run link_consent_seal::tests::a_sealed_value_opens_only_for_its_purpose_and_key
+driver lib run link_consent_seal::tests::the_seal_follows_the_password_slots
+driver lib run http_signing::tests::test_cavage_signature_contains_key_id
+driver lib run http_signing::tests::test_dual_sign_produces_both_headers
+driver lib run http_signing::tests::test_rfc9421_signature_input_contains_components
+driver lib run http_signing::tests::test_valid_cavage_signature_passes
+driver lib run http_signing::tests::test_invalid_cavage_signature_fails
+driver lib run http_signing::tests::test_cavage_signer_key_sign_produces_bytes
+driver lib run http_signing::tests::test_rfc9421_signer_key_sign_produces_bytes
+kernel lib run entity::key_lifecycle::tests::only_an_active_key_signs_and_prepared_and_revoked_keys_are_not_published
+kernel lib run entity::key_lifecycle::tests::the_first_set_column_decides_the_state
+kernel lib run entity::key_lifecycle::tests::undecryptable_reasons_round_trip
+
+# PL-d (one runtime and one capacity for the module and the post-relay module), start-up order, MK (the stored keyId is the one the actor document and the signature carry)
+server bin:server run handler::key_runtime_tests::the_module_and_the_post_relay_module_share_one_key_runtime
+server bin:server run handler::key_runtime_tests::the_start_up_capacity_is_decided_and_carried_by_the_pools
+server bin:server run route::route_smoke_tests::main_provisions_profile_keys_before_workers_and_routes
+server bin:server run route::route_smoke_tests::main_provisions_the_instance_identity_before_workers_and_routes
+server bin:server run route::route_smoke_tests::main_starts_the_expected_workers
+server bin:server run cutover::tests::account_and_organization_profile_creation_generate_the_profile_key_only
+server bin:server run cutover::tests::migrated_profiles_are_actors_with_a_verifiable_key_and_deliver_a_signed_follow
+server bin:server run cutover::tests::dormant::older_precheck_can_be_added_to_an_already_cut_over_database_without_resetting_it
+server bin:server run route::activitypub::profile_actor::tests::actor_document_is_served_only_for_profiles_with_username_and_key
