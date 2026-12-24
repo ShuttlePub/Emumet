@@ -16,6 +16,7 @@ mod instance_identity;
 pub mod isolated_db;
 mod link_consent;
 mod link_management;
+mod master_key;
 mod metadata;
 mod metadata_event_store;
 mod metadata_repository;

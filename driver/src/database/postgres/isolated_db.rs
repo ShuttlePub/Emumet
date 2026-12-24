@@ -58,6 +58,13 @@ impl IsolatedDatabase {
         Self::create_filtered(move |candidate| candidate != version).await
     }
 
+    /// 指定した複数の migration を適用していない独立 DB。ある migration とそれに依存する後続
+    /// (同じ表を変更するもの) を、まとめて後から適用する検証用。
+    pub async fn create_without_migrations(versions: &[i64]) -> Self {
+        let skipped = versions.to_vec();
+        Self::create_filtered(move |candidate| !skipped.contains(&candidate)).await
+    }
+
     /// L1 (home links) の migration だけを適用していない、現行 main の schema の独立 DB。
     /// 既存データのある DB へ additive migration を後から適用する検証用。
     pub async fn create_before_home_links() -> Self {

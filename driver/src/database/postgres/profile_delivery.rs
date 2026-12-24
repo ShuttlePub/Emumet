@@ -422,6 +422,37 @@ impl ProfileDeliveryJobRepository for PostgresProfileDeliveryRepository {
         Ok(result)
     }
 
+    async fn defer_uncounted(
+        &self,
+        executor: &mut Self::Connection,
+        claim: &ClaimedProfileDeliveryJob,
+        now: OffsetDateTime,
+        delay: time::Duration,
+    ) -> error_stack::Result<bool, KernelError> {
+        let con: &mut PgConnection = executor;
+        let result = sqlx::query(
+            //language=postgresql
+            r#"
+            UPDATE profile_delivery_jobs
+            SET state = CASE WHEN attempt_count - 1 <= 0 THEN 'pending' ELSE 'retrying' END,
+                attempt_count = attempt_count - 1,
+                lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
+                next_attempt_at = $3 + make_interval(secs => $4),
+                updated_at = $3
+            WHERE id = $1 AND lease_token = $2 AND state = 'in_flight' AND attempt_count = $5
+            "#,
+        )
+        .bind(claim.id.as_ref())
+        .bind(&claim.lease_token)
+        .bind(now)
+        .bind(delay.as_seconds_f64())
+        .bind(claim.attempt_no)
+        .execute(con)
+        .await
+        .convert_error()?;
+        Ok(result.rows_affected() > 0)
+    }
+
     async fn renew_lease(
         &self,
         executor: &mut Self::Connection,

@@ -120,7 +120,8 @@ pub async fn active_profile_key(profile_nanoid: &str) -> (String, serde_json::Va
         r#"
         SELECT k.key_id_uri, k.encrypted_private_key, k.public_key_pem
         FROM profile_signing_keys k JOIN profiles p ON p.id = k.profile_id
-        WHERE p.nanoid = $1 AND k.revoked_at IS NULL
+        WHERE p.nanoid = $1
+          AND k.activated_at IS NOT NULL AND k.retired_at IS NULL AND k.revoked_at IS NULL
         "#,
     )
     .bind(profile_nanoid)

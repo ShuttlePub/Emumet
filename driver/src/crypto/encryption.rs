@@ -5,7 +5,7 @@ use aes_gcm::{
 use argon2::Argon2;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use error_stack::{Report, Result};
-use kernel::interfaces::crypto::{EncryptedPrivateKey, KeyEncryptor, SigningAlgorithm};
+use kernel::interfaces::crypto::{AeadFailed, EncryptedPrivateKey, KeyEncryptor, SigningAlgorithm};
 use kernel::KernelError;
 use rand::{rngs::OsRng, RngCore};
 use zeroize::Zeroizing;
@@ -115,18 +115,23 @@ impl KeyEncryptor for Argon2Encryptor {
         encrypted: &EncryptedPrivateKey,
         password: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, KernelError> {
-        // Decode Base64 fields (use generic error message to prevent information leakage)
-        let salt = BASE64.decode(&encrypted.salt).map_err(|_| {
-            Report::new(KernelError::Internal).attach_printable("Invalid encrypted data format")
-        })?;
+        // Decode Base64 fields (use generic error message to prevent information leakage). A
+        // malformed envelope cannot authenticate, so it is an `AeadFailed` like a tag mismatch.
+        let malformed = || {
+            Report::new(KernelError::Internal)
+                .attach(AeadFailed)
+                .attach_printable("Invalid encrypted data format")
+        };
+        let salt = BASE64.decode(&encrypted.salt).map_err(|_| malformed())?;
 
-        let nonce_bytes = BASE64.decode(&encrypted.nonce).map_err(|_| {
-            Report::new(KernelError::Internal).attach_printable("Invalid encrypted data format")
-        })?;
+        let nonce_bytes = BASE64.decode(&encrypted.nonce).map_err(|_| malformed())?;
+        if nonce_bytes.len() != 12 {
+            return Err(malformed());
+        }
 
-        let ciphertext = BASE64.decode(&encrypted.ciphertext).map_err(|_| {
-            Report::new(KernelError::Internal).attach_printable("Invalid encrypted data format")
-        })?;
+        let ciphertext = BASE64
+            .decode(&encrypted.ciphertext)
+            .map_err(|_| malformed())?;
 
         // Derive key using Argon2id
         // Use generic error messages to prevent information leakage during decryption
@@ -170,6 +175,7 @@ impl KeyEncryptor for Argon2Encryptor {
             .map(Zeroizing::new)
             .map_err(|_| {
                 Report::new(KernelError::Internal)
+                    .attach(AeadFailed)
                     .attach_printable("Decryption failed: invalid password or corrupted data")
             })
     }

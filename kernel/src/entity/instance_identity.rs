@@ -14,6 +14,7 @@
 
 use crate::crypto::{EncryptedPrivateKey, SigningAlgorithm};
 use crate::database::{Connection, DatabaseConnection, DependOnDatabaseConnection};
+use crate::entity::{KeyLifecycle, KeyState, UndecryptableReason};
 use crate::KernelError;
 use destructure::Destructure;
 use error_stack::Report;
@@ -146,23 +147,28 @@ pub struct InstanceSigningKey {
     id: InstanceSigningKeyId,
     revision: i64,
     algorithm: SigningAlgorithm,
-    encrypted_private_key: EncryptedPrivateKey,
+    encrypted_private_key: Option<EncryptedPrivateKey>,
     pub public_key_pem: String,
     pub key_id_uri: String,
     pub created_at: OffsetDateTime,
     pub retired_at: Option<OffsetDateTime>,
     pub revoked_at: Option<OffsetDateTime>,
+    pub lifecycle: KeyLifecycle,
 }
 
 impl InstanceSigningKey {
-    /// The key that signs (not retired, not revoked).
-    pub fn is_active(&self) -> bool {
-        self.retired_at.is_none() && self.revoked_at.is_none()
+    pub fn state(&self) -> KeyState {
+        self.lifecycle.state(self.retired_at, self.revoked_at)
     }
 
-    /// Whether the public key is published in the instance actor document (not revoked).
+    /// The key that signs.
+    pub fn is_active(&self) -> bool {
+        self.state().signs()
+    }
+
+    /// Whether the public key is published in the instance actor document.
     pub fn is_published(&self) -> bool {
-        self.revoked_at.is_none()
+        self.state().is_published()
     }
 }
 
@@ -209,6 +215,15 @@ pub trait InstanceIdentityRepository: Sync + Send + 'static {
         executor: &mut Self::Connection,
         signing_key: &InstanceSigningKey,
     ) -> impl Future<Output = error_stack::Result<(), KernelError>> + Send;
+
+    /// Marks an active key as undecryptable (see `ProfileSigningKeyRepository::mark_undecryptable`).
+    fn mark_undecryptable(
+        &self,
+        executor: &mut Self::Connection,
+        id: &InstanceSigningKeyId,
+        expected_revision: i64,
+        reason: UndecryptableReason,
+    ) -> impl Future<Output = error_stack::Result<bool, KernelError>> + Send;
 }
 
 pub trait DependOnInstanceIdentityRepository: Sync + Send + DependOnDatabaseConnection {

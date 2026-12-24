@@ -685,6 +685,7 @@ async fn real_kratos_d15_q01_through_q11() {
         key_file.path(),
         key_file.path(),
     ))
+    .await
     .with_webhook_sender(
         driver::webhook::HttpWebhookSender::from_values_allowing_insecure_loopback(
             &format!("{}/webhook", provider.uri()),

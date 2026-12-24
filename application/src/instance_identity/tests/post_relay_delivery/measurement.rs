@@ -4,7 +4,7 @@ use super::*;
 use driver::{home_origin::HomeOriginAllowlist, post_relay_delivery::HttpPostRelayTransport};
 async fn perf_setup(slow: bool) -> (Env, TestModule, Vec<Profile>, Vec<LocalReceiver>) {
     let env = Env::new().await;
-    let (mut m, _) = env.process();
+    let (mut m, _) = env.process().await;
     m.ensure_instance_identity().await.unwrap();
     let (_, profiles) = fixture(&m.database, 16, true).await;
     let mut peers = Vec::new();

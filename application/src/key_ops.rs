@@ -1,6 +1,15 @@
-//! Resource control for key operations (E1-V): the concurrency slots (`pool`), the start-up
-//! capacity decision (`capacity`) and the cgroup / procfs readers it relies on (`cgroup`).
+//! The key engine of the application layer: resource control (E1-V: the concurrency slots in
+//! `pool`, the start-up capacity decision in `capacity`, the cgroup / procfs readers in `cgroup`),
+//! the per-process runtime (`runtime`), master key versions and their observation (`observer`),
+//! the write gate (`write`) and the choice and unlocking of signing keys (`signing`).
 
 pub mod capacity;
 pub mod cgroup;
+pub mod observer;
 pub mod pool;
+pub mod runtime;
+pub mod signing;
+pub mod write;
+
+#[cfg(test)]
+mod tests;

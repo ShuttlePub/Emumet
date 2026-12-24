@@ -107,7 +107,7 @@ async fn a_follow_is_delivered_with_a_verifiable_profile_signature() {
     let requests = env.inbox_requests().await;
     assert_eq!(requests.len(), 1);
     let request = &requests[0];
-    let key_id = format!("{LOCAL_BASE}/ap/profiles/{}#main-key", setup.alice.nanoid);
+    let key_id = env.stored_key_id(&setup.alice.nanoid).await;
     assert_eq!(
         verify(
             &env,

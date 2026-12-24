@@ -39,6 +39,7 @@ pub struct KeyOpsPools {
     key: Arc<Semaphore>,
     decrypt: Arc<Semaphore>,
     key_capacity: usize,
+    capacity: Option<super::capacity::Capacity>,
 }
 
 impl KeyOpsPools {
@@ -49,7 +50,71 @@ impl KeyOpsPools {
             key: Arc::new(Semaphore::new(key_capacity)),
             decrypt: Arc::new(Semaphore::new(DECRYPT_SLOTS)),
             key_capacity,
+            capacity: None,
         })
+    }
+
+    /// The capacity decision of this process (E1-V 2.4): decided once, after the migration and
+    /// before initialisation, from the configuration (`KEY_OPS_MAX_CONCURRENCY`, 1..=U), the usable
+    /// CPU threads and the memory limit. Logs the inputs and the result; a resource shortage runs
+    /// with one operation at a time and is reported (it is not refused).
+    pub fn at_startup() -> Arc<Self> {
+        use super::capacity::{decide, CapacityInputs, KEY_OP_ESTIMATE_BYTES, MAX_CONCURRENCY};
+        use super::cgroup::{read_memory_limit, read_vm_rss, HostPaths};
+
+        let paths = HostPaths::default();
+        let configured = std::env::var("KEY_OPS_MAX_CONCURRENCY")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok());
+        let capacity = decide(&CapacityInputs {
+            configured,
+            cpu: std::thread::available_parallelism().map_or(1, usize::from),
+            memory: read_memory_limit(&paths),
+            rss: read_vm_rss(&paths.proc_root).unwrap_or(0),
+            estimate: KEY_OP_ESTIMATE_BYTES,
+            max_concurrency: MAX_CONCURRENCY,
+        });
+        tracing::info!(
+            configured = capacity.configured,
+            cpu = capacity.cpu,
+            memory_bytes = capacity.memory_bytes,
+            memory_source = capacity.memory_source.as_str(),
+            base = capacity.base,
+            estimate = capacity.estimate,
+            concurrency = capacity.concurrency,
+            "key operation capacity decided"
+        );
+        if capacity.configured_was_clamped {
+            tracing::warn!(
+                configured = capacity.configured,
+                "KEY_OPS_MAX_CONCURRENCY is outside 1..=U and was rounded to U"
+            );
+        }
+        if capacity.resource_shortage {
+            tracing::warn!(
+                memory_bytes = capacity.memory_bytes,
+                base = capacity.base,
+                estimate = capacity.estimate,
+                "resource_shortage: not even one key operation fits; running one at a time"
+            );
+        }
+        Self::with_capacity(capacity)
+    }
+
+    /// A pool set for an already decided capacity (`at_startup`, and tests of the decision).
+    pub fn with_capacity(capacity: super::capacity::Capacity) -> Arc<Self> {
+        let key_capacity = capacity.concurrency.max(1);
+        Arc::new(Self {
+            key: Arc::new(Semaphore::new(key_capacity)),
+            decrypt: Arc::new(Semaphore::new(DECRYPT_SLOTS)),
+            key_capacity,
+            capacity: Some(capacity),
+        })
+    }
+
+    /// The decision this pool set was built from (`None` for a pool built by [`Self::new`]).
+    pub fn capacity(&self) -> Option<&super::capacity::Capacity> {
+        self.capacity.as_ref()
     }
 
     pub fn key_capacity(&self) -> usize {

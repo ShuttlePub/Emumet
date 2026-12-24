@@ -223,7 +223,8 @@ mod test {
                 algorithm: SigningAlgorithm::default(),
             },
             "-----BEGIN PUBLIC KEY-----\ntest\n-----END PUBLIC KEY-----".to_string(),
-            ActorUrlBuilder::new("https://example.com", "abc123").key_id(),
+            ActorUrlBuilder::new("https://example.com", "abc123")
+                .key_id(&kernel::prelude::entity::KeyOpaque::generate()),
             OffsetDateTime::now_utc(),
             None,
         )

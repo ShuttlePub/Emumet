@@ -152,11 +152,14 @@ async fn create_profile(world: &World, username: Option<&str>) -> Fixture {
     .unwrap();
     // Creation gives every Profile its key (and a username); these tests start from the stripped
     // state and add the key (and username) they need.
-    sqlx::query("DELETE FROM profile_signing_keys WHERE profile_id = $1")
-        .bind(id)
-        .execute(&mut *conn)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE profile_signing_keys SET revoked_at = NOW(), encrypted_private_key = NULL, \
+         erased_at = NOW(), revision = revision + 1 WHERE profile_id = $1",
+    )
+    .bind(id)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
     if username.is_none() {
         sqlx::query("UPDATE profiles SET username = NULL WHERE id = $1")
             .bind(id)
@@ -260,7 +263,14 @@ async fn actor_document_is_served_only_for_profiles_with_username_and_key() {
     assert_eq!(json["outbox"], format!("{actor_id}/outbox"));
     assert_eq!(json["followers"], format!("{actor_id}/followers"));
     assert_eq!(json["following"], format!("{actor_id}/following"));
-    assert_eq!(json["publicKey"]["id"], format!("{actor_id}#main-key"));
+    let stored_key_id: String = sqlx::query_scalar(
+        "SELECT key_id_uri FROM profile_signing_keys WHERE key_id_uri LIKE $1 AND revoked_at IS NULL",
+    )
+    .bind(format!("{actor_id}#key-%"))
+    .fetch_one(&mut *world.module.database_connection().connection().await.unwrap())
+    .await
+    .unwrap();
+    assert_eq!(json["publicKey"]["id"], stored_key_id.as_str());
     assert_eq!(json["publicKey"]["owner"], actor_id.as_str());
     assert!(json["publicKey"]["publicKeyPem"]
         .as_str()

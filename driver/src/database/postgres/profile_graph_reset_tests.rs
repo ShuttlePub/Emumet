@@ -328,6 +328,8 @@ async fn reset_clears_only_legacy_federation_data() {
         // Q1 seeds only fixed singleton/permit-slot state, never a body or receipt.
         let expected_rows = match table.as_str() {
             "post_relay_quota" | "post_relay_capacity" | "post_relay_counters" => 1,
+            // E1 S2: the single lock-point (5) row, created uninitialised (write_version NULL).
+            "master_key_state" => 1,
             "post_relay_slots" => 16,
             _ => 0,
         };

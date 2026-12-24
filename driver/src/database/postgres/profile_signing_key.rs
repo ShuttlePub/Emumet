@@ -1,3 +1,4 @@
+use super::master_key::map_key_write_error;
 use crate::database::{PostgresConnection, PostgresDatabase};
 use crate::ConvertError;
 use error_stack::Report;
@@ -5,23 +6,38 @@ use kernel::interfaces::crypto::{EncryptedPrivateKey, SigningAlgorithm};
 use kernel::interfaces::repository::{
     DependOnProfileSigningKeyRepository, ProfileSigningKeyRepository,
 };
+use kernel::prelude::entity::{KeyLifecycle, MasterKeyVersionId, UndecryptableReason};
 use kernel::prelude::entity::{ProfileId, ProfileSigningKey, SigningKeyId};
 use kernel::KernelError;
 use sqlx::PgConnection;
 use time::OffsetDateTime;
 
 const ONE_ACTIVE_KEY_INDEX: &str = "profile_signing_keys_one_active_per_profile";
+const ONE_UNACTIVATED_KEY_INDEX: &str = "profile_signing_keys_one_unactivated_per_profile";
+const KEY_ID_URI_UNIQUE: &str = "profile_signing_keys_key_id_uri_key";
+
+const COLUMNS: &str = "id, profile_id, algorithm, encrypted_private_key, public_key_pem, key_id_uri, created_at, revoked_at, retired_at, revision, scheme, published_at, activated_at, revoke_after, erased_at, pw_version, undecryptable_at, undecryptable_reason";
 
 #[derive(sqlx::FromRow)]
 struct ProfileSigningKeyRow {
     id: i64,
     profile_id: i64,
     algorithm: String,
-    encrypted_private_key: serde_json::Value,
+    encrypted_private_key: Option<serde_json::Value>,
     public_key_pem: String,
     key_id_uri: String,
     created_at: OffsetDateTime,
     revoked_at: Option<OffsetDateTime>,
+    retired_at: Option<OffsetDateTime>,
+    revision: i64,
+    scheme: String,
+    published_at: Option<OffsetDateTime>,
+    activated_at: Option<OffsetDateTime>,
+    revoke_after: Option<OffsetDateTime>,
+    erased_at: Option<OffsetDateTime>,
+    pw_version: Option<i64>,
+    undecryptable_at: Option<OffsetDateTime>,
+    undecryptable_reason: Option<String>,
 }
 
 impl TryFrom<ProfileSigningKeyRow> for ProfileSigningKey {
@@ -34,12 +50,19 @@ impl TryFrom<ProfileSigningKeyRow> for ProfileSigningKey {
                     .change_context(KernelError::Internal)
                     .attach_printable(format!("Invalid algorithm: {}", value.algorithm))
             })?;
-        let encrypted_private_key: EncryptedPrivateKey =
-            serde_json::from_value(value.encrypted_private_key).map_err(|e| {
+        let encrypted_private_key = value
+            .encrypted_private_key
+            .map(serde_json::from_value::<EncryptedPrivateKey>)
+            .transpose()
+            .map_err(|e| {
                 Report::from(e)
                     .change_context(KernelError::Internal)
                     .attach_printable("Failed to deserialize encrypted_private_key")
             })?;
+        let undecryptable = match (value.undecryptable_at, value.undecryptable_reason) {
+            (Some(at), Some(reason)) => Some((at, UndecryptableReason::parse(&reason)?)),
+            _ => None,
+        };
         Ok(ProfileSigningKey::new(
             SigningKeyId::new(value.id),
             ProfileId::new(value.profile_id),
@@ -49,6 +72,17 @@ impl TryFrom<ProfileSigningKeyRow> for ProfileSigningKey {
             value.key_id_uri,
             value.created_at,
             value.revoked_at,
+            value.retired_at,
+            value.revision,
+            KeyLifecycle {
+                scheme: value.scheme,
+                published_at: value.published_at,
+                activated_at: value.activated_at,
+                revoke_after: value.revoke_after,
+                erased_at: value.erased_at,
+                pw_version: value.pw_version.map(MasterKeyVersionId::new),
+                undecryptable,
+            },
         ))
     }
 }
@@ -64,14 +98,9 @@ impl ProfileSigningKeyRepository for PostgresProfileSigningKeyRepository {
         id: &SigningKeyId,
     ) -> error_stack::Result<ProfileSigningKey, KernelError> {
         let con: &mut PgConnection = executor;
-        sqlx::query_as::<_, ProfileSigningKeyRow>(
-            //language=postgresql
-            r#"
-            SELECT id, profile_id, algorithm, encrypted_private_key, public_key_pem, key_id_uri, created_at, revoked_at
-            FROM profile_signing_keys
-            WHERE id = $1
-            "#,
-        )
+        sqlx::query_as::<_, ProfileSigningKeyRow>(&format!(
+            "SELECT {COLUMNS} FROM profile_signing_keys WHERE id = $1"
+        ))
         .bind(id.as_ref())
         .fetch_optional(con)
         .await
@@ -89,15 +118,9 @@ impl ProfileSigningKeyRepository for PostgresProfileSigningKeyRepository {
         profile_id: &ProfileId,
     ) -> error_stack::Result<Vec<ProfileSigningKey>, KernelError> {
         let con: &mut PgConnection = executor;
-        sqlx::query_as::<_, ProfileSigningKeyRow>(
-            //language=postgresql
-            r#"
-            SELECT id, profile_id, algorithm, encrypted_private_key, public_key_pem, key_id_uri, created_at, revoked_at
-            FROM profile_signing_keys
-            WHERE profile_id = $1
-            ORDER BY created_at, id
-            "#,
-        )
+        sqlx::query_as::<_, ProfileSigningKeyRow>(&format!(
+            "SELECT {COLUMNS} FROM profile_signing_keys WHERE profile_id = $1 ORDER BY created_at, id"
+        ))
         .bind(profile_id.as_ref())
         .fetch_all(con)
         .await
@@ -115,14 +138,10 @@ impl ProfileSigningKeyRepository for PostgresProfileSigningKeyRepository {
         profile_id: &ProfileId,
     ) -> error_stack::Result<Vec<ProfileSigningKey>, KernelError> {
         let con: &mut PgConnection = executor;
-        sqlx::query_as::<_, ProfileSigningKeyRow>(
-            //language=postgresql
-            r#"
-            SELECT id, profile_id, algorithm, encrypted_private_key, public_key_pem, key_id_uri, created_at, revoked_at
-            FROM profile_signing_keys
-            WHERE profile_id = $1 AND revoked_at IS NULL
-            "#,
-        )
+        sqlx::query_as::<_, ProfileSigningKeyRow>(&format!(
+            "SELECT {COLUMNS} FROM profile_signing_keys \
+             WHERE profile_id = $1 AND activated_at IS NOT NULL AND retired_at IS NULL AND revoked_at IS NULL"
+        ))
         .bind(profile_id.as_ref())
         .fetch_all(con)
         .await
@@ -140,18 +159,26 @@ impl ProfileSigningKeyRepository for PostgresProfileSigningKeyRepository {
         signing_key: &ProfileSigningKey,
     ) -> error_stack::Result<(), KernelError> {
         let con: &mut PgConnection = executor;
-        let encrypted_private_key_json = serde_json::to_value(signing_key.encrypted_private_key())
+        let encrypted_private_key_json = signing_key
+            .encrypted_private_key()
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
             .map_err(|e| {
                 Report::from(e)
                     .change_context(KernelError::Internal)
                     .attach_printable("Failed to serialize encrypted_private_key")
             })?;
+        let lifecycle = &signing_key.lifecycle;
 
         let result = sqlx::query(
             //language=postgresql
             r#"
-            INSERT INTO profile_signing_keys (id, profile_id, algorithm, encrypted_private_key, public_key_pem, key_id_uri, created_at, revoked_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            INSERT INTO profile_signing_keys
+                (id, profile_id, algorithm, encrypted_private_key, public_key_pem, key_id_uri, created_at,
+                 revoked_at, retired_at, revision, scheme, published_at, activated_at, revoke_after,
+                 erased_at, pw_version, undecryptable_at, undecryptable_reason)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
             "#,
         )
         .bind(signing_key.id().as_ref())
@@ -162,17 +189,30 @@ impl ProfileSigningKeyRepository for PostgresProfileSigningKeyRepository {
         .bind(&signing_key.key_id_uri)
         .bind(signing_key.created_at)
         .bind(signing_key.revoked_at)
+        .bind(signing_key.retired_at)
+        .bind(signing_key.revision)
+        .bind(&lifecycle.scheme)
+        .bind(lifecycle.published_at)
+        .bind(lifecycle.activated_at)
+        .bind(lifecycle.revoke_after)
+        .bind(lifecycle.erased_at)
+        .bind(lifecycle.pw_version.map(|v| v.get()))
+        .bind(lifecycle.undecryptable.map(|(at, _)| at))
+        .bind(lifecycle.undecryptable.map(|(_, reason)| reason.as_str()))
         .execute(con)
         .await;
         match result {
             Ok(_) => Ok(()),
             Err(sqlx::Error::Database(db_error))
-                if db_error.constraint() == Some(ONE_ACTIVE_KEY_INDEX) =>
+                if matches!(
+                    db_error.constraint(),
+                    Some(ONE_ACTIVE_KEY_INDEX | ONE_UNACTIVATED_KEY_INDEX | KEY_ID_URI_UNIQUE)
+                ) =>
             {
                 Err(Report::new(KernelError::Concurrency)
-                    .attach_printable("Profile already has an active signing key"))
+                    .attach_printable("Profile already has such a signing key"))
             }
-            Err(e) => Err::<(), sqlx::Error>(e).convert_error(),
+            Err(e) => Err(map_key_write_error(e)),
         }
     }
 
@@ -186,7 +226,7 @@ impl ProfileSigningKeyRepository for PostgresProfileSigningKeyRepository {
             //language=postgresql
             r#"
             UPDATE profile_signing_keys
-            SET revoked_at = NOW()
+            SET revoked_at = NOW(), revision = revision + 1
             WHERE id = $1 AND revoked_at IS NULL
             "#,
         )
@@ -201,6 +241,31 @@ impl ProfileSigningKeyRepository for PostgresProfileSigningKeyRepository {
             )));
         }
         Ok(())
+    }
+
+    async fn mark_undecryptable(
+        &self,
+        executor: &mut Self::Connection,
+        id: &SigningKeyId,
+        expected_revision: i64,
+        reason: UndecryptableReason,
+    ) -> error_stack::Result<bool, KernelError> {
+        let con: &mut PgConnection = executor;
+        let result = sqlx::query(
+            //language=postgresql
+            r#"
+            UPDATE profile_signing_keys
+            SET undecryptable_at = clock_timestamp(), undecryptable_reason = $3, revision = revision + 1
+            WHERE id = $1 AND revision = $2 AND undecryptable_at IS NULL AND encrypted_private_key IS NOT NULL
+            "#,
+        )
+        .bind(id.as_ref())
+        .bind(expected_revision)
+        .bind(reason.as_str())
+        .execute(con)
+        .await
+        .convert_error()?;
+        Ok(result.rows_affected() == 1)
     }
 
     async fn lock_provisioning(
@@ -238,7 +303,8 @@ impl ProfileSigningKeyRepository for PostgresProfileSigningKeyRepository {
             FROM existing_profiles p
             WHERE NOT EXISTS (
                 SELECT 1 FROM profile_signing_keys k
-                WHERE k.profile_id = p.id AND k.revoked_at IS NULL
+                WHERE k.profile_id = p.id
+                  AND k.activated_at IS NOT NULL AND k.retired_at IS NULL AND k.revoked_at IS NULL
             )
             ORDER BY p.id
             LIMIT $1
@@ -266,6 +332,7 @@ impl DependOnProfileSigningKeyRepository for PostgresDatabase {
 #[cfg(test)]
 mod test {
     use crate::crypto::{Argon2Encryptor, RsaRawGenerator};
+    use crate::database::postgres::isolated_db::IsolatedDatabase;
     use crate::database::PostgresDatabase;
     use crate::http_signing::{HttpSignatureVerifierImpl, HttpSignerImpl};
     use base64::{engine::general_purpose, Engine as _};
@@ -284,7 +351,10 @@ mod test {
     use kernel::interfaces::repository::{
         DependOnProfileSigningKeyRepository, ProfileSigningKeyRepository,
     };
-    use kernel::prelude::entity::{AccountId, ProfileId, ProfileSigningKey, SigningKeyId};
+    use kernel::prelude::entity::{
+        AccountId, KeyLifecycle, KeyOpaque, MasterKeyVersionId, ProfileId, ProfileSigningKey,
+        SigningKeyId,
+    };
     use kernel::test_utils::{AccountBuilder, ProfileBuilder};
     use kernel::KernelError;
     use sha2::Digest;
@@ -294,6 +364,7 @@ mod test {
     async fn seed_profile(db: &PostgresDatabase) -> (ProfileId, String) {
         kernel::ensure_generator_initialized();
         let mut conn = db.connection().await.unwrap();
+        crate::database::postgres::master_key::seed_write_version(&mut conn).await;
         let account_id = AccountId::default();
         let account = AccountBuilder::new()
             .id(account_id.clone())
@@ -312,27 +383,33 @@ mod test {
     }
 
     fn key_for(profile_id: &ProfileId, nanoid: &str) -> ProfileSigningKey {
+        let now = OffsetDateTime::now_utc();
         ProfileSigningKey::new(
             SigningKeyId::default(),
             profile_id.clone(),
             SigningAlgorithm::Rsa3072,
-            EncryptedPrivateKey {
+            Some(EncryptedPrivateKey {
                 ciphertext: "c".to_string(),
                 nonce: "n".to_string(),
                 salt: "s".to_string(),
                 algorithm: SigningAlgorithm::Rsa3072,
-            },
+            }),
             "-----BEGIN PUBLIC KEY-----\ntest\n-----END PUBLIC KEY-----".to_string(),
-            ActorUrlBuilder::for_profile("https://example.com", nanoid).key_id(),
-            OffsetDateTime::now_utc(),
+            ActorUrlBuilder::for_profile("https://example.com", nanoid)
+                .key_id(&KeyOpaque::generate()),
+            now,
             None,
+            None,
+            1,
+            KeyLifecycle::new_active(now, MasterKeyVersionId::new(1)),
         )
     }
 
     #[test_with::env(DATABASE_URL)]
     #[tokio::test]
     async fn one_active_key_per_profile_and_revocation_allows_rotation() {
-        let db = PostgresDatabase::new().await.unwrap();
+        let iso = IsolatedDatabase::create().await;
+        let db = iso.database.clone();
         let mut conn = db.connection().await.unwrap();
         let repository = db.profile_signing_key_repository();
         let (profile_id, nanoid) = seed_profile(&db).await;
@@ -445,7 +522,8 @@ mod test {
     #[test_with::env(DATABASE_URL)]
     #[tokio::test]
     async fn keys_survive_the_deletion_of_the_profile_row_and_reattach() {
-        let db = PostgresDatabase::new().await.unwrap();
+        let iso = IsolatedDatabase::create().await;
+        let db = iso.database.clone();
         let mut conn = db.connection().await.unwrap();
         let repository = db.profile_signing_key_repository();
         let (profile_id, nanoid) = seed_profile(&db).await;
@@ -496,7 +574,8 @@ mod test {
     #[test_with::env(DATABASE_URL)]
     #[tokio::test]
     async fn a_signature_made_with_the_stored_profile_key_verifies() {
-        let db = PostgresDatabase::new().await.unwrap();
+        let iso = IsolatedDatabase::create().await;
+        let db = iso.database.clone();
         let mut conn = db.connection().await.unwrap();
         let repository = db.profile_signing_key_repository();
         let (profile_id, nanoid) = seed_profile(&db).await;
@@ -507,15 +586,20 @@ mod test {
         let encrypted = Argon2Encryptor::default()
             .encrypt(&raw.private_key_pem, password, raw.algorithm)
             .unwrap();
+        let now = OffsetDateTime::now_utc();
         let key = ProfileSigningKey::new(
             SigningKeyId::default(),
             profile_id.clone(),
             raw.algorithm,
-            encrypted,
+            Some(encrypted),
             raw.public_key_pem.clone(),
-            ActorUrlBuilder::for_profile("https://example.com", &nanoid).key_id(),
-            OffsetDateTime::now_utc(),
+            ActorUrlBuilder::for_profile("https://example.com", &nanoid)
+                .key_id(&KeyOpaque::generate()),
+            now,
             None,
+            None,
+            1,
+            KeyLifecycle::new_active(now, MasterKeyVersionId::new(1)),
         );
         repository.create(&mut conn, &key).await.unwrap();
 
@@ -526,7 +610,7 @@ mod test {
             .unwrap()
             .remove(0);
         let private_key_pem = Argon2Encryptor::default()
-            .decrypt(stored.encrypted_private_key(), password)
+            .decrypt(stored.encrypted_private_key().as_ref().unwrap(), password)
             .unwrap();
         let body = b"{\"type\":\"Follow\"}";
         let mut headers = HashMap::new();

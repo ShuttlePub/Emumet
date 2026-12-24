@@ -40,7 +40,8 @@ async fn app_with_instance_identity() -> (
     .with_password_provider(driver::crypto::FilePasswordProvider::with_paths(
         password.path(),
         password.path(),
-    ));
+    ))
+    .await;
     module.ensure_instance_identity().await.unwrap();
     (build_test_router(module), iso, password)
 }
@@ -855,7 +856,9 @@ fn main_serves_only_the_root_router() {
 /// independent enforcement probing and (since the P4 cutover) the Profile delivery worker. Whoever
 /// adds another worker has to update this list deliberately. S1 adds the separately stoppable
 /// post-relay sender after both signing identities have been provisioned. B1 adds independent
-/// bounded JWKS warm-up, not an awaited startup dependency.
+/// bounded JWKS warm-up, not an awaited startup dependency. E1 S2 adds the master key observer
+/// (O1 every 15 seconds), the deferred instance identity and the Profile key self-repair, all
+/// started before the projection and delivery workers (E1-P IN1).
 #[test]
 fn main_starts_the_expected_workers() {
     let main_rs = include_str!("../main.rs");
@@ -869,10 +872,13 @@ fn main_starts_the_expected_workers() {
         .collect();
     assert_eq!(
         spawns.len(),
-        7,
+        10,
         "unexpected worker start in main.rs: {spawns:?}"
     );
     for (index, expected) in [
+        "key_ops::observer::spawn_observer(",
+        "spawn_deferred_instance_identity(",
+        "cutover::spawn_profile_key_self_repair(",
         "spawn_warmup()",
         "ProjectionWorker::spawn",
         "webhook_worker::spawn(",
@@ -921,7 +927,9 @@ fn main_provisions_the_instance_identity_before_workers_and_routes() {
             .unwrap_or_else(|| panic!("main.rs must contain {needle}"))
     };
     let identity = position("instance_identity::provision_instance_identity(&app)");
-    assert!(position("cutover::provision_profile_keys(&app)") < identity);
+    // IN1: the instance actor (W4) comes before the Profile keys (W3).
+    assert!(identity < position("cutover::provision_profile_keys(&app)"));
+    assert!(position("key_ops::observer::start_key_engine(&app)") < identity);
     assert!(identity < position("ProjectionWorker::spawn"));
     assert!(identity < position("spawn_profile_delivery_worker("));
     assert!(identity < position("root_router::build_root_router("));

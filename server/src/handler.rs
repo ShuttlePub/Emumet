@@ -1,8 +1,9 @@
 use crate::kratos::KratosRegistrationFlowDirectory;
-use application::instance_identity::{DependOnInstanceKeyCache, InstanceKeyCache};
+use application::key_ops::pool::KeyOpsPools;
+use application::key_ops::runtime::{DependOnKeyRuntime, KeyRuntime};
 use driver::crypto::{
-    Argon2Encryptor, FilePasswordProvider, RsaPreparedSignerFactory, RsaRawGenerator, RsaSigner,
-    RsaVerifier,
+    Argon2Encryptor, FilePasswordProvider, PasswordRing, RsaPreparedSignerFactory, RsaRawGenerator,
+    RsaSigner, RsaVerifier,
 };
 use driver::database::PostgresDatabase;
 use driver::http_signing::{HttpSignatureVerifierImpl, HttpSignerImpl};
@@ -76,8 +77,9 @@ pub struct AppModule {
     profile_delivery_sender: HttpProfileDeliverySender,
     remote_actor_resolver: HttpRemoteActorResolver,
     enforcement_probe: driver::registration_enforcement_probe::HttpKratosEnforcementProbe,
-    /// Unlocked instance signing key of this process (bounded, TTL; shared by every clone).
-    instance_key_cache: Arc<InstanceKeyCache>,
+    /// The key engine of this process: start id, master key password ring, slot pools and the
+    /// unlocked-key cache (shared by every clone and by the post-relay module).
+    key_runtime: Arc<KeyRuntime>,
 }
 
 /// Production: https only, internal destinations refused. A `test-mode` build run by the AP E2E
@@ -146,8 +148,7 @@ impl AppModule {
         crate::post_relay_worker::PostRelayModule {
             db: self.pgpool.clone(),
             encryptor: self.key_encryptor.clone(),
-            cache: self.instance_key_cache.clone(),
-            password: self.password_provider.clone(),
+            key_runtime: self.key_runtime.clone(),
             origin: self.public_base_url.clone(),
             transport: self.post_relay_transport(),
         }
@@ -207,6 +208,12 @@ impl AppModule {
             dotenvy::var("PUBLIC_BASE_URL").unwrap_or_else(|_| "http://localhost:8080".to_string());
 
         let pgpool = PostgresDatabase::new().await?;
+        // The capacity of the key engine is decided right after the migration (which
+        // `PostgresDatabase::new` has applied) and before the master key versions are initialised.
+        let key_runtime = KeyRuntime::new(
+            Arc::new(PasswordRing::from_default_files()),
+            KeyOpsPools::at_startup(),
+        );
         let image_storage = S3ImageStorage::from_env().await?;
         let (readiness_policy, email_challenge_policy) =
             registration_protection_policies_from_env();
@@ -217,7 +224,8 @@ impl AppModule {
             post_relay_inbox_database: pgpool.inbox_intake_pool(),
             pgpool,
             password_provider: FilePasswordProvider::new(),
-            link_consent_sealer: HmacLinkConsentSealer::new(FilePasswordProvider::new()),
+            link_consent_sealer: HmacLinkConsentSealer::new(FilePasswordProvider::new())
+                .with_next(FilePasswordProvider::new().next_slot()),
             raw_key_generator: RsaRawGenerator,
             key_encryptor: Argon2Encryptor::default(),
             signer: RsaSigner,
@@ -244,7 +252,7 @@ impl AppModule {
             remote_actor_resolver: remote_actor_resolver(),
             enforcement_probe:
                 driver::registration_enforcement_probe::HttpKratosEnforcementProbe::from_env(),
-            instance_key_cache: Arc::new(InstanceKeyCache::default()),
+            key_runtime,
         })
     }
 
@@ -276,16 +284,40 @@ impl AppModule {
         keto_read_url: String,
         keto_write_url: String,
     ) -> error_stack::Result<Self, KernelError> {
+        let module = Self::new_for_test_database_without_engine(
+            pgpool,
+            hydra_admin_url,
+            kratos_public_url,
+            keto_read_url,
+            keto_write_url,
+        )
+        .await?;
+        module.start_key_engine_if_migrated().await;
+        Ok(module)
+    }
+
+    /// The same wiring without starting the key engine, for a test that points the module at its
+    /// own master key password with [`Self::with_password_provider`] (which starts it): starting it
+    /// first on the default password files would register a version of another password.
+    #[cfg(test)]
+    pub(crate) async fn new_for_test_database_without_engine(
+        pgpool: PostgresDatabase,
+        hydra_admin_url: String,
+        kratos_public_url: String,
+        keto_read_url: String,
+        keto_write_url: String,
+    ) -> error_stack::Result<Self, KernelError> {
         let image_storage = S3ImageStorage::from_env().await?;
         let public_base_url =
             dotenvy::var("PUBLIC_BASE_URL").unwrap_or_else(|_| "http://localhost:8080".to_string());
         let registration_flow_directory = KratosRegistrationFlowDirectory::new(&kratos_public_url);
-        Ok(Self {
+        let module = Self {
             home_origin_policy: driver::home_origin::HomeOriginAllowlist::from_env()?,
             post_relay_inbox_database: pgpool.inbox_intake_pool(),
             pgpool,
             password_provider: FilePasswordProvider::new(),
-            link_consent_sealer: HmacLinkConsentSealer::new(FilePasswordProvider::new()),
+            link_consent_sealer: HmacLinkConsentSealer::new(FilePasswordProvider::new())
+                .with_next(FilePasswordProvider::new().next_slot()),
             raw_key_generator: RsaRawGenerator,
             key_encryptor: Argon2Encryptor::default(),
             signer: RsaSigner,
@@ -323,8 +355,43 @@ impl AppModule {
                         admin_url: "http://localhost:65535/".to_string(),
                     },
                 ]),
-            instance_key_cache: Arc::new(InstanceKeyCache::default()),
-        })
+            key_runtime: KeyRuntime::new(
+                Arc::new(PasswordRing::from_default_files()),
+                KeyOpsPools::new(2),
+            ),
+        };
+        Ok(module)
+    }
+
+    /// Starts the key engine (initialises the master key versions when the database has none,
+    /// then observes) on a database that already has the key tables. A test database that is
+    /// created before those migrations (the cutover rehearsals) is left alone until it is migrated
+    /// and [`Self::restart_key_engine`] is called; a missing password file is reported and skipped
+    /// so that a test that never signs does not need one.
+    #[cfg(test)]
+    async fn start_key_engine_if_migrated(&self) {
+        use kernel::interfaces::database::DatabaseConnection;
+        let migrated: bool = match self.pgpool.connection().await {
+            Ok(mut connection) => {
+                sqlx::query_scalar("SELECT to_regclass('master_key_state') IS NOT NULL")
+                    .fetch_one(&mut *connection)
+                    .await
+                    .unwrap_or(false)
+            }
+            Err(_) => false,
+        };
+        if !migrated {
+            return;
+        }
+        if let Err(report) = application::key_ops::observer::start_key_engine(self).await {
+            eprintln!("the key engine did not start in this test module: {report:?}");
+        }
+    }
+
+    /// Starts the key engine after the test has migrated its database.
+    #[cfg(test)]
+    pub(crate) async fn restart_key_engine(&self) -> error_stack::Result<(), KernelError> {
+        application::key_ops::observer::start_key_engine(self).await
     }
 
     #[cfg(test)]
@@ -389,13 +456,22 @@ impl AppModule {
         self
     }
 
+    /// Points the module at another master key password file and starts the key engine on it
+    /// (initialises the master key versions of the database when it has none, then observes).
     #[cfg(test)]
-    pub(crate) fn with_password_provider(
+    pub(crate) async fn with_password_provider(
         mut self,
         password_provider: FilePasswordProvider,
     ) -> Self {
-        self.link_consent_sealer = HmacLinkConsentSealer::new(password_provider.clone());
+        self.link_consent_sealer = HmacLinkConsentSealer::new(password_provider.clone())
+            .with_next(password_provider.next_slot());
+        let (secrets, fallback) = password_provider.paths();
+        self.key_runtime = KeyRuntime::new(
+            Arc::new(PasswordRing::with_paths(secrets, fallback)),
+            KeyOpsPools::new(2),
+        );
         self.password_provider = password_provider;
+        self.start_key_engine_if_migrated().await;
         self
     }
 
@@ -606,9 +682,9 @@ impl kernel::interfaces::repository::DependOnRegistrationEnforcementProbeClient 
     }
 }
 
-impl DependOnInstanceKeyCache for AppModule {
-    fn instance_key_cache(&self) -> &InstanceKeyCache {
-        &self.instance_key_cache
+impl DependOnKeyRuntime for AppModule {
+    fn key_runtime(&self) -> &Arc<KeyRuntime> {
+        &self.key_runtime
     }
 }
 
@@ -654,5 +730,45 @@ impl AppModule {
         self.hydra_admin_client = HydraAdminClient::new(hydra_admin_url);
         self.kratos_session_client = KratosSessionClient::new(kratos_public_url);
         self
+    }
+}
+
+#[cfg(test)]
+mod key_runtime_tests {
+    use super::*;
+
+    /// PL-d: one key runtime per process. The module, its clones and the post-relay module share
+    /// the same slot pools and the same signing-key cache.
+    #[test_with::env(DATABASE_URL)]
+    #[tokio::test]
+    async fn the_module_and_the_post_relay_module_share_one_key_runtime() {
+        let module = AppModule::new_for_test_urls(
+            "http://localhost:65535".to_string(),
+            "http://localhost:65535".to_string(),
+            "http://localhost:65535".to_string(),
+            "http://localhost:65535".to_string(),
+        )
+        .await
+        .expect("AppModule init (is DATABASE_URL set?)");
+        let relay = module.post_relay_module();
+        let clone = module.clone();
+
+        assert!(Arc::ptr_eq(module.key_runtime(), &relay.key_runtime));
+        assert!(Arc::ptr_eq(module.key_runtime(), clone.key_runtime()));
+        assert!(Arc::ptr_eq(
+            module.key_runtime().pools(),
+            relay.key_runtime.pools()
+        ));
+    }
+
+    /// The start-up decision is made once, before anything is initialised, and the pools carry it.
+    #[test]
+    fn the_start_up_capacity_is_decided_and_carried_by_the_pools() {
+        let pools = KeyOpsPools::at_startup();
+        let capacity = pools.capacity().expect("decided at start-up");
+
+        assert!(capacity.concurrency >= 1);
+        assert_eq!(pools.key_capacity(), capacity.concurrency);
+        assert_eq!(pools.decrypt_capacity(), 2);
     }
 }

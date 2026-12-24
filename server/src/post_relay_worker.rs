@@ -1,15 +1,12 @@
 //! Minimal relay DI/worker. Operator commands instantiate this, never AppModule/Ory/S3.
-use application::instance_identity::{DependOnInstanceKeyCache, InstanceKeyCache};
+use application::key_ops::runtime::{DependOnKeyRuntime, KeyRuntime};
 use application::service::post_relay::delivery::RelayDelivery;
-use driver::crypto::{
-    Argon2Encryptor, FilePasswordProvider, RsaPreparedSignerFactory, RsaVerifier,
-};
+use driver::crypto::{Argon2Encryptor, RsaPreparedSignerFactory, RsaVerifier};
 use driver::database::PostgresDatabase;
 use driver::post_relay_delivery::HttpPostRelayTransport;
 use kernel::interfaces::config::{DependOnPublicBaseUrl, PublicBaseUrl};
 use kernel::interfaces::crypto::{
-    DependOnKeyEncryptor, DependOnPasswordProvider, DependOnPreparedSignerFactory,
-    DependOnSignatureVerifier,
+    DependOnKeyEncryptor, DependOnPreparedSignerFactory, DependOnSignatureVerifier,
 };
 use kernel::interfaces::post_relay::DependOnPostRelayTransport;
 use kernel::KernelError;
@@ -21,26 +18,19 @@ use tokio::sync::watch;
 pub(crate) struct PostRelayModule {
     pub(crate) db: PostgresDatabase,
     pub(crate) encryptor: Argon2Encryptor,
-    pub(crate) cache: Arc<InstanceKeyCache>,
-    pub(crate) password: FilePasswordProvider,
+    pub(crate) key_runtime: Arc<KeyRuntime>,
     pub(crate) origin: PublicBaseUrl,
     pub(crate) transport: HttpPostRelayTransport,
 }
 kernel::impl_database_delegation!(PostRelayModule, db, PostgresDatabase);
-impl DependOnInstanceKeyCache for PostRelayModule {
-    fn instance_key_cache(&self) -> &InstanceKeyCache {
-        &self.cache
+impl DependOnKeyRuntime for PostRelayModule {
+    fn key_runtime(&self) -> &Arc<KeyRuntime> {
+        &self.key_runtime
     }
 }
 impl DependOnPublicBaseUrl for PostRelayModule {
     fn public_base_url(&self) -> &PublicBaseUrl {
         &self.origin
-    }
-}
-impl DependOnPasswordProvider for PostRelayModule {
-    type PasswordProvider = FilePasswordProvider;
-    fn password_provider(&self) -> &FilePasswordProvider {
-        &self.password
     }
 }
 impl DependOnKeyEncryptor for PostRelayModule {
@@ -159,8 +149,10 @@ mod tests {
         PostRelayModule {
             db: PostgresDatabase::from_pool(d.pool.clone()),
             encryptor: Argon2Encryptor::default(),
-            cache: Arc::new(InstanceKeyCache::default()),
-            password: FilePasswordProvider::new(),
+            key_runtime: KeyRuntime::new(
+                Arc::new(driver::crypto::PasswordRing::from_default_files()),
+                application::key_ops::pool::KeyOpsPools::new(2),
+            ),
             origin: PublicBaseUrl::new("https://emumet.example".into()),
             transport: HttpPostRelayTransport::new(
                 driver::home_origin::HomeOriginAllowlist::from_json("[]").unwrap(),

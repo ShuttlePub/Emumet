@@ -132,7 +132,9 @@ async fn actor_document_publishes_the_profile_key() {
         "the actor document is where the Profile public key is obtained"
     );
     assert_eq!(actor["publicKey"]["id"].as_str(), Some(key_id.as_str()));
-    assert!(key_id.ends_with("#main-key"));
+    // The keyId is the stored value `{actor}#key-{opaque}`, never a fixed string.
+    let actor_id = actor["id"].as_str().expect("actor id");
+    assert!(key_id.starts_with(&format!("{actor_id}#key-")), "{key_id}");
 }
 
 #[tokio::test]
@@ -250,7 +252,10 @@ async fn outbound_follow_delivers_a_follow_signed_with_the_profile_key() {
         .as_str()
         .expect("key id")
         .to_string();
-    assert_eq!(key_id, format!("{actor_url}#main-key"));
+    let (stored_key_id, _encrypted, _public_pem) =
+        db::active_profile_key(&account.profile_id).await;
+    assert_eq!(key_id, stored_key_id);
+    assert!(key_id.starts_with(&format!("{actor_url}#key-")), "{key_id}");
     let verified = verify_activity_signature(
         &activity,
         &key_id,

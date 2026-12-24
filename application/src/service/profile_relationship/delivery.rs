@@ -60,7 +60,13 @@ pub enum ProfileDeliveryStep {
     DomainBlocked,
     /// 送信の直前に lease を失っていた (期限切れ・他 worker による回収)。送信していない。
     LeaseLost,
+    /// 署名に使う鍵をこのプロセスが読めない (縮退中、または鍵の版が見えない)。送信しておらず、
+    /// 試行に数えずに job を戻した (E1 D2)。
+    Deferred,
 }
+
+/// 試行に数えずに戻した job が再び due になるまでの時間。
+const KEY_UNAVAILABLE_RETRY_DELAY: time::Duration = time::Duration::seconds(30);
 
 /// 時刻・乱数・停止判定の注入点。
 pub struct ProfileDeliveryEnv<'a> {
@@ -84,6 +90,8 @@ pub struct ProfileDeliveryCycleReport {
     pub domain_blocked: u32,
     /// 送信中に lease を失い結果を記録しなかった。
     pub lease_lost: u32,
+    /// 署名の鍵を読めず、送信せずに試行に数えず戻した (縮退中など)。
+    pub deferred: u32,
 }
 
 fn host_header(url: &reqwest::Url) -> Option<String> {
@@ -231,6 +239,26 @@ pub trait DeliverProfileActivitiesUseCase:
             {
                 Ok(signature) => signature,
                 Err(error) => {
+                    if matches!(
+                        crate::key_ops::signing::unavailable(&error),
+                        Some(
+                            crate::key_ops::signing::SigningUnavailable::Degraded
+                                | crate::key_ops::signing::SigningUnavailable::VersionUnavailable
+                        )
+                    ) {
+                        tracing::warn!(error = ?error, "profile delivery deferred: signing key unreadable");
+                        let now = clock();
+                        let mut connection = self.database_connection().connection().await?;
+                        self.profile_delivery_job_repository()
+                            .defer_uncounted(
+                                &mut connection,
+                                claim,
+                                now,
+                                KEY_UNAVAILABLE_RETRY_DELAY,
+                            )
+                            .await?;
+                        return Ok(ProfileDeliveryStep::Deferred);
+                    }
                     tracing::warn!(error = ?error, "profile delivery signing failed");
                     return Ok(ProfileDeliveryStep::Observed(
                         ProfileSendObservation::SigningFailed,
@@ -356,6 +384,10 @@ pub trait DeliverProfileActivitiesUseCase:
                     ProfileDeliveryStep::LeaseLost => {
                         report.attempted += 1;
                         report.lease_lost += 1;
+                        continue;
+                    }
+                    ProfileDeliveryStep::Deferred => {
+                        report.deferred += 1;
                         continue;
                     }
                 };

@@ -91,10 +91,20 @@ async fn run_server(shutdown_deadline: &mut Option<std::time::Instant>) -> Resul
     // Applies the migrations (the in-place cutover migration included), then generates the actor
     // keys of Profiles that have none. Both happen before any worker or route is started.
     let app = AppModule::new().await?;
+    // Start-up order of the key engine (E1-P IN1): capacity (decided in `AppModule::new`, right
+    // after the migration) -> master key versions -> first observation -> the instance actor
+    // identity and its key (W4) -> the actor keys of Profiles that have none (W3, self-repair).
+    // A configuration that cannot work (no current password file, key ciphertext without a version,
+    // a different PUBLIC_BASE_URL) stops the start-up; an undecryptable key or a version this process
+    // cannot see does not: the process starts degraded and nothing is regenerated.
+    application::key_ops::observer::start_key_engine(&app).await?;
+    let _key_observer = application::key_ops::observer::spawn_observer(app.clone());
+    let instance = instance_identity::provision_instance_identity(&app).await?;
+    let _deferred_instance_identity = instance
+        .deferred
+        .then(|| instance_identity::spawn_deferred_instance_identity(app.clone()));
     cutover::provision_profile_keys(&app).await?;
-    // The instance actor identity and its key (post-relay signer). Nothing is repaired: a different
-    // PUBLIC_BASE_URL or a key that cannot be decrypted stops the start-up here.
-    instance_identity::provision_instance_identity(&app).await?;
+    let _profile_key_self_repair = cutover::spawn_profile_key_self_repair(app.clone());
     // The migrations and the key provisioning above are never interrupted half way. A stop request
     // that arrived meanwhile is honoured now, before any worker or listener exists.
     if shutdown.is_requested() {

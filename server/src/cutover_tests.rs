@@ -80,6 +80,15 @@ struct Local {
 }
 
 impl Rehearsal {
+    /// The production start-up steps in order: the remaining migrations, then the key engine.
+    async fn migrate(&self) {
+        self.iso.apply_reset().await;
+        self.module
+            .restart_key_engine()
+            .await
+            .expect("the key engine starts on the migrated database");
+    }
+
     async fn new() -> Self {
         kernel::ensure_generator_initialized();
         let iso = IsolatedDatabase::create_before_cutover().await;
@@ -98,7 +107,7 @@ impl Rehearsal {
                 .mount(&peer)
                 .await;
         }
-        let module = AppModule::new_for_test_database(
+        let module = AppModule::new_for_test_database_without_engine(
             iso.database.clone(),
             "http://localhost:65535".to_string(),
             "http://localhost:65535".to_string(),
@@ -112,7 +121,8 @@ impl Rehearsal {
         .with_password_provider(FilePasswordProvider::with_paths(
             password.path(),
             password.path(),
-        ));
+        ))
+        .await;
         let host_id = AuthHostId::default();
         let mut executor = module.database_connection().connection().await.unwrap();
         module
@@ -282,6 +292,10 @@ impl Rehearsal {
                 || table == "profile_federation_resets"
                 || table == "_sqlx_migrations"
                 || table == "profile_signing_keys"
+                // The key engine's own bookkeeping (versions, state, observations, notices) is
+                // written by the start-up that `migrate` performs; it is not retained federation data.
+                || table.starts_with("master_key_")
+                || table == "key_notifications"
             {
                 continue;
             }
@@ -305,6 +319,20 @@ impl Rehearsal {
         .fetch_all(&self.iso.pool)
         .await
         .unwrap()
+    }
+
+    /// The keyId stored for the actor (`{actor}#key-{opaque}`): the value the actor document and
+    /// the signature carry.
+    async fn stored_key_id(&self, actor_url: &str) -> String {
+        let key_id: String = sqlx::query_scalar(
+            "SELECT key_id_uri FROM profile_signing_keys WHERE key_id_uri LIKE $1",
+        )
+        .bind(format!("{actor_url}#key-%"))
+        .fetch_one(&self.iso.pool)
+        .await
+        .unwrap();
+        assert!(key_id.starts_with(&format!("{actor_url}#key-")), "{key_id}");
+        key_id
     }
 
     async fn get_json(&self, uri: &str) -> (StatusCode, Value) {
@@ -354,7 +382,7 @@ async fn cutover_rehearsal_resets_only_legacy_data_and_provisions_keys_once() {
     }
 
     // Step 1 (the new binary's start): the remaining migrations.
-    r.iso.apply_reset().await;
+    r.migrate().await;
 
     assert_eq!(r.legacy_counts().await, vec![0; RESET_TARGETS.len()]);
     assert_eq!(
@@ -378,7 +406,7 @@ async fn cutover_rehearsal_resets_only_legacy_data_and_provisions_keys_once() {
     // A restart (or a second process) repeats both steps: nothing is erased or regenerated.
     r.seed_legacy_federation(&alice).await;
     let legacy_after_cutover = r.legacy_counts().await;
-    r.iso.apply_reset().await;
+    r.migrate().await;
     r.iso.rerun_reset_sql().await;
     let report = provision_profile_keys(&r.module).await.unwrap();
     assert_eq!(report.created, 0, "no key is generated twice");
@@ -408,7 +436,7 @@ async fn migrated_profiles_are_actors_with_a_verifiable_key_and_deliver_a_signed
     let r = Rehearsal::new().await;
     // Usernames with every character the format allows beyond letters and digits.
     let alice = r.seed_local("alice.b_c-d").await;
-    r.iso.apply_reset().await;
+    r.migrate().await;
     assert_eq!(provision_profile_keys(&r.module).await.unwrap().created, 1);
 
     // The actor document and WebFinger of the migrated Profile resolve, and the document
@@ -423,7 +451,10 @@ async fn migrated_profiles_are_actors_with_a_verifiable_key_and_deliver_a_signed
     let key_rows = r.key_rows().await;
     let public_pem = key_rows[0].3.clone();
     assert_eq!(actor["publicKey"]["publicKeyPem"], public_pem.as_str());
-    assert_eq!(actor["publicKey"]["id"], format!("{url}#main-key").as_str());
+    assert_eq!(
+        actor["publicKey"]["id"],
+        r.stored_key_id(&url).await.as_str()
+    );
     let host = url::Url::parse(&url).unwrap();
     let host = match host.port() {
         Some(port) => format!("{}:{port}", host.host_str().unwrap()),
@@ -503,7 +534,7 @@ async fn migrated_profiles_are_actors_with_a_verifiable_key_and_deliver_a_signed
         .collect();
     assert_eq!(inbox_requests.len(), 1);
     let request = &inbox_requests[0];
-    let key_id = format!("{url}#main-key");
+    let key_id = r.stored_key_id(&url).await;
     let mut verifier = HttpSignatureVerifierImpl::new().unwrap();
     verifier.cache_actor_key(&key_id, public_pem);
     let headers: HashMap<String, String> = request
@@ -553,7 +584,7 @@ async fn account_and_organization_profile_creation_generate_the_profile_key_only
         .respond_with(ResponseTemplate::new(201))
         .mount(&keto)
         .await;
-    let module = AppModule::new_for_test_database(
+    let module = AppModule::new_for_test_database_without_engine(
         iso.database.clone(),
         "http://localhost:65535".to_string(),
         "http://localhost:65535".to_string(),
@@ -565,7 +596,8 @@ async fn account_and_organization_profile_creation_generate_the_profile_key_only
     .with_password_provider(FilePasswordProvider::with_paths(
         password.path(),
         password.path(),
-    ));
+    ))
+    .await;
     let host_id = AuthHostId::default();
     let auth_account_id = AuthAccountId::default();
     {
@@ -626,9 +658,7 @@ async fn account_and_organization_profile_creation_generate_the_profile_key_only
         1,
         "the Profile has exactly one key from creation"
     );
-    assert!(keys[0]
-        .0
-        .ends_with(&format!("/ap/profiles/{nanoid}#main-key")));
+    assert!(keys[0].0.contains(&format!("/ap/profiles/{nanoid}#key-")));
     assert!(keys[0].1.is_none());
     let legacy_keys: i64 = sqlx::query_scalar("SELECT count(*) FROM signing_keys")
         .fetch_one(&iso.pool)

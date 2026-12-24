@@ -77,7 +77,8 @@ impl Harness {
         .with_password_provider(FilePasswordProvider::with_paths(
             password.path(),
             password.path(),
-        ));
+        ))
+        .await;
         let keys = generate_test_keys();
         let host_id = AuthHostId::default();
         let auth_host = AuthHostBuilder::new()

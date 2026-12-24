@@ -349,7 +349,7 @@ async fn setup() -> (
     Profile,
 ) {
     let env = Env::new().await;
-    let (mut m, kdf) = env.process();
+    let (mut m, kdf) = env.process().await;
     m.ensure_instance_identity().await.unwrap();
     let peer = MockServer::start().await;
     Mock::given(wiremock::matchers::method("POST"))

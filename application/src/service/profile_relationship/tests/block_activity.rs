@@ -161,7 +161,7 @@ async fn a_block_delivers_a_signed_block_whose_object_is_the_blocked_actor() {
     deliver_all(&env).await;
     let requests = env.inbox_requests().await;
     assert_eq!(requests.len(), 1);
-    let key_id = format!("{LOCAL_BASE}/ap/profiles/{}#main-key", alice.nanoid);
+    let key_id = env.stored_key_id(&alice.nanoid).await;
     assert_eq!(
         verify(&env, &requests[0], &key_id, &public_key).await,
         SignatureVerificationResult::Valid { key_id }
@@ -236,7 +236,7 @@ async fn unblocking_after_the_block_was_delivered_sends_an_undo_that_embeds_it()
     deliver_all(&env).await;
     let requests = env.inbox_requests().await;
     assert_eq!(types_received(&env).await, vec!["Undo".to_string()]);
-    let key_id = format!("{LOCAL_BASE}/ap/profiles/{}#main-key", alice.nanoid);
+    let key_id = env.stored_key_id(&alice.nanoid).await;
     assert_eq!(
         verify(&env, &requests[0], &key_id, &public_key).await,
         SignatureVerificationResult::Valid { key_id }

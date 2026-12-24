@@ -87,6 +87,7 @@ async fn case13_p0_p1_p2_p4_x_three_revokers_x_auto_and_operator() {
     })
     .await;
     let module = TestModule::new(w.db.iso.database.clone(), &w.server.dir, &w.receiver.origin);
+    module.observe().await;
     let mut combo = 0u32;
     for manual in [false, true] {
         for path in 0..3u8 {
@@ -299,6 +300,7 @@ async fn case15_worker_past_its_absolute_send_deadline_does_not_send() {
     })
     .await;
     let module = TestModule::new(w.db.iso.database.clone(), &w.server.dir, &w.receiver.origin);
+    module.observe().await;
     let a = w.linked("c15", 0).await;
     admit(&w, &a, "late worker").await;
     let (worker, pause) = module.paused_worker(2);

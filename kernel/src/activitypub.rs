@@ -5,6 +5,7 @@
 //! These are domain-agnostic serialization models — no database or
 //! business logic is included.
 
+use crate::entity::KeyOpaque;
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
@@ -105,9 +106,10 @@ impl ActorUrlBuilder {
         format!("{}/following", self.actor_id())
     }
 
-    /// Signing key URI (`{actor_id}#main-key`).
-    pub fn key_id(&self) -> String {
-        format!("{}#main-key", self.actor_id())
+    /// Signing key URI (`{actor_id}#key-{opaque}`). The opaque part is random and generated once per
+    /// key; it is stored with the key and never derived again.
+    pub fn key_id(&self, opaque: &KeyOpaque) -> String {
+        format!("{}#key-{}", self.actor_id(), opaque)
     }
 }
 
@@ -471,9 +473,10 @@ mod tests {
             urls.following(),
             "https://example.com/ap/profiles/p1nano/following"
         );
+        let opaque = KeyOpaque::parse("k3yOpaqueValue0123").unwrap();
         assert_eq!(
-            urls.key_id(),
-            "https://example.com/ap/profiles/p1nano#main-key"
+            urls.key_id(&opaque),
+            "https://example.com/ap/profiles/p1nano#key-k3yOpaqueValue0123"
         );
         // The Account based builder is unchanged.
         assert_eq!(
@@ -500,9 +503,10 @@ mod tests {
             urls.following(),
             "https://example.com/ap/accounts/abc123/following"
         );
+        let opaque = KeyOpaque::parse("k3yOpaqueValue0123").unwrap();
         assert_eq!(
-            urls.key_id(),
-            "https://example.com/ap/accounts/abc123#main-key"
+            urls.key_id(&opaque),
+            "https://example.com/ap/accounts/abc123#key-k3yOpaqueValue0123"
         );
     }
 
@@ -511,9 +515,10 @@ mod tests {
         let urls = ActorUrlBuilder::new("https://example.com///", "abc123");
 
         assert_eq!(urls.actor_id(), "https://example.com/ap/accounts/abc123");
+        let opaque = KeyOpaque::parse("k3yOpaqueValue0123").unwrap();
         assert_eq!(
-            urls.key_id(),
-            "https://example.com/ap/accounts/abc123#main-key"
+            urls.key_id(&opaque),
+            "https://example.com/ap/accounts/abc123#key-k3yOpaqueValue0123"
         );
     }
 

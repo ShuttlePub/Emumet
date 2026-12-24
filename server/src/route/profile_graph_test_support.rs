@@ -344,7 +344,10 @@ impl GraphWorld {
         if !actor {
             // Creation always gives a Profile its username and key; tests that need a Profile
             // that is not an actor (a pre-cutover Profile) strip both.
-            sqlx::query("DELETE FROM profile_signing_keys WHERE profile_id = $1")
+            sqlx::query(
+                "UPDATE profile_signing_keys SET revoked_at = NOW(), encrypted_private_key = NULL, \
+                 erased_at = NOW(), revision = revision + 1 WHERE profile_id = $1",
+            )
                 .bind(profile.id.as_ref())
                 .execute(self.pool())
                 .await
