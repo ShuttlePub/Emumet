@@ -253,13 +253,30 @@ async fn start_in_transaction<D: KeyRotating>(
             ));
         }
     }
-    // R5: one primary operation at a time (R4, a request into a re-encryption, comes with S5).
+    // R4: while a re-encryption is the primary operation (whatever its phase or interruption) the
+    // rebuild becomes requests of it. R5: any other primary operation makes it busy.
     if let Some(primary) = repository
         .unfinished_operations(conn)
         .await?
         .into_iter()
         .find(|operation| operation.class == OperationClass::Primary)
     {
+        if primary.kind == OperationKind::Reencrypt {
+            let items: Vec<(KeyRecord, String)> = records
+                .iter()
+                .cloned()
+                .zip(request.items.iter().map(|item| item.planned_opaque.clone()))
+                .collect();
+            return crate::key_ops::reencrypt::accept_requests(
+                deps,
+                conn,
+                primary.id,
+                &items,
+                request.initiator,
+                &request.reason,
+            )
+            .await;
+        }
         return Ok(StartOutcome::Busy(
             busy_info(deps, conn, &records[0].owner, primary.id).await?,
         ));
@@ -275,6 +292,8 @@ async fn start_in_transaction<D: KeyRotating>(
                 initiator: request.initiator,
                 reason: request.reason.clone(),
                 stage: "preparing".to_string(),
+                phase: None,
+                write_version: None,
             },
             now,
         )

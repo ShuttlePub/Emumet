@@ -12,6 +12,8 @@ mod decision;
 mod degraded;
 mod pools;
 mod rebuild;
+mod recovery;
+mod reencrypt;
 mod rotation;
 mod selection;
 mod startup;

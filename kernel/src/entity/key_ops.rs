@@ -355,12 +355,67 @@ pub struct Operation {
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
     pub finished_at: Option<OffsetDateTime>,
+    /// `reencrypting` or `recovery` for a re-encryption (E1-0 1.3), else `None`.
+    pub phase: Option<OperationPhase>,
+    /// The version a re-encryption converts to (W; N in a recovery).
+    pub write_version: Option<MasterKeyVersionId>,
+    /// `[{"version": v, "lease_epoch": e}]`: C-25 values accepted (E1-P RE5). Never a password.
+    pub held_versions: serde_json::Value,
+    /// `[{"boot_id": ..., "version": ...}]`: what an interruption waits for (E1-P RE3).
+    pub interrupt_causes: serde_json::Value,
 }
 
 impl Operation {
     pub fn is_unfinished(&self) -> bool {
         self.state != OperationState::Completed
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OperationPhase {
+    Reencrypting,
+    Recovery,
+}
+
+impl OperationPhase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reencrypting => "reencrypting",
+            Self::Recovery => "recovery",
+        }
+    }
+
+    pub fn parse(raw: &str) -> error_stack::Result<Self, KernelError> {
+        match raw {
+            "reencrypting" => Ok(Self::Reencrypting),
+            "recovery" => Ok(Self::Recovery),
+            other => Err(Report::new(KernelError::Internal)
+                .attach_printable(format!("unknown operation phase: {other}"))),
+        }
+    }
+}
+
+/// One request of a rebuild into a re-encryption (R4, E1-P RB1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyRequest {
+    pub id: i64,
+    pub operation_id: OperationId,
+    pub unit_id: UnitId,
+    pub owner: KeyOwner,
+    pub old_key_id: String,
+    pub planned_opaque: String,
+    /// `open`, `done` or `ended_by_recovery`.
+    pub state: String,
+    pub new_key_id_uri: Option<String>,
+}
+
+/// The ciphertext of a key row as stored, with what the write-back CAS needs (E1-0 section 4).
+#[derive(Debug, Clone)]
+pub struct StoredCiphertext {
+    pub revision: i64,
+    pub pw_version: Option<MasterKeyVersionId>,
+    pub marked: bool,
+    pub ciphertext: crate::crypto::EncryptedPrivateKey,
 }
 
 #[derive(Debug, Clone)]
@@ -370,6 +425,8 @@ pub struct NewOperation {
     pub initiator: Initiator,
     pub reason: String,
     pub stage: String,
+    pub phase: Option<OperationPhase>,
+    pub write_version: Option<MasterKeyVersionId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -464,6 +521,8 @@ pub enum UnitOutcome {
     SkippedMarked,
     NoActor,
     Restricted,
+    /// A declaration of loss ended the unit before it switched (E1-R DE2).
+    OperationEnded,
 }
 
 impl UnitOutcome {
@@ -474,6 +533,7 @@ impl UnitOutcome {
             Self::SkippedMarked => "skipped_marked",
             Self::NoActor => "no_actor",
             Self::Restricted => "restricted",
+            Self::OperationEnded => "operation_ended",
         }
     }
 
@@ -484,6 +544,7 @@ impl UnitOutcome {
             "skipped_marked" => Self::SkippedMarked,
             "no_actor" => Self::NoActor,
             "restricted" => Self::Restricted,
+            "operation_ended" => Self::OperationEnded,
             other => {
                 return Err(Report::new(KernelError::Internal)
                     .attach_printable(format!("unknown unit outcome: {other}")))

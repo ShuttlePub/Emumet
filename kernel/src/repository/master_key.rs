@@ -199,6 +199,44 @@ pub trait MasterKeyRepository: Sync + Send + 'static {
         kind: &str,
     ) -> impl Future<Output = error_stack::Result<Vec<(String, String)>, KernelError>> + Send;
 
+    /// Lock point (5) FOR UPDATE: the state row. A transaction that holds it waits for the
+    /// in-flight writers of key ciphertext and fails the writers that start later under an older
+    /// write version (E1-P G1).
+    fn lock_state(
+        &self,
+        executor: &mut Self::Connection,
+    ) -> impl Future<Output = error_stack::Result<MasterKeyState, KernelError>> + Send;
+
+    /// Registers a version (the caller holds (5) FOR UPDATE).
+    fn register_version(
+        &self,
+        executor: &mut Self::Connection,
+        salt: &[u8],
+        fingerprint: &[u8],
+    ) -> impl Future<Output = error_stack::Result<MasterKeyVersionId, KernelError>> + Send;
+
+    /// Sets the write version and bumps `gen`; returns the new generation (the caller holds (5)
+    /// FOR UPDATE).
+    fn set_write_version(
+        &self,
+        executor: &mut Self::Connection,
+        version: MasterKeyVersionId,
+    ) -> impl Future<Output = error_stack::Result<i64, KernelError>> + Send;
+
+    /// Declares versions lost.
+    fn mark_versions_lost(
+        &self,
+        executor: &mut Self::Connection,
+        versions: &[MasterKeyVersionId],
+    ) -> impl Future<Output = error_stack::Result<(), KernelError>> + Send;
+
+    /// The `(operation id, confirm_epoch)` of every unfinished re-encryption that is in its
+    /// confirmation stage (what O1 reads, E1-P OB2).
+    fn confirming_epochs(
+        &self,
+        executor: &mut Self::Connection,
+    ) -> impl Future<Output = error_stack::Result<Vec<(i64, i64)>, KernelError>> + Send;
+
     /// Appends an audit event (`initiator` is `system`, `admin`, `cli` or `test`).
     fn append_event(
         &self,

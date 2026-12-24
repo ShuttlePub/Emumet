@@ -108,6 +108,13 @@ pub trait MasterKeyRing: Send + Sync {
     /// The password of the `current` slot, for the first registration of a version (IN2).
     fn current_password(&self) -> Result<Zeroizing<Vec<u8>>, KernelError>;
 
+    /// Compares `candidate` with the usable `next` slot in constant time. `None` when the slot is
+    /// absent or unusable (E1-P F3 (1)).
+    fn next_matches(&self, candidate: &[u8]) -> Option<bool>;
+
+    /// Compares two byte strings in constant time (a password and a registered fingerprint).
+    fn constant_time_eq(&self, a: &[u8], b: &[u8]) -> bool;
+
     /// A fingerprint of `password` under `salt` (Argon2id, 32 bytes).
     fn fingerprint(&self, password: &[u8], salt: &[u8]) -> Result<Vec<u8>, KernelError>;
 

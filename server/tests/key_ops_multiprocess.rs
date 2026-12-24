@@ -24,6 +24,11 @@ const TOKEN: &str = "mp1-process-test-token";
 const PASSWORD: &[u8] = b"mp1-process-test-only-password";
 const PUBLIC: &str = "https://emumet.example";
 
+fn write_secret(path: &std::path::Path, content: &[u8]) {
+    std::fs::write(path, content).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
 fn database_url(db: &IsolatedDatabase) -> String {
     let mut url =
         url::Url::parse(&std::env::var("DATABASE_URL").expect("MP-1 needs DATABASE_URL")).unwrap();
@@ -48,10 +53,21 @@ struct Process {
 
 impl Process {
     async fn start(db: &IsolatedDatabase, worker_id: u32, ory: &str) -> Self {
+        Self::start_with(db, worker_id, ory, None).await
+    }
+
+    /// A process whose `master-key-password.next` already holds `next` (when given).
+    async fn start_with(
+        db: &IsolatedDatabase,
+        worker_id: u32,
+        ory: &str,
+        next: Option<&[u8]>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let password = dir.path().join("master-key-password");
-        std::fs::write(&password, PASSWORD).unwrap();
-        std::fs::set_permissions(password, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_secret(&dir.path().join("master-key-password"), PASSWORD);
+        if let Some(next) = next {
+            write_secret(&dir.path().join("master-key-password.next"), next);
+        }
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -114,6 +130,11 @@ impl Process {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// Puts the next password in this process's slot (it is noticed by the next observation).
+    fn place_next(&self, next: &[u8]) {
+        write_secret(&self._dir.path().join("master-key-password.next"), next);
     }
 
     fn logs(&self) -> String {
@@ -383,4 +404,214 @@ async fn mp1_a_warm_process_follows_another_process_rotation_lock_and_mark() {
     // The other owner is unaffected in both processes.
     let unaffected = p.sign(&format!("profile:{other}")).await;
     assert_eq!(unaffected["result"], "signed", "{unaffected}");
+}
+
+const NEXT_PASSWORD: &[u8] = b"mp2-process-test-only-next-password";
+
+impl Process {
+    /// I-5: preview, then start with the digest, as the confirmation of C-21 does.
+    async fn reencrypt(&self, password: &[u8]) -> Value {
+        let password = String::from_utf8(password.to_vec()).unwrap();
+        let preview = self
+            .call(
+                reqwest::Method::POST,
+                "/__test__/keys/reencrypt/preview",
+                Some(json!({ "password": password })),
+            )
+            .await;
+        assert_eq!(preview["outcome"], "preview", "{preview}");
+        assert!(
+            !preview.to_string().contains(&password),
+            "the password must not come back"
+        );
+        self.call(
+            reqwest::Method::POST,
+            "/__test__/keys/reencrypt/start",
+            Some(json!({
+                "password": password,
+                "expected_digest": preview["digest"],
+                "reason": "mp-2",
+            })),
+        )
+        .await
+    }
+}
+
+async fn rows_under(db: &IsolatedDatabase, version: i64) -> i64 {
+    sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM profile_signing_keys WHERE pw_version = $1 \
+                  AND encrypted_private_key IS NOT NULL) \
+              + (SELECT count(*) FROM instance_signing_keys WHERE pw_version = $1 \
+                  AND encrypted_private_key IS NOT NULL)",
+    )
+    .bind(version)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap()
+}
+
+async fn operation_row(db: &IsolatedDatabase, operation: i64) -> (String, Option<String>, i64) {
+    sqlx::query_as("SELECT state, interrupt_reason, lease_epoch FROM key_operations WHERE id = $1")
+        .bind(operation)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+}
+
+async fn wait_operation<F: Fn(&(String, Option<String>, i64)) -> bool>(
+    db: &IsolatedDatabase,
+    operation: i64,
+    what: &str,
+    bound: Duration,
+    done: F,
+) -> (String, Option<String>, i64) {
+    let started = Instant::now();
+    loop {
+        let row = operation_row(db, operation).await;
+        if done(&row) {
+            return row;
+        }
+        assert!(
+            started.elapsed() < bound,
+            "the operation did not reach `{what}`: {row:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+#[tokio::test]
+async fn mp2_the_re_encryption_is_not_done_while_a_live_process_cannot_see_the_new_password() {
+    let db = IsolatedDatabase::create().await;
+    let profiles = [
+        seed_profile(&db, "mp2_a").await,
+        seed_profile(&db, "mp2_b").await,
+    ];
+    let refused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let ory = format!("http://{}", refused.local_addr().unwrap());
+    drop(refused);
+
+    // P reads the current password and the next one, Q only the current one.
+    let p = Process::start_with(&db, 31, &ory, Some(NEXT_PASSWORD)).await;
+    let q = Process::start(&db, 32, &ory).await;
+    let total = rows_under(&db, 1).await;
+    assert_eq!(
+        total,
+        profiles.len() as i64 + 1,
+        "two Profile keys and the instance key"
+    );
+
+    let started = p.reencrypt(NEXT_PASSWORD).await;
+    assert_eq!(started["outcome"], "started", "{started}");
+    let operation = started["operation_id"].as_i64().unwrap();
+    // The conversion needs only P. The operation then stays open, because Q is alive and cannot
+    // see the new version.
+    // (It is interrupted for an instant before P has observed the new version, with no process as
+    // the cause; the state to wait for is the one where every row is converted and Q is the cause.)
+    let waited = Instant::now();
+    loop {
+        let row = operation_row(&db, operation).await;
+        let causes: Value =
+            sqlx::query_scalar("SELECT interrupt_causes FROM key_operations WHERE id = $1")
+                .bind(operation)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        if rows_under(&db, 1).await == 0
+            && row.0 == "interrupted"
+            && row.1.as_deref() == Some("next_missing")
+            && causes.as_array().is_some_and(|causes| causes.len() == 1)
+        {
+            break;
+        }
+        assert!(
+            waited.elapsed() < Duration::from_secs(90),
+            "never waiting for Q with every row converted: {row:?} {causes}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(rows_under(&db, 2).await, total);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_ne!(
+        operation_row(&db, operation).await.0,
+        "completed",
+        "Q is alive and cannot see the new version"
+    );
+
+    // Q is given the next password: it notices the file at its next observation and the
+    // operation completes by itself.
+    q.place_next(NEXT_PASSWORD);
+    wait_operation(
+        &db,
+        operation,
+        "completed",
+        Duration::from_secs(120),
+        |row| row.0 == "completed",
+    )
+    .await;
+    // Both processes sign with every key under the new version.
+    for process in [&p, &q] {
+        for profile in profiles {
+            let signed = process.sign(&format!("profile:{profile}")).await;
+            assert_eq!(signed["result"], "signed", "{signed}");
+        }
+        assert_eq!(process.sign("instance").await["result"], "signed");
+    }
+}
+
+#[tokio::test]
+async fn mp2_a_runner_that_was_killed_is_replaced_and_the_restarted_process_does_not_write() {
+    let db = IsolatedDatabase::create().await;
+    let mut profiles = Vec::new();
+    for index in 0..8 {
+        profiles.push(seed_profile(&db, &format!("mp2_k{index}")).await);
+    }
+    let refused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let ory = format!("http://{}", refused.local_addr().unwrap());
+    drop(refused);
+
+    let mut p = Process::start_with(&db, 41, &ory, Some(NEXT_PASSWORD)).await;
+    let q = Process::start_with(&db, 42, &ory, Some(NEXT_PASSWORD)).await;
+    let total = rows_under(&db, 1).await;
+    let started = p.reencrypt(NEXT_PASSWORD).await;
+    assert_eq!(started["outcome"], "started", "{started}");
+    let operation = started["operation_id"].as_i64().unwrap();
+    // As soon as the first row has been converted the runner is killed (SIGKILL: no lease is given
+    // back). Which process runs the operation is decided by the lease, so the one that happens to
+    // hold it may be Q; the other process then carries the operation to its end all the same.
+    let killed = Instant::now();
+    loop {
+        if rows_under(&db, 2).await > 0 || operation_row(&db, operation).await.0 == "completed" {
+            break;
+        }
+        assert!(
+            killed.elapsed() < Duration::from_secs(60),
+            "no row converted"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    p.child.kill().await.unwrap();
+    let converted_at_kill = rows_under(&db, 2).await;
+    let finished = wait_operation(
+        &db,
+        operation,
+        "completed",
+        Duration::from_secs(300),
+        |row| row.0 == "completed",
+    )
+    .await;
+    assert_eq!(rows_under(&db, 1).await, 0);
+    assert_eq!(rows_under(&db, 2).await, total);
+    assert!(converted_at_kill <= total);
+
+    // The restarted process starts with a new start id: it can sign with every key, and it takes
+    // nothing of the finished operation (its lease epoch does not move).
+    let restarted = Process::start_with(&db, 41, &ory, Some(NEXT_PASSWORD)).await;
+    for profile in profiles {
+        let signed = restarted.sign(&format!("profile:{profile}")).await;
+        assert_eq!(signed["result"], "signed", "{signed}");
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(operation_row(&db, operation).await, finished);
+    assert_eq!(rows_under(&db, 2).await, total);
+    drop(q);
 }

@@ -37,20 +37,20 @@ pub enum DriveOutcome {
 }
 
 #[derive(Debug, Clone)]
-struct Lease {
-    operation_id: i64,
-    token: String,
-    epoch: i64,
+pub(crate) struct Lease {
+    pub(crate) operation_id: i64,
+    pub(crate) token: String,
+    pub(crate) epoch: i64,
 }
 
-enum Step {
+pub(crate) enum Step {
     Progressed,
     Waiting(Option<OffsetDateTime>),
     Lost,
     NotEligible,
 }
 
-fn random_token() -> String {
+pub(crate) fn random_token() -> String {
     rand::distributions::DistString::sample_string(
         &rand::distributions::Alphanumeric,
         &mut rand::thread_rng(),
@@ -110,7 +110,7 @@ async fn acquire_lease<D: KeyRotating>(
 
 /// The start of every step: the lease is still this runner's, and this process may handle key
 /// material (OB7). Takes (2); a control step takes (1) before it.
-async fn enter<D: KeyRotating>(
+pub(crate) async fn enter<D: KeyRotating>(
     deps: &D,
     conn: &mut Conn<D>,
     lease: &Lease,
@@ -271,6 +271,22 @@ pub async fn drive_operation<D: KeyRotating>(
     worker: &str,
     config: &RotationConfig,
 ) -> error_stack::Result<DriveOutcome, KernelError> {
+    let kind = {
+        let mut conn = deps.database_connection().connection().await?;
+        deps.key_ops_repository()
+            .find_operation(&mut conn, operation_id, LockMode::None)
+            .await?
+            .map(|operation| operation.kind)
+    };
+    if kind == Some(OperationKind::Reencrypt) {
+        return crate::key_ops::reencrypt::runner::drive_reencrypt(
+            deps,
+            operation_id,
+            worker,
+            config,
+        )
+        .await;
+    }
     let lease = match acquire_lease(deps, operation_id, worker, config).await? {
         Ok(lease) => lease,
         Err(outcome) => return Ok(outcome),
@@ -398,7 +414,7 @@ async fn prepare_units<D: KeyRotating>(
 
 /// P: generates the new key outside any transaction (key slot) under the write version and stores
 /// it prepared (EP2). A key already stored under the planned opaque is used as it is.
-async fn prepare_step<D: KeyRotating>(
+pub(crate) async fn prepare_step<D: KeyRotating>(
     deps: &D,
     lease: &Lease,
     unit: &Unit,
@@ -561,6 +577,9 @@ async fn mark_prepared<D: KeyRotating>(
             },
         )
         .await?;
+    if operation.kind == OperationKind::Reencrypt {
+        return Ok(());
+    }
     repository
         .set_operation_stage(conn, operation.id, "prepared", now)
         .await
@@ -568,7 +587,7 @@ async fn mark_prepared<D: KeyRotating>(
 
 /// L, S, S', PUB, SI and the rebuild switch: one control transaction for all the units given (SW1).
 /// A unit that has ended meanwhile is left out.
-async fn switch_step<D: KeyRotating>(
+pub(crate) async fn switch_step<D: KeyRotating>(
     deps: &D,
     lease: &Lease,
     unit_ids: &[i64],
@@ -605,6 +624,11 @@ async fn switch_step<D: KeyRotating>(
                     return Ok(Step::Waiting(gate));
                 }
                 finish_switch(&deps, conn, &plan).await?;
+                if operation.kind == OperationKind::Reencrypt {
+                    crate::key_ops::reencrypt::resolve_requests(&deps, conn, &units, plan.now)
+                        .await?;
+                    return Ok(Step::Progressed);
+                }
                 let stage = match kind {
                     SwitchKind::Lock => "locked",
                     SwitchKind::PublishInstance => "published",
@@ -893,7 +917,7 @@ async fn settle_step<D: KeyRotating>(
 }
 
 /// J_u of one locked unit. `None` when its Updates are not all decided and B_u has not come.
-async fn settle_unit<D: KeyRotating>(
+pub(crate) async fn settle_unit<D: KeyRotating>(
     conn: &mut Conn<D>,
     deps: &D,
     unit: &Unit,

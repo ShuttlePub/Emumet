@@ -5,13 +5,19 @@
 use super::pool::KeyOpsPools;
 use super::signing::SigningKeyCache;
 use kernel::interfaces::crypto::MasterKeyRing;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use zeroize::Zeroizing;
+
+/// `(operation id, lease_epoch, version id)` of a C-25 value.
+type HeldKey = (i64, i64, i64);
 
 pub struct KeyRuntime {
     boot_id: String,
     ring: Arc<dyn MasterKeyRing>,
     pools: Arc<KeyOpsPools>,
     cache: SigningKeyCache,
+    held: Mutex<HashMap<HeldKey, Zeroizing<Vec<u8>>>>,
 }
 
 impl KeyRuntime {
@@ -27,6 +33,7 @@ impl KeyRuntime {
             ring,
             pools,
             cache: SigningKeyCache::default(),
+            held: Mutex::new(HashMap::new()),
         })
     }
 
@@ -44,6 +51,43 @@ impl KeyRuntime {
 
     pub fn cache(&self) -> &SigningKeyCache {
         &self.cache
+    }
+
+    /// Keeps the password a C-25 resume accepted for `version`, for the lease `lease_epoch` of
+    /// operation `operation` only (E1-P RE5). It lives in memory and nowhere else.
+    pub fn hold(
+        &self,
+        operation: i64,
+        lease_epoch: i64,
+        version: i64,
+        password: Zeroizing<Vec<u8>>,
+    ) {
+        self.held
+            .lock()
+            .unwrap()
+            .insert((operation, lease_epoch, version), password);
+    }
+
+    pub fn held_password(
+        &self,
+        operation: i64,
+        lease_epoch: i64,
+        version: i64,
+    ) -> Option<Zeroizing<Vec<u8>>> {
+        self.held
+            .lock()
+            .unwrap()
+            .get(&(operation, lease_epoch, version))
+            .map(|password| Zeroizing::new(password.to_vec()))
+    }
+
+    /// Forgets (and zeroizes) the held values of `operation` that do not belong to `keep_epoch`
+    /// (`None`: every one of them).
+    pub fn drop_held(&self, operation: i64, keep_epoch: Option<i64>) {
+        self.held
+            .lock()
+            .unwrap()
+            .retain(|(op, epoch, _), _| *op != operation || Some(*epoch) == keep_epoch);
     }
 }
 

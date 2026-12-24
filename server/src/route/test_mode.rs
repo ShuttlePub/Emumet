@@ -8,6 +8,9 @@ use driver::profile_delivery::inject_test_resolved_actor;
 use serde::Deserialize;
 
 use crate::handler::AppModule;
+use application::key_ops::reencrypt::{
+    preview_reencrypt, start_reencrypt, ReencryptRefusal, ReencryptStart, StartReencrypt, Zeroizing,
+};
 use application::key_ops::rotation::{
     preview_rotation, rotation_result, rotation_status, start_rotation, RotationConfig,
     RotationRequest, RotationTarget, StartOutcome, StartRequest,
@@ -76,6 +79,11 @@ impl TestModeRouter for Router<crate::handler::AppModule> {
             .route("/__test__/keys/status", get(keys_status))
             .route("/__test__/keys/result/{operation_id}", get(keys_result))
             .route("/__test__/keys/sign", post(keys_sign))
+            .route(
+                "/__test__/keys/reencrypt/preview",
+                post(keys_reencrypt_preview),
+            )
+            .route("/__test__/keys/reencrypt/start", post(keys_reencrypt_start))
     }
 }
 
@@ -251,6 +259,14 @@ async fn keys_start(
         StartOutcome::Started { operation_id } => {
             serde_json::json!({ "outcome": "started", "operation_id": operation_id })
         }
+        StartOutcome::Requested {
+            operation_id,
+            request_ids,
+        } => serde_json::json!({
+            "outcome": "requested",
+            "operation_id": operation_id,
+            "request_ids": request_ids,
+        }),
         StartOutcome::StateChanged => serde_json::json!({ "outcome": "state_changed" }),
         StartOutcome::PreconditionFailed(_) => {
             serde_json::json!({ "outcome": "precondition_failed" })
@@ -347,4 +363,81 @@ async fn keys_sign(
         "result": if signed { "signed" } else { "sign_failed" },
         "key_id": selection.key_id_uri,
     })))
+}
+
+#[derive(Deserialize)]
+struct KeysReencryptRequest {
+    /// The new master key password, made by the test. It is checked against the `next` slot of
+    /// this process and never comes back in a response.
+    password: String,
+    #[serde(default)]
+    expected_digest: String,
+    #[serde(default)]
+    reason: String,
+}
+
+fn refusal_json(refusal: ReencryptRefusal) -> serde_json::Value {
+    match refusal {
+        ReencryptRefusal::PasswordMismatch => serde_json::json!({ "outcome": "password_mismatch" }),
+        ReencryptRefusal::PreconditionFailed(reason) => {
+            serde_json::json!({ "outcome": "precondition_failed", "reason": reason })
+        }
+    }
+}
+
+/// I-5: what the confirmation of C-21 shows and the digest the start must carry.
+async fn keys_reencrypt_preview(
+    State(app): State<AppModule>,
+    headers: HeaderMap,
+    Json(body): Json<KeysReencryptRequest>,
+) -> Result<Json<serde_json::Value>, ErrorStatus> {
+    verify_token(&headers)?;
+    let password = Zeroizing::new(body.password.into_bytes());
+    match preview_reencrypt(&app, &password).await.map_err(internal)? {
+        Ok(preview) => Ok(Json(serde_json::json!({
+            "outcome": "preview",
+            "digest": preview.digest,
+            "rows": preview.rows,
+            "marked_rows": preview.marked_rows,
+            "versions": preview.versions,
+        }))),
+        Err(refusal) => Ok(Json(refusal_json(refusal))),
+    }
+}
+
+/// I-5: starts the re-encryption that `preview` described (`initiator` is always `test`).
+async fn keys_reencrypt_start(
+    State(app): State<AppModule>,
+    headers: HeaderMap,
+    Json(body): Json<KeysReencryptRequest>,
+) -> Result<Json<serde_json::Value>, ErrorStatus> {
+    verify_token(&headers)?;
+    let request = StartReencrypt {
+        password: Zeroizing::new(body.password.into_bytes()),
+        expected_digest: body.expected_digest,
+        initiator: Initiator::Test,
+        reason: body.reason,
+    };
+    let outcome = start_reencrypt(&app, &request).await.map_err(internal)?;
+    Ok(Json(match outcome {
+        ReencryptStart::Started {
+            operation_id,
+            version,
+        } => serde_json::json!({
+            "outcome": "started",
+            "operation_id": operation_id,
+            "version": version,
+        }),
+        ReencryptStart::StateChanged => serde_json::json!({ "outcome": "state_changed" }),
+        ReencryptStart::PasswordMismatch => serde_json::json!({ "outcome": "password_mismatch" }),
+        ReencryptStart::PreconditionFailed(reason) => {
+            serde_json::json!({ "outcome": "precondition_failed", "reason": reason })
+        }
+        ReencryptStart::Busy(info) => serde_json::json!({
+            "outcome": "busy",
+            "holder": info.holder,
+            "target": info.target,
+            "takeover_waiting": info.takeover_waiting,
+        }),
+    }))
 }

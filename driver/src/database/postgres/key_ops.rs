@@ -5,22 +5,24 @@ use crate::database::{PostgresConnection, PostgresDatabase};
 use crate::ConvertError;
 use error_stack::Report;
 use kernel::interfaces::crypto::{EncryptedPrivateKey, SigningAlgorithm};
+use kernel::interfaces::repository::NewKeyRequest;
 use kernel::interfaces::repository::{
     BatchUpdate, DecisionJob, DependOnKeyOpsRepository, KeyOpsRepository, LockMode, NewUpdateJob,
     UnitJobCounts, UnitUpdate,
 };
+use kernel::prelude::entity::KeyRequest;
 use kernel::prelude::entity::{
     Batch, BatchStage, CasOutcome, Completion, DeliveryOutcomeRow, DeliverySummary, Initiator,
     InstanceSigningKeyId, KeyOwner, KeyRecord, KeyRef, KeyStateClass, KeyTransition,
     MasterKeyVersionId, NewOperation, NewUnit, Operation, OperationClass, OperationKind,
-    OperationMode, OperationState, OwnerState, ProfileId, SigningKeyId, UndecryptableReason, Unit,
-    UnitOutcome, UnitStage,
+    OperationMode, OperationPhase, OperationState, OwnerState, ProfileId, SigningKeyId,
+    StoredCiphertext, UndecryptableReason, Unit, UnitOutcome, UnitStage,
 };
 use kernel::KernelError;
 use sqlx::PgConnection;
 use time::OffsetDateTime;
 
-const OP_COLUMNS: &str = "id, kind, mode, class, state, interrupt_reason, completion, stage, initiator, reason, lease_owner, lease_token, lease_expires_at, lease_epoch, confirm_epoch, result, created_at, updated_at, finished_at";
+const OP_COLUMNS: &str = "id, kind, mode, class, state, interrupt_reason, completion, stage, initiator, reason, lease_owner, lease_token, lease_expires_at, lease_epoch, confirm_epoch, result, created_at, updated_at, finished_at, phase, write_version, held_versions, interrupt_causes";
 const BATCH_COLUMNS: &str = "id, operation_id, seq, stage, locked_at, deadline, settled_at, switch_due, switched_at, finished_at";
 const UNIT_COLUMNS: &str = "id, operation_id, batch_id, owner_kind, owner_id, old_key_id, old_key_revision, new_key_id, planned_opaque, activity_id, stage, outcome, frozen_b_u, frozen_reason, settled_at, switched_at, revoke_after, counts, ended_at";
 const KEY_TAIL: &str = "algorithm, (encrypted_private_key IS NOT NULL) AS has_ciphertext, public_key_pem, key_id_uri, created_at, revoked_at, retired_at, revision, scheme, published_at, activated_at, revoke_after, erased_at, pw_version, undecryptable_at, undecryptable_reason";
@@ -58,6 +60,10 @@ struct OpRow {
     created_at: OffsetDateTime,
     updated_at: OffsetDateTime,
     finished_at: Option<OffsetDateTime>,
+    phase: Option<String>,
+    write_version: Option<i64>,
+    held_versions: serde_json::Value,
+    interrupt_causes: serde_json::Value,
 }
 
 impl TryFrom<OpRow> for Operation {
@@ -83,6 +89,10 @@ impl TryFrom<OpRow> for Operation {
             created_at: r.created_at,
             updated_at: r.updated_at,
             finished_at: r.finished_at,
+            phase: r.phase.as_deref().map(OperationPhase::parse).transpose()?,
+            write_version: r.write_version.map(MasterKeyVersionId::new),
+            held_versions: r.held_versions,
+            interrupt_causes: r.interrupt_causes,
         })
     }
 }
@@ -328,8 +338,8 @@ impl KeyOpsRepository for PostgresKeyOpsRepository {
         let con: &mut PgConnection = executor;
         let class = OperationClass::of(operation.kind, operation.mode);
         let result = sqlx::query_as::<_, OpRow>(&format!(
-            "INSERT INTO key_operations (kind, mode, class, state, stage, initiator, reason, created_at, updated_at) \
-             VALUES ($1, $2, $3, 'running', $4, $5, $6, $7, $7) RETURNING {OP_COLUMNS}"
+            "INSERT INTO key_operations (kind, mode, class, state, stage, initiator, reason, created_at, updated_at, phase, write_version) \
+             VALUES ($1, $2, $3, 'running', $4, $5, $6, $7, $7, $8, $9) RETURNING {OP_COLUMNS}"
         ))
         .bind(operation.kind.as_str())
         .bind(operation.mode.as_str())
@@ -338,6 +348,8 @@ impl KeyOpsRepository for PostgresKeyOpsRepository {
         .bind(operation.initiator.as_str())
         .bind(&operation.reason)
         .bind(now)
+        .bind(operation.phase.map(OperationPhase::as_str))
+        .bind(operation.write_version.map(MasterKeyVersionId::get))
         .fetch_one(con)
         .await;
         match result {
@@ -1549,6 +1561,445 @@ impl KeyOpsRepository for PostgresKeyOpsRepository {
             }
         }
         Ok(out)
+    }
+
+    async fn lock_unfinished_operations(
+        &self,
+        executor: &mut Self::Connection,
+    ) -> error_stack::Result<Vec<Operation>, KernelError> {
+        let con: &mut PgConnection = executor;
+        sqlx::query_as::<_, OpRow>(&format!(
+            "SELECT {OP_COLUMNS} FROM key_operations WHERE state <> 'completed' ORDER BY id FOR UPDATE"
+        ))
+        .fetch_all(con)
+        .await
+        .convert_error()?
+        .into_iter()
+        .map(Operation::try_from)
+        .collect()
+    }
+
+    async fn set_interruption(
+        &self,
+        executor: &mut Self::Connection,
+        id: i64,
+        reason: Option<&str>,
+        causes: &serde_json::Value,
+        now: OffsetDateTime,
+    ) -> error_stack::Result<bool, KernelError> {
+        let con: &mut PgConnection = executor;
+        let state = if reason.is_some() {
+            "interrupted"
+        } else {
+            "running"
+        };
+        let result = sqlx::query(
+            "UPDATE key_operations SET state = $2, interrupt_reason = $3, interrupt_causes = $4, updated_at = $5 \
+             WHERE id = $1 AND state <> 'completed' \
+               AND (state <> $2 OR interrupt_reason IS DISTINCT FROM $3 OR interrupt_causes IS DISTINCT FROM $4)",
+        )
+        .bind(id)
+        .bind(state)
+        .bind(reason)
+        .bind(causes)
+        .bind(now)
+        .execute(con)
+        .await
+        .convert_error()?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn begin_confirmation(
+        &self,
+        executor: &mut Self::Connection,
+        id: i64,
+        now: OffsetDateTime,
+    ) -> error_stack::Result<i64, KernelError> {
+        let con: &mut PgConnection = executor;
+        sqlx::query_scalar(
+            "UPDATE key_operations SET confirm_epoch = confirm_epoch + 1, stage = 'confirming', updated_at = $2, \
+               result = jsonb_set(result, '{confirm_started_at}', to_jsonb($2::timestamptz)) \
+             WHERE id = $1 RETURNING confirm_epoch",
+        )
+        .bind(id)
+        .bind(now)
+        .fetch_one(con)
+        .await
+        .convert_error()
+    }
+
+    async fn set_held_versions(
+        &self,
+        executor: &mut Self::Connection,
+        id: i64,
+        held: &serde_json::Value,
+        now: OffsetDateTime,
+    ) -> error_stack::Result<(), KernelError> {
+        let con: &mut PgConnection = executor;
+        sqlx::query("UPDATE key_operations SET held_versions = $2, updated_at = $3 WHERE id = $1")
+            .bind(id)
+            .bind(held)
+            .bind(now)
+            .execute(con)
+            .await
+            .convert_error()?;
+        Ok(())
+    }
+
+    async fn end_operation_by_recovery(
+        &self,
+        executor: &mut Self::Connection,
+        id: i64,
+        recovery_id: Option<i64>,
+        result: &serde_json::Value,
+        now: OffsetDateTime,
+    ) -> error_stack::Result<(), KernelError> {
+        let con: &mut PgConnection = executor;
+        sqlx::query(
+            "UPDATE key_operations SET state = 'completed', completion = 'ended_by_recovery', \
+               ended_by_operation_id = $2, result = $3, stage = 'done', interrupt_reason = NULL, \
+               interrupt_causes = '[]'::jsonb, held_versions = '[]'::jsonb, \
+               lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL, \
+               lease_epoch = lease_epoch + 1, finished_at = $4, updated_at = $4 \
+             WHERE id = $1 AND state <> 'completed'",
+        )
+        .bind(id)
+        .bind(recovery_id)
+        .bind(result)
+        .bind(now)
+        .execute(con)
+        .await
+        .convert_error()?;
+        Ok(())
+    }
+
+    async fn link_ended_operations(
+        &self,
+        executor: &mut Self::Connection,
+        ids: &[i64],
+        recovery_id: i64,
+    ) -> error_stack::Result<(), KernelError> {
+        let con: &mut PgConnection = executor;
+        sqlx::query(
+            "UPDATE key_operations SET ended_by_operation_id = $2 \
+             WHERE id = ANY($1) AND completion = 'ended_by_recovery'",
+        )
+        .bind(ids)
+        .bind(recovery_id)
+        .execute(con)
+        .await
+        .convert_error()?;
+        Ok(())
+    }
+
+    async fn convert_to_recovery(
+        &self,
+        executor: &mut Self::Connection,
+        id: i64,
+        version: MasterKeyVersionId,
+        now: OffsetDateTime,
+    ) -> error_stack::Result<(), KernelError> {
+        let con: &mut PgConnection = executor;
+        sqlx::query(
+            "UPDATE key_operations SET phase = 'recovery', write_version = $2, state = 'running', \
+               interrupt_reason = NULL, interrupt_causes = '[]'::jsonb, held_versions = '[]'::jsonb, \
+               stage = 'converting', lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL, \
+               lease_epoch = lease_epoch + 1, updated_at = $3 \
+             WHERE id = $1 AND state <> 'completed'",
+        )
+        .bind(id)
+        .bind(version.get())
+        .bind(now)
+        .execute(con)
+        .await
+        .convert_error()?;
+        Ok(())
+    }
+
+    async fn release_target(
+        &self,
+        executor: &mut Self::Connection,
+        operation_id: i64,
+        target: &str,
+        now: OffsetDateTime,
+    ) -> error_stack::Result<u64, KernelError> {
+        let con: &mut PgConnection = executor;
+        let result = sqlx::query(
+            "UPDATE key_operation_targets SET released_at = $3 \
+             WHERE operation_id = $1 AND target = $2 AND released_at IS NULL",
+        )
+        .bind(operation_id)
+        .bind(target)
+        .bind(now)
+        .execute(con)
+        .await
+        .convert_error()?;
+        Ok(result.rows_affected())
+    }
+
+    async fn operation_targets(
+        &self,
+        executor: &mut Self::Connection,
+        operation_id: i64,
+    ) -> error_stack::Result<Vec<(String, String, Option<i64>)>, KernelError> {
+        let con: &mut PgConnection = executor;
+        sqlx::query_as(
+            "SELECT kind, target, unit_id FROM key_operation_targets \
+             WHERE operation_id = $1 AND released_at IS NULL ORDER BY id",
+        )
+        .bind(operation_id)
+        .fetch_all(con)
+        .await
+        .convert_error()
+    }
+
+    async fn insert_request(
+        &self,
+        executor: &mut Self::Connection,
+        request: &NewKeyRequest,
+        now: OffsetDateTime,
+    ) -> error_stack::Result<KeyRequest, KernelError> {
+        let con: &mut PgConnection = executor;
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO key_operation_requests \
+               (operation_id, unit_id, owner_kind, owner_id, old_key_id, planned_opaque, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
+        )
+        .bind(request.operation_id)
+        .bind(request.unit_id)
+        .bind(request.owner.kind())
+        .bind(request.owner.id())
+        .bind(&request.old_key_id)
+        .bind(&request.planned_opaque)
+        .bind(now)
+        .fetch_one(con)
+        .await
+        .convert_error()?;
+        Ok(KeyRequest {
+            id,
+            operation_id: request.operation_id,
+            unit_id: request.unit_id,
+            owner: request.owner.clone(),
+            old_key_id: request.old_key_id.clone(),
+            planned_opaque: request.planned_opaque.clone(),
+            state: "open".to_string(),
+            new_key_id_uri: None,
+        })
+    }
+
+    async fn requests(
+        &self,
+        executor: &mut Self::Connection,
+        operation_id: i64,
+    ) -> error_stack::Result<Vec<KeyRequest>, KernelError> {
+        let con: &mut PgConnection = executor;
+        let rows: Vec<RequestRow> = sqlx::query_as(&format!(
+            "SELECT {REQUEST_COLUMNS} FROM key_operation_requests WHERE operation_id = $1 ORDER BY id"
+        ))
+        .bind(operation_id)
+        .fetch_all(con)
+        .await
+        .convert_error()?;
+        rows.into_iter().map(KeyRequest::try_from).collect()
+    }
+
+    async fn resolve_request(
+        &self,
+        executor: &mut Self::Connection,
+        unit_id: i64,
+        state: &str,
+        new_key_id_uri: Option<&str>,
+        now: OffsetDateTime,
+    ) -> error_stack::Result<(), KernelError> {
+        let con: &mut PgConnection = executor;
+        sqlx::query(
+            "UPDATE key_operation_requests SET state = $2, new_key_id_uri = $3, resolved_at = $4 \
+             WHERE unit_id = $1 AND state = 'open'",
+        )
+        .bind(unit_id)
+        .bind(state)
+        .bind(new_key_id_uri)
+        .bind(now)
+        .execute(con)
+        .await
+        .convert_error()?;
+        Ok(())
+    }
+
+    async fn open_request_for_key(
+        &self,
+        executor: &mut Self::Connection,
+        key: &KeyRef,
+    ) -> error_stack::Result<Option<KeyRequest>, KernelError> {
+        let con: &mut PgConnection = executor;
+        let kind = match key {
+            KeyRef::Profile(_) => "profile",
+            KeyRef::Instance(_) => "instance",
+        };
+        let row: Option<RequestRow> = sqlx::query_as(&format!(
+            "SELECT {REQUEST_COLUMNS} FROM key_operation_requests \
+             WHERE state = 'open' AND owner_kind = $1 AND old_key_id = $2"
+        ))
+        .bind(kind)
+        .bind(key.text())
+        .fetch_optional(con)
+        .await
+        .convert_error()?;
+        row.map(KeyRequest::try_from).transpose()
+    }
+
+    async fn key_ciphertext(
+        &self,
+        executor: &mut Self::Connection,
+        key: &KeyRef,
+    ) -> error_stack::Result<Option<StoredCiphertext>, KernelError> {
+        let (table, bind) = key_table(key);
+        let con: &mut PgConnection = executor;
+        let sql = format!(
+            "SELECT revision, pw_version, (undecryptable_at IS NOT NULL), encrypted_private_key \
+             FROM {table} WHERE id = $1"
+        );
+        let row: Option<(i64, Option<i64>, bool, Option<serde_json::Value>)> =
+            bind_key!(sqlx::query_as(&sql), bind)
+                .fetch_optional(con)
+                .await
+                .convert_error()?;
+        let Some((revision, version, marked, Some(json))) = row else {
+            return Ok(None);
+        };
+        let ciphertext: EncryptedPrivateKey = serde_json::from_value(json).map_err(|e| {
+            Report::from(e)
+                .change_context(KernelError::Internal)
+                .attach_printable("Failed to deserialize the stored encrypted key")
+        })?;
+        Ok(Some(StoredCiphertext {
+            revision,
+            pw_version: version.map(MasterKeyVersionId::new),
+            marked,
+            ciphertext,
+        }))
+    }
+
+    async fn mark_key(
+        &self,
+        executor: &mut Self::Connection,
+        key: &KeyRef,
+        expected_revision: i64,
+        reason: UndecryptableReason,
+        now: OffsetDateTime,
+    ) -> error_stack::Result<bool, KernelError> {
+        let (table, bind) = key_table(key);
+        let con: &mut PgConnection = executor;
+        let sql = format!(
+            "UPDATE {table} SET undecryptable_at = $3, undecryptable_reason = $4, revision = revision + 1 \
+             WHERE id = $1 AND revision = $2 AND undecryptable_at IS NULL AND encrypted_private_key IS NOT NULL"
+        );
+        let result = bind_key!(sqlx::query(&sql), bind)
+            .bind(expected_revision)
+            .bind(now)
+            .bind(reason.as_str())
+            .execute(con)
+            .await
+            .convert_error()?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn active_keys_of_versions(
+        &self,
+        executor: &mut Self::Connection,
+        versions: &[MasterKeyVersionId],
+    ) -> error_stack::Result<Vec<KeyRecord>, KernelError> {
+        let con: &mut PgConnection = executor;
+        let ids: Vec<i64> = versions.iter().map(|version| version.get()).collect();
+        let condition = " WHERE activated_at IS NOT NULL AND retired_at IS NULL AND revoked_at IS NULL \
+             AND encrypted_private_key IS NOT NULL AND undecryptable_at IS NULL AND pw_version = ANY($1)";
+        let rows = sqlx::query_as::<_, KeyRow>(&format!(
+            "SELECT * FROM ({}{condition} UNION ALL {}{condition}) AS k ORDER BY owner_kind DESC, created_at, id",
+            profile_select(),
+            instance_select()
+        ))
+        .bind(&ids)
+        .fetch_all(con)
+        .await
+        .convert_error()?;
+        rows.into_iter().map(KeyRecord::try_from).collect()
+    }
+
+    async fn lock_keys(
+        &self,
+        executor: &mut Self::Connection,
+        keys: &[KeyRef],
+    ) -> error_stack::Result<Vec<KeyRecord>, KernelError> {
+        let con: &mut PgConnection = executor;
+        let mut profile_ids: Vec<i64> = Vec::new();
+        let mut instance_ids: Vec<String> = Vec::new();
+        for key in keys {
+            match key {
+                KeyRef::Profile(id) => profile_ids.push(*id.as_ref()),
+                KeyRef::Instance(id) => instance_ids.push(id.as_str().to_string()),
+            }
+        }
+        profile_ids.sort_unstable();
+        profile_ids.dedup();
+        let mut out = Vec::new();
+        if !profile_ids.is_empty() {
+            let rows = sqlx::query_as::<_, KeyRow>(&format!(
+                "{} WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+                profile_select()
+            ))
+            .bind(&profile_ids)
+            .fetch_all(&mut *con)
+            .await
+            .convert_error()?;
+            for row in rows {
+                out.push(KeyRecord::try_from(row)?);
+            }
+        }
+        if !instance_ids.is_empty() {
+            let rows = sqlx::query_as::<_, KeyRow>(&format!(
+                "{} WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+                instance_select()
+            ))
+            .bind(&instance_ids)
+            .fetch_all(&mut *con)
+            .await
+            .convert_error()?;
+            for row in rows {
+                out.push(KeyRecord::try_from(row)?);
+            }
+        }
+        Ok(out)
+    }
+}
+
+const REQUEST_COLUMNS: &str = "id, operation_id, unit_id, owner_kind, owner_id, old_key_id, planned_opaque, state, new_key_id_uri";
+
+#[derive(sqlx::FromRow)]
+struct RequestRow {
+    id: i64,
+    operation_id: i64,
+    unit_id: i64,
+    owner_kind: String,
+    owner_id: i64,
+    old_key_id: String,
+    planned_opaque: String,
+    state: String,
+    new_key_id_uri: Option<String>,
+}
+
+impl TryFrom<RequestRow> for KeyRequest {
+    type Error = Report<KernelError>;
+    fn try_from(r: RequestRow) -> Result<Self, Self::Error> {
+        Ok(KeyRequest {
+            id: r.id,
+            operation_id: r.operation_id,
+            unit_id: r.unit_id,
+            owner: KeyOwner::from_parts(&r.owner_kind, r.owner_id)?,
+            old_key_id: r.old_key_id,
+            planned_opaque: r.planned_opaque,
+            state: r.state,
+            new_key_id_uri: r.new_key_id_uri,
+        })
     }
 }
 

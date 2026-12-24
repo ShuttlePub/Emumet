@@ -8,6 +8,8 @@ pub mod cgroup;
 pub mod decision;
 pub mod observer;
 pub mod pool;
+pub mod recovery;
+pub mod reencrypt;
 pub mod rotation;
 pub mod runtime;
 pub mod signing;

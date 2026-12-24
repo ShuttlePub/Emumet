@@ -122,6 +122,8 @@ impl Fx {
                     initiator: Initiator::Test,
                     reason: "test".into(),
                     stage: "preparing".into(),
+                    phase: None,
+                    write_version: None,
                 },
                 now,
             )

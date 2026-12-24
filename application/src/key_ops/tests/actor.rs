@@ -99,6 +99,8 @@ async fn the_document_follows_the_key_states_and_the_lock() {
                 initiator: Initiator::Test,
                 reason: "ad1".to_string(),
                 stage: "preparing".to_string(),
+                phase: None,
+                write_version: None,
             },
             now,
         )

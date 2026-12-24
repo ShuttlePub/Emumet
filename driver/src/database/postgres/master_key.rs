@@ -283,6 +283,20 @@ impl MasterKeyRepository for PostgresMasterKeyRepository {
         if result.gen != current_gen {
             return Ok(false);
         }
+        let mut seen = result.epochs.clone();
+        seen.sort_unstable();
+        let mut now_confirming: Vec<(i64, i64)> = sqlx::query_as(
+            //language=postgresql
+            "SELECT id, confirm_epoch FROM key_operations \
+             WHERE kind = 'reencrypt' AND state <> 'completed' AND stage = 'confirming'",
+        )
+        .fetch_all(&mut *con)
+        .await
+        .convert_error()?;
+        now_confirming.sort_unstable();
+        if seen != now_confirming {
+            return Ok(false);
+        }
         let epochs = serde_json::to_value(&result.epochs).map_err(|e| {
             Report::from(e)
                 .change_context(KernelError::Internal)
@@ -445,6 +459,93 @@ impl MasterKeyRepository for PostgresMasterKeyRepository {
             "SELECT target, reason FROM key_notifications WHERE kind = $1 AND resolved_at IS NULL ORDER BY id",
         )
         .bind(kind)
+        .fetch_all(con)
+        .await
+        .convert_error()
+    }
+
+    async fn lock_state(
+        &self,
+        executor: &mut Self::Connection,
+    ) -> error_stack::Result<MasterKeyState, KernelError> {
+        let con: &mut PgConnection = executor;
+        let (write_version, gen): (Option<i64>, i64) = sqlx::query_as(
+            //language=postgresql
+            "SELECT write_version, gen FROM master_key_state WHERE singleton FOR UPDATE",
+        )
+        .fetch_one(con)
+        .await
+        .convert_error()?;
+        Ok(MasterKeyState {
+            write_version: write_version.map(MasterKeyVersionId::new),
+            gen,
+        })
+    }
+
+    async fn register_version(
+        &self,
+        executor: &mut Self::Connection,
+        salt: &[u8],
+        fingerprint: &[u8],
+    ) -> error_stack::Result<MasterKeyVersionId, KernelError> {
+        let con: &mut PgConnection = executor;
+        let id: i64 = sqlx::query_scalar(
+            //language=postgresql
+            "INSERT INTO master_key_versions (id, salt, fingerprint) \
+             VALUES ((SELECT COALESCE(MAX(id), 0) + 1 FROM master_key_versions), $1, $2) RETURNING id",
+        )
+        .bind(salt)
+        .bind(fingerprint)
+        .fetch_one(con)
+        .await
+        .convert_error()?;
+        Ok(MasterKeyVersionId::new(id))
+    }
+
+    async fn set_write_version(
+        &self,
+        executor: &mut Self::Connection,
+        version: MasterKeyVersionId,
+    ) -> error_stack::Result<i64, KernelError> {
+        let con: &mut PgConnection = executor;
+        sqlx::query_scalar(
+            //language=postgresql
+            "UPDATE master_key_state SET write_version = $1, gen = gen + 1 WHERE singleton RETURNING gen",
+        )
+        .bind(version.get())
+        .fetch_one(con)
+        .await
+        .convert_error()
+    }
+
+    async fn mark_versions_lost(
+        &self,
+        executor: &mut Self::Connection,
+        versions: &[MasterKeyVersionId],
+    ) -> error_stack::Result<(), KernelError> {
+        let con: &mut PgConnection = executor;
+        let ids: Vec<i64> = versions.iter().map(|version| version.get()).collect();
+        sqlx::query(
+            //language=postgresql
+            "UPDATE master_key_versions SET state = 'lost' WHERE id = ANY($1)",
+        )
+        .bind(&ids)
+        .execute(con)
+        .await
+        .convert_error()?;
+        Ok(())
+    }
+
+    async fn confirming_epochs(
+        &self,
+        executor: &mut Self::Connection,
+    ) -> error_stack::Result<Vec<(i64, i64)>, KernelError> {
+        let con: &mut PgConnection = executor;
+        sqlx::query_as(
+            //language=postgresql
+            "SELECT id, confirm_epoch FROM key_operations \
+             WHERE kind = 'reencrypt' AND state <> 'completed' AND stage = 'confirming' ORDER BY id",
+        )
         .fetch_all(con)
         .await
         .convert_error()

@@ -9,8 +9,9 @@ use crate::crypto::EncryptedPrivateKey;
 use crate::database::{Connection, DatabaseConnection, DependOnDatabaseConnection};
 use crate::entity::{
     Batch, BatchId, BatchStage, CasOutcome, Completion, DeliveryOutcomeRow, DeliverySummary,
-    KeyOwner, KeyRecord, KeyRef, KeyStateClass, KeyTransition, MasterKeyVersionId, NewOperation,
-    NewUnit, Operation, OperationId, OwnerState, ProfileId, Unit, UnitId, UnitOutcome, UnitStage,
+    KeyOwner, KeyRecord, KeyRef, KeyRequest, KeyStateClass, KeyTransition, MasterKeyVersionId,
+    NewOperation, NewUnit, Operation, OperationId, OwnerState, ProfileId, StoredCiphertext,
+    UndecryptableReason, Unit, UnitId, UnitOutcome, UnitStage,
 };
 use crate::KernelError;
 use std::future::Future;
@@ -523,6 +524,157 @@ pub trait KeyOpsRepository: Sync + Send + 'static {
         now: OffsetDateTime,
         limit: i64,
     ) -> impl Future<Output = error_stack::Result<Vec<KeyRecord>, KernelError>> + Send;
+
+    /// Lock point (2): every unfinished operation FOR UPDATE, in ascending id order (the set S).
+    fn lock_unfinished_operations(
+        &self,
+        executor: &mut Self::Connection,
+    ) -> impl Future<Output = error_stack::Result<Vec<Operation>, KernelError>> + Send;
+
+    /// Writes the interruption state of an operation (E1-0 1.3): `reason` `None` is `running`.
+    /// Writes only what changed. The caller holds (1) and (2).
+    fn set_interruption(
+        &self,
+        executor: &mut Self::Connection,
+        id: OperationId,
+        reason: Option<&str>,
+        causes: &serde_json::Value,
+        now: OffsetDateTime,
+    ) -> impl Future<Output = error_stack::Result<bool, KernelError>> + Send;
+
+    /// Starts a confirmation: `confirm_epoch` +1 and stage `confirming`. Returns the new epoch.
+    fn begin_confirmation(
+        &self,
+        executor: &mut Self::Connection,
+        id: OperationId,
+        now: OffsetDateTime,
+    ) -> impl Future<Output = error_stack::Result<i64, KernelError>> + Send;
+
+    fn set_held_versions(
+        &self,
+        executor: &mut Self::Connection,
+        id: OperationId,
+        held: &serde_json::Value,
+        now: OffsetDateTime,
+    ) -> impl Future<Output = error_stack::Result<(), KernelError>> + Send;
+
+    /// Completes the operation as `ended_by_recovery(recovery_id)`: lease cleared, `lease_epoch` +1
+    /// (E1-0 2.4).
+    fn end_operation_by_recovery(
+        &self,
+        executor: &mut Self::Connection,
+        id: OperationId,
+        recovery_id: Option<OperationId>,
+        result: &serde_json::Value,
+        now: OffsetDateTime,
+    ) -> impl Future<Output = error_stack::Result<(), KernelError>> + Send;
+
+    /// Records the recovery operation on operations that were ended before it existed.
+    fn link_ended_operations(
+        &self,
+        executor: &mut Self::Connection,
+        ids: &[OperationId],
+        recovery_id: OperationId,
+    ) -> impl Future<Output = error_stack::Result<(), KernelError>> + Send;
+
+    /// A re-encryption becomes the recovery operation (E1-0 2.4): phase `recovery`, write version
+    /// `version`, lease cleared and `lease_epoch` +1, held versions cleared, `running`.
+    fn convert_to_recovery(
+        &self,
+        executor: &mut Self::Connection,
+        id: OperationId,
+        version: MasterKeyVersionId,
+        now: OffsetDateTime,
+    ) -> impl Future<Output = error_stack::Result<(), KernelError>> + Send;
+
+    /// Releases one reservation of `operation_id`.
+    fn release_target(
+        &self,
+        executor: &mut Self::Connection,
+        operation_id: OperationId,
+        target: &str,
+        now: OffsetDateTime,
+    ) -> impl Future<Output = error_stack::Result<u64, KernelError>> + Send;
+
+    /// The operation's unreleased reservations: (kind, target, unit).
+    fn operation_targets(
+        &self,
+        executor: &mut Self::Connection,
+        operation_id: OperationId,
+    ) -> impl Future<Output = error_stack::Result<Vec<(String, String, Option<UnitId>)>, KernelError>>
+           + Send;
+
+    fn insert_request(
+        &self,
+        executor: &mut Self::Connection,
+        request: &NewKeyRequest,
+        now: OffsetDateTime,
+    ) -> impl Future<Output = error_stack::Result<KeyRequest, KernelError>> + Send;
+
+    fn requests(
+        &self,
+        executor: &mut Self::Connection,
+        operation_id: OperationId,
+    ) -> impl Future<Output = error_stack::Result<Vec<KeyRequest>, KernelError>> + Send;
+
+    fn resolve_request(
+        &self,
+        executor: &mut Self::Connection,
+        unit_id: UnitId,
+        state: &str,
+        new_key_id_uri: Option<&str>,
+        now: OffsetDateTime,
+    ) -> impl Future<Output = error_stack::Result<(), KernelError>> + Send;
+
+    /// The open request that replaces `key`, if any.
+    fn open_request_for_key(
+        &self,
+        executor: &mut Self::Connection,
+        key: &KeyRef,
+    ) -> impl Future<Output = error_stack::Result<Option<KeyRequest>, KernelError>> + Send;
+
+    /// The stored ciphertext of a key row (None when it has been erased or the key does not exist).
+    fn key_ciphertext(
+        &self,
+        executor: &mut Self::Connection,
+        key: &KeyRef,
+    ) -> impl Future<Output = error_stack::Result<Option<StoredCiphertext>, KernelError>> + Send;
+
+    /// Puts the mark on a key (revision +1) when it is still at `expected_revision`, has its
+    /// ciphertext and no mark. False otherwise.
+    fn mark_key(
+        &self,
+        executor: &mut Self::Connection,
+        key: &KeyRef,
+        expected_revision: i64,
+        reason: UndecryptableReason,
+        now: OffsetDateTime,
+    ) -> impl Future<Output = error_stack::Result<bool, KernelError>> + Send;
+
+    /// The active, unmarked keys with ciphertext that are written under one of `versions`, in id
+    /// order (the set a declaration marks). No lock.
+    fn active_keys_of_versions(
+        &self,
+        executor: &mut Self::Connection,
+        versions: &[MasterKeyVersionId],
+    ) -> impl Future<Output = error_stack::Result<Vec<KeyRecord>, KernelError>> + Send;
+
+    /// Locks the given key rows FOR UPDATE in the order of E1-0 1.5 (Profile keys by id, then the
+    /// instance key) and returns them as they are.
+    fn lock_keys(
+        &self,
+        executor: &mut Self::Connection,
+        keys: &[KeyRef],
+    ) -> impl Future<Output = error_stack::Result<Vec<KeyRecord>, KernelError>> + Send;
+}
+
+#[derive(Debug, Clone)]
+pub struct NewKeyRequest {
+    pub operation_id: OperationId,
+    pub unit_id: UnitId,
+    pub owner: KeyOwner,
+    pub old_key_id: String,
+    pub planned_opaque: String,
 }
 
 pub trait DependOnKeyOpsRepository: Sync + Send + DependOnDatabaseConnection {

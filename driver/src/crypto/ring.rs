@@ -210,6 +210,17 @@ impl MasterKeyRing for PasswordRing {
         }
     }
 
+    fn next_matches(&self, candidate: &[u8]) -> Option<bool> {
+        match self.next.lock().unwrap().read() {
+            SlotRead::Usable(password) => Some(constant_time_eq(&password, candidate)),
+            SlotRead::Absent | SlotRead::Unusable => None,
+        }
+    }
+
+    fn constant_time_eq(&self, a: &[u8], b: &[u8]) -> bool {
+        constant_time_eq(a, b)
+    }
+
     fn fingerprint(
         &self,
         password: &[u8],

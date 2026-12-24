@@ -76,6 +76,8 @@ fn operation(kind: OperationKind, mode: OperationMode) -> NewOperation {
         initiator: Initiator::Test,
         reason: "test".to_string(),
         stage: "preparing".to_string(),
+        phase: None,
+        write_version: None,
     }
 }
 

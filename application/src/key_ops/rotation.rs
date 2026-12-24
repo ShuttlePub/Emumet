@@ -7,6 +7,7 @@
 //! transaction part that follows the lock order of E1-0 1.5.
 
 pub mod bulk;
+pub mod declare;
 pub mod rebuild;
 pub mod runner;
 pub mod switch;
@@ -152,6 +153,11 @@ pub struct BusyInfo {
 pub enum StartOutcome {
     Started {
         operation_id: i64,
+    },
+    /// R4: the rebuild was accepted as requests of the running re-encryption (E1-0 2.2).
+    Requested {
+        operation_id: i64,
+        request_ids: Vec<i64>,
     },
     /// What the confirmation showed is not what is there now (E1-0 C-09).
     StateChanged,
@@ -414,6 +420,8 @@ async fn start_in_transaction<D: KeyRotating>(
                 initiator: request.rotation.initiator,
                 reason: request.rotation.reason.clone(),
                 stage: "preparing".to_string(),
+                phase: None,
+                write_version: None,
             },
             now,
         )

@@ -191,3 +191,26 @@ application lib run key_ops::tests::rebuild::a_request_that_overlaps_a_reserved_
 application lib run key_ops::tests::rebuild::a_profile_without_its_row_and_the_instance_are_rebuilt_and_the_row_less_one_is_counted_as_no_actor
 application lib run key_ops::tests::rebuild::fifty_one_keys_make_two_batches_and_a_taken_over_runner_does_not_make_a_second_key
 application lib run key_ops::tests::rebuild::the_list_shows_what_waits_for_a_rebuild_and_who_holds_it
+
+# S5: the re-encryption of C-21 and the resume of C-25 (E1-P F3, RE1 to RE5, T11 to T13, T17, Eb, Ec), the rebuild requests of R4 (T9),
+# the declaration of a lost version and what it ends (DC1 to DC3, DE1 to DE3, CT4, NO1, NO2: T24, X26, X31), and MP-2 (I-5)
+application lib run key_ops::tests::reencrypt::the_password_of_the_next_slot_is_checked_before_anything_is_written
+application lib run key_ops::tests::reencrypt::a_save_after_the_preview_makes_the_start_a_state_changed_and_changes_nothing
+application lib run key_ops::tests::reencrypt::every_key_is_converted_and_the_operation_is_done_only_after_every_process_saw_the_new_version
+application lib run key_ops::tests::reencrypt::a_second_primary_operation_is_busy_and_does_not_move_the_write_version
+application lib run key_ops::tests::reencrypt::nobody_who_sees_the_write_version_interrupts_it_as_next_missing_and_it_goes_on_by_itself
+application lib run key_ops::tests::reencrypt::rows_that_only_a_process_without_the_write_version_can_read_are_from_missing_until_c25
+application lib run key_ops::tests::reencrypt::c25_is_not_accepted_unless_the_operation_waits_for_an_old_version
+application lib run key_ops::tests::reencrypt::marked_rows_are_broken_until_a_rebuild_is_accepted_as_a_request_and_done
+application lib run key_ops::tests::reencrypt::a_rebuild_request_that_overlaps_a_reserved_key_is_busy_as_a_whole
+application lib run key_ops::tests::reencrypt::a_runner_that_stopped_in_the_middle_is_taken_over_without_a_second_conversion
+application lib run key_ops::tests::recovery::a_declaration_is_refused_while_a_live_process_still_sees_the_lost_version
+application lib run key_ops::tests::recovery::a_stale_digest_changes_nothing
+application lib run key_ops::tests::recovery::without_a_re_encryption_a_declaration_makes_one_that_rebuilds_every_key_and_ends
+application lib run key_ops::tests::recovery::a_running_re_encryption_carries_on_as_the_recovery_operation_under_its_own_id
+application lib run key_ops::tests::recovery::a_rotation_that_waits_for_its_updates_is_ended_with_the_counts_of_that_moment
+application lib run key_ops::tests::recovery::a_bulk_rotation_keeps_the_units_that_ended_and_ends_the_rest
+application lib run key_ops::tests::recovery::a_mark_before_the_declaration_decides_the_count_of_its_unit_but_not_of_the_others
+application lib run key_ops::tests::recovery::a_declaration_does_not_end_an_operation_that_has_nothing_to_do_with_rotation
+server test:key_ops_multiprocess run+test-mode mp2_the_re_encryption_is_not_done_while_a_live_process_cannot_see_the_new_password
+server test:key_ops_multiprocess run+test-mode mp2_a_runner_that_was_killed_is_replaced_and_the_restarted_process_does_not_write

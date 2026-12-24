@@ -119,12 +119,13 @@ async fn observe_attempt<D: KeyObserving>(
 ) -> error_stack::Result<Option<ObservationResult>, KernelError> {
     let runtime = deps.key_runtime();
     let repository = deps.master_key_repository();
-    let (t0, state, versions) = {
+    let (t0, state, versions, epochs) = {
         let mut conn = deps.database_connection().connection().await?;
         let t0 = repository.database_time(&mut conn).await?;
         let state = repository.state(&mut conn).await?;
         let versions = repository.versions(&mut conn).await?;
-        (t0, state, versions)
+        let epochs = repository.confirming_epochs(&mut conn).await?;
+        (t0, state, versions, epochs)
     };
     let ring = runtime.ring().clone();
     let seen = runtime
@@ -143,7 +144,7 @@ async fn observe_attempt<D: KeyObserving>(
                 let result = ObservationResult {
                     t0,
                     gen: state.gen,
-                    epochs: Vec::new(),
+                    epochs: epochs.clone(),
                     versions: seen.visible.clone(),
                     slots_current: seen.current_usable,
                     slots_next: seen.next_usable,
@@ -242,10 +243,27 @@ async fn write_notifications<R: MasterKeyRepository>(
 pub fn spawn_observer<D: KeyObserving>(deps: D) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticks = 0u64;
+        let mut last = (None, Vec::new());
+        let mut since_last = 0u64;
         loop {
-            tokio::time::sleep(OBSERVE_INTERVAL).await;
-            if let Err(report) = observe_once(&deps).await {
-                tracing::warn!(?report, "master key observation failed");
+            tokio::time::sleep(CHANGE_POLL).await;
+            since_last += 1;
+            let now = match current_state(&deps).await {
+                Ok(now) => now,
+                Err(report) => {
+                    tracing::warn!(?report, "reading the master key generation failed");
+                    continue;
+                }
+            };
+            // O1 runs every OBSERVE_INTERVAL, and at once when the generation or a confirmation
+            // epoch changes (E1-P OB2).
+            if since_last < OBSERVE_INTERVAL.as_secs() / CHANGE_POLL.as_secs() && now == last {
+                continue;
+            }
+            since_last = 0;
+            match observe_once(&deps).await {
+                Ok(result) => last = (Some(result.gen), result.epochs),
+                Err(report) => tracing::warn!(?report, "master key observation failed"),
             }
             ticks += 1;
             if ticks.is_multiple_of(240) {
@@ -253,6 +271,19 @@ pub fn spawn_observer<D: KeyObserving>(deps: D) -> tokio::task::JoinHandle<()> {
             }
         }
     })
+}
+
+/// How often the generation and the confirmation epochs are looked at.
+const CHANGE_POLL: Duration = Duration::from_secs(1);
+
+async fn current_state<D: KeyObserving>(
+    deps: &D,
+) -> error_stack::Result<(Option<i64>, Vec<(i64, i64)>), KernelError> {
+    let repository = deps.master_key_repository();
+    let mut conn = deps.database_connection().connection().await?;
+    let state = repository.state(&mut conn).await?;
+    let epochs = repository.confirming_epochs(&mut conn).await?;
+    Ok((Some(state.gen), epochs))
 }
 
 async fn purge<D: KeyObserving>(deps: &D) {

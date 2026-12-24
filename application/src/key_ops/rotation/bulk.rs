@@ -228,6 +228,8 @@ async fn start_in_transaction<D: KeyRotating>(
                 initiator: request.request.initiator,
                 reason: request.request.reason.clone(),
                 stage: "preparing".to_string(),
+                phase: None,
+                write_version: None,
             },
             now,
         )
