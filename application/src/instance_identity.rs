@@ -108,7 +108,7 @@ pub fn select_active_key<'a>(
     if active.next().is_some() {
         return Err(refuse(InstanceIdentityProblem::MultipleActiveKeys));
     }
-    if *key.algorithm() != SigningAlgorithm::Rsa2048 {
+    if *key.algorithm() != SigningAlgorithm::Rsa3072 {
         return Err(refuse(InstanceIdentityProblem::UnsupportedAlgorithm));
     }
     Ok(key)

@@ -77,7 +77,7 @@ fn ma_prepare() {
                 scope.spawn(move || {
                     let pair = AwsRsaKeyGenerator::default().generate().unwrap();
                     encryptor
-                        .encrypt(pair.pkcs8_der(), &password, SigningAlgorithm::Rsa2048)
+                        .encrypt(pair.pkcs8_der(), &password, SigningAlgorithm::Rsa3072)
                         .unwrap()
                 })
             })
@@ -307,12 +307,12 @@ async fn measure(
                                     .encrypt(
                                         fresh.pkcs8_der(),
                                         &password,
-                                        SigningAlgorithm::Rsa2048,
+                                        SigningAlgorithm::Rsa3072,
                                     )
                                     .unwrap();
                             } else {
                                 encryptor
-                                    .encrypt(&current, &password, SigningAlgorithm::Rsa2048)
+                                    .encrypt(&current, &password, SigningAlgorithm::Rsa3072)
                                     .unwrap();
                             }
                         })

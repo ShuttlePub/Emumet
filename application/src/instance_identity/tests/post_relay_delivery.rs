@@ -542,7 +542,7 @@ async fn s1_in_time_signature_immutable_bytes_cached_kdf_and_late_result_is_not_
             request.headers["date"].to_str().unwrap(),
             request.headers["digest"].to_str().unwrap()
         );
-        assert!(Rsa2048Verifier
+        assert!(RsaVerifier
             .verify(input.as_bytes(), &signature, public.as_bytes())
             .unwrap());
     }
@@ -599,7 +599,7 @@ fn s1_outgoing_headers_match_canonical_cavage_vectors() {
             headers.iter().find(|(k, _)| k == "signature").unwrap().1,
             signature_header
         );
-        assert!(Rsa2048Verifier.verify(v["signing_string"].as_str().unwrap().as_bytes(),&signature,include_bytes!("../../../../docs/contracts/post-relay-v1-fixtures/keys/emumet-a-instance-active.pub.pem")).unwrap());
+        assert!(RsaVerifier.verify(v["signing_string"].as_str().unwrap().as_bytes(),&signature,include_bytes!("../../../../docs/contracts/post-relay-v1-fixtures/keys/emumet-a-instance-active.pub.pem")).unwrap());
     }
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

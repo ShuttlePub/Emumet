@@ -42,15 +42,15 @@ impl DependOnKeyEncryptor for TestModule {
     }
 }
 impl DependOnPreparedSignerFactory for TestModule {
-    type PreparedSignerFactory = Rsa2048PreparedSignerFactory;
-    fn prepared_signer_factory(&self) -> &Rsa2048PreparedSignerFactory {
-        &Rsa2048PreparedSignerFactory
+    type PreparedSignerFactory = RsaPreparedSignerFactory;
+    fn prepared_signer_factory(&self) -> &RsaPreparedSignerFactory {
+        &RsaPreparedSignerFactory
     }
 }
 impl DependOnSignatureVerifier for TestModule {
-    type SignatureVerifier = Rsa2048Verifier;
-    fn signature_verifier(&self) -> &Rsa2048Verifier {
-        &Rsa2048Verifier
+    type SignatureVerifier = RsaVerifier;
+    fn signature_verifier(&self) -> &RsaVerifier {
+        &RsaVerifier
     }
 }
 impl DependOnPublicBaseUrl for TestModule {

@@ -542,7 +542,7 @@ async fn the_delivery_worker_loop_delivers_and_stops_on_shutdown() {
                         executor,
                         profile_id,
                         &nanoid,
-                        SigningAlgorithm::Rsa2048,
+                        SigningAlgorithm::Rsa3072,
                     )
                     .await
                     .map(|_| ())
@@ -1098,7 +1098,7 @@ async fn p3_default_delivery_of_200_accept_jobs() {
                         executor,
                         profile_id,
                         &nanoid,
-                        SigningAlgorithm::Rsa2048,
+                        SigningAlgorithm::Rsa3072,
                     )
                     .await
                     .map(|_| ())

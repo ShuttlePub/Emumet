@@ -131,7 +131,7 @@ pub trait CreateAccountUseCase:
                             executor,
                             profile.id().clone(),
                             profile.nanoid(),
-                            SigningAlgorithm::Rsa2048,
+                            SigningAlgorithm::Rsa3072,
                         )
                         .await?;
 

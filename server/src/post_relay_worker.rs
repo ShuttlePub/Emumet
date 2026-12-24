@@ -2,7 +2,7 @@
 use application::instance_identity::{DependOnInstanceKeyCache, InstanceKeyCache};
 use application::service::post_relay::delivery::RelayDelivery;
 use driver::crypto::{
-    Argon2Encryptor, FilePasswordProvider, Rsa2048PreparedSignerFactory, Rsa2048Verifier,
+    Argon2Encryptor, FilePasswordProvider, RsaPreparedSignerFactory, RsaVerifier,
 };
 use driver::database::PostgresDatabase;
 use driver::post_relay_delivery::HttpPostRelayTransport;
@@ -50,15 +50,15 @@ impl DependOnKeyEncryptor for PostRelayModule {
     }
 }
 impl DependOnPreparedSignerFactory for PostRelayModule {
-    type PreparedSignerFactory = Rsa2048PreparedSignerFactory;
-    fn prepared_signer_factory(&self) -> &Rsa2048PreparedSignerFactory {
-        &Rsa2048PreparedSignerFactory
+    type PreparedSignerFactory = RsaPreparedSignerFactory;
+    fn prepared_signer_factory(&self) -> &RsaPreparedSignerFactory {
+        &RsaPreparedSignerFactory
     }
 }
 impl DependOnSignatureVerifier for PostRelayModule {
-    type SignatureVerifier = Rsa2048Verifier;
-    fn signature_verifier(&self) -> &Rsa2048Verifier {
-        &Rsa2048Verifier
+    type SignatureVerifier = RsaVerifier;
+    fn signature_verifier(&self) -> &RsaVerifier {
+        &RsaVerifier
     }
 }
 impl DependOnPostRelayTransport for PostRelayModule {

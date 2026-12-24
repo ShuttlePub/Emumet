@@ -332,9 +332,9 @@ impl<'a> Inbound<'a> {
 
 impl RemotePeer {
     pub async fn start() -> Self {
-        use driver::crypto::Rsa2048RawGenerator;
+        use driver::crypto::RsaRawGenerator;
         use kernel::interfaces::crypto::RawKeyGenerator;
-        let keys = Rsa2048RawGenerator.generate_raw().unwrap();
+        let keys = RsaRawGenerator.generate_raw().unwrap();
         let server = MockServer::start().await;
         let actor = format!("{}/actor", server.uri());
         let key_id = format!("{actor}#key");
@@ -409,7 +409,7 @@ impl RemotePeer {
                     },
                     &self.private_pem,
                     &self.key_id,
-                    &SigningAlgorithm::Rsa2048,
+                    &SigningAlgorithm::Rsa3072,
                 )
                 .await
                 .unwrap()

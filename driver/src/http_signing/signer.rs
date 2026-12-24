@@ -1,35 +1,23 @@
 use std::collections::HashMap;
 
+use crate::crypto::AwsRsaSigner;
 use bytes::Bytes;
 use error_stack::{Report, Result};
 use http_body_util::Full;
 use kernel::interfaces::http_signing::{HttpSigner, HttpSigningRequest, HttpSigningResponse};
 use kernel::KernelError;
-use rsa::pkcs1v15::SigningKey;
-use rsa::pkcs8::DecodePrivateKey;
-use rsa::sha2::Sha256;
-use rsa::signature::{SignatureEncoding, Signer as RsaSigner};
-use rsa::RsaPrivateKey;
 
 use super::cavage::get_header;
 
 pub(super) struct RsaCavageSignerKey {
-    private_key: RsaPrivateKey,
+    signer: AwsRsaSigner,
     key_id: String,
 }
 
 impl RsaCavageSignerKey {
     pub(super) fn new(private_key_pem: &[u8], key_id: &str) -> Result<Self, KernelError> {
-        let pem_str = std::str::from_utf8(private_key_pem).map_err(|e| {
-            Report::new(KernelError::Internal)
-                .attach_printable(format!("Invalid UTF-8 in private key PEM: {e}"))
-        })?;
-        let private_key = RsaPrivateKey::from_pkcs8_pem(pem_str).map_err(|e| {
-            Report::new(KernelError::Internal)
-                .attach_printable(format!("Failed to parse private key PEM: {e}"))
-        })?;
         Ok(Self {
-            private_key,
+            signer: crate::crypto::rsa_signer_from_pem(private_key_pem)?,
             key_id: key_id.to_string(),
         })
     }
@@ -45,28 +33,19 @@ impl http_msgsign_draft::sign::SignerKey for RsaCavageSignerKey {
     }
 
     fn sign(&self, target: &[u8]) -> Vec<u8> {
-        let signing_key = SigningKey::<Sha256>::new(self.private_key.clone());
-        signing_key.sign(target).to_bytes().to_vec()
+        sign_or_empty(&self.signer, target)
     }
 }
 
 pub(super) struct RsaRfc9421SignerKey {
-    private_key: RsaPrivateKey,
+    signer: AwsRsaSigner,
     key_id: String,
 }
 
 impl RsaRfc9421SignerKey {
     pub(super) fn new(private_key_pem: &[u8], key_id: &str) -> Result<Self, KernelError> {
-        let pem_str = std::str::from_utf8(private_key_pem).map_err(|e| {
-            Report::new(KernelError::Internal)
-                .attach_printable(format!("Invalid UTF-8 in private key PEM: {e}"))
-        })?;
-        let private_key = RsaPrivateKey::from_pkcs8_pem(pem_str).map_err(|e| {
-            Report::new(KernelError::Internal)
-                .attach_printable(format!("Failed to parse private key PEM: {e}"))
-        })?;
         Ok(Self {
-            private_key,
+            signer: crate::crypto::rsa_signer_from_pem(private_key_pem)?,
             key_id: key_id.to_string(),
         })
     }
@@ -80,9 +59,16 @@ impl http_msgsign::SignerKey for RsaRfc9421SignerKey {
     }
 
     fn sign(&self, target: &[u8]) -> Vec<u8> {
-        let signing_key = SigningKey::<Sha256>::new(self.private_key.clone());
-        signing_key.sign(target).to_bytes().to_vec()
+        sign_or_empty(&self.signer, target)
     }
+}
+
+/// `SignerKey::sign` cannot fail, so a signing failure yields an empty signature, which no verifier accepts.
+fn sign_or_empty(signer: &AwsRsaSigner, target: &[u8]) -> Vec<u8> {
+    signer.sign(target).unwrap_or_else(|_| {
+        tracing::error!("RSA signing failed");
+        Vec::new()
+    })
 }
 
 #[derive(Debug, Clone, Copy, Default)]

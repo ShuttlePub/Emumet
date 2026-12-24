@@ -3,7 +3,7 @@ use crate::service::profile_relationship::{
     DeliverProfileActivitiesUseCase, ProfileDeliveryCycleReport, ProfileDeliveryEnv,
 };
 use crate::service::session_context::OrganizationContext;
-use driver::crypto::{Argon2Encryptor, FilePasswordProvider, Rsa2048RawGenerator};
+use driver::crypto::{Argon2Encryptor, FilePasswordProvider, RsaRawGenerator};
 use driver::database::isolated_db::IsolatedDatabase;
 use driver::database::PostgresDatabase;
 use driver::http_signing::HttpSignerImpl;
@@ -46,7 +46,7 @@ pub(super) const LOCAL_BASE: &str = "https://local.example";
 pub(super) struct TestModule {
     database: PostgresDatabase,
     password_provider: Arc<FilePasswordProvider>,
-    raw_key_generator: Arc<Rsa2048RawGenerator>,
+    raw_key_generator: Arc<RsaRawGenerator>,
     key_encryptor: Arc<Argon2Encryptor>,
     http_signer: HttpSignerImpl,
     public_base_url: PublicBaseUrl,
@@ -64,7 +64,7 @@ impl DependOnPasswordProvider for TestModule {
 }
 
 impl DependOnRawKeyGenerator for TestModule {
-    type RawKeyGenerator = Rsa2048RawGenerator;
+    type RawKeyGenerator = RsaRawGenerator;
     fn raw_key_generator(&self) -> &Self::RawKeyGenerator {
         self.raw_key_generator.as_ref()
     }
@@ -141,7 +141,7 @@ impl Env {
                 password.path(),
                 password.path(),
             )),
-            raw_key_generator: Arc::new(Rsa2048RawGenerator),
+            raw_key_generator: Arc::new(RsaRawGenerator),
             key_encryptor: Arc::new(Argon2Encryptor::default()),
             http_signer: HttpSignerImpl,
             public_base_url: PublicBaseUrl::new(LOCAL_BASE.to_string()),
@@ -386,7 +386,7 @@ impl Env {
                         executor,
                         profile_id,
                         &nanoid,
-                        SigningAlgorithm::Rsa2048,
+                        SigningAlgorithm::Rsa3072,
                     )
                     .await
                 })

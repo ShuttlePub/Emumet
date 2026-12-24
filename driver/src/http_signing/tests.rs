@@ -7,7 +7,6 @@ use kernel::interfaces::http_signing::{
     ActorPublicKey, HttpSignatureVerificationInput, HttpSignatureVerifier, HttpSigner,
     HttpSigningRequest, SignatureVerificationResult,
 };
-use rsa::RsaPrivateKey;
 use sha2::Digest;
 
 use super::actor_key::actor_public_key_from_json;
@@ -21,18 +20,10 @@ fn generate_test_rsa_keypair() -> Vec<u8> {
 }
 
 fn generate_test_rsa_keypair_with_public() -> (Vec<u8>, String) {
-    use rand::rngs::OsRng;
-    use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey};
+    use kernel::interfaces::crypto::RawKeyGenerator;
 
-    let private_key = RsaPrivateKey::new(&mut OsRng, 2048).unwrap();
-    let public_key = rsa::RsaPublicKey::from(&private_key);
-    let pem = private_key
-        .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
-        .unwrap();
-    let public_pem = public_key
-        .to_public_key_pem(rsa::pkcs8::LineEnding::LF)
-        .unwrap();
-    (pem.as_bytes().to_vec(), public_pem)
+    let pair = crate::crypto::RsaRawGenerator.generate_raw().unwrap();
+    (pair.private_key_pem.to_vec(), pair.public_key_pem)
 }
 
 fn make_signing_request() -> HttpSigningRequest {
@@ -132,7 +123,7 @@ async fn signed_verification_request(
             &signing_request,
             private_key_pem,
             key_id,
-            &SigningAlgorithm::Rsa2048,
+            &SigningAlgorithm::Rsa3072,
         )
         .await
         .unwrap();
@@ -157,7 +148,7 @@ async fn test_dual_sign_produces_both_headers() {
             &request,
             &private_key_pem,
             key_id,
-            &SigningAlgorithm::Rsa2048,
+            &SigningAlgorithm::Rsa3072,
         )
         .await;
 
@@ -194,7 +185,7 @@ async fn test_cavage_signature_contains_key_id() {
             &request,
             &private_key_pem,
             key_id,
-            &SigningAlgorithm::Rsa2048,
+            &SigningAlgorithm::Rsa3072,
         )
         .await
         .unwrap();
@@ -224,7 +215,7 @@ async fn test_rfc9421_signature_input_contains_components() {
             &request,
             &private_key_pem,
             key_id,
-            &SigningAlgorithm::Rsa2048,
+            &SigningAlgorithm::Rsa3072,
         )
         .await
         .unwrap();
@@ -255,7 +246,7 @@ async fn test_invalid_pem_returns_error() {
     let request = make_signing_request();
 
     let result = signer
-        .sign(&request, bad_pem, key_id, &SigningAlgorithm::Rsa2048)
+        .sign(&request, bad_pem, key_id, &SigningAlgorithm::Rsa3072)
         .await;
 
     assert!(result.is_err(), "Invalid PEM should produce an error");
@@ -273,7 +264,7 @@ async fn test_existing_headers_are_preserved() {
             &request,
             &private_key_pem,
             key_id,
-            &SigningAlgorithm::Rsa2048,
+            &SigningAlgorithm::Rsa3072,
         )
         .await
         .unwrap();
@@ -495,7 +486,7 @@ async fn test_expired_date_fails() {
             &signing_request,
             &private_key_pem,
             key_id,
-            &SigningAlgorithm::Rsa2048,
+            &SigningAlgorithm::Rsa3072,
         )
         .await
         .unwrap();

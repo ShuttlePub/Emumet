@@ -86,7 +86,7 @@ pub trait CreateOrganizationProfileUseCase:
                             executor,
                             profile.id().clone(),
                             profile.nanoid(),
-                            SigningAlgorithm::Rsa2048,
+                            SigningAlgorithm::Rsa3072,
                             key_pair,
                         )
                         .await?;

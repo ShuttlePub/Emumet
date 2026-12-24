@@ -1,8 +1,8 @@
 use crate::kratos::KratosRegistrationFlowDirectory;
 use application::instance_identity::{DependOnInstanceKeyCache, InstanceKeyCache};
 use driver::crypto::{
-    Argon2Encryptor, FilePasswordProvider, Rsa2048PreparedSignerFactory, Rsa2048RawGenerator,
-    Rsa2048Signer, Rsa2048Verifier,
+    Argon2Encryptor, FilePasswordProvider, RsaPreparedSignerFactory, RsaRawGenerator, RsaSigner,
+    RsaVerifier,
 };
 use driver::database::PostgresDatabase;
 use driver::http_signing::{HttpSignatureVerifierImpl, HttpSignerImpl};
@@ -51,11 +51,11 @@ pub struct AppModule {
     home_origin_policy: driver::home_origin::HomeOriginAllowlist,
     password_provider: FilePasswordProvider,
     link_consent_sealer: HmacLinkConsentSealer<FilePasswordProvider>,
-    raw_key_generator: Rsa2048RawGenerator,
+    raw_key_generator: RsaRawGenerator,
     key_encryptor: Argon2Encryptor,
-    signer: Rsa2048Signer,
-    prepared_signer_factory: Rsa2048PreparedSignerFactory,
-    verifier: Rsa2048Verifier,
+    signer: RsaSigner,
+    prepared_signer_factory: RsaPreparedSignerFactory,
+    verifier: RsaVerifier,
     http_signer: HttpSignerImpl,
     http_signature_verifier: HttpSignatureVerifierImpl,
     public_base_url: PublicBaseUrl,
@@ -218,11 +218,11 @@ impl AppModule {
             pgpool,
             password_provider: FilePasswordProvider::new(),
             link_consent_sealer: HmacLinkConsentSealer::new(FilePasswordProvider::new()),
-            raw_key_generator: Rsa2048RawGenerator,
+            raw_key_generator: RsaRawGenerator,
             key_encryptor: Argon2Encryptor::default(),
-            signer: Rsa2048Signer,
-            prepared_signer_factory: Rsa2048PreparedSignerFactory,
-            verifier: Rsa2048Verifier,
+            signer: RsaSigner,
+            prepared_signer_factory: RsaPreparedSignerFactory,
+            verifier: RsaVerifier,
             http_signer: HttpSignerImpl,
             http_signature_verifier: HttpSignatureVerifierImpl::new()?,
             post_relay_inbox_enabled: inbox_enabled(&public_base_url)?,
@@ -286,11 +286,11 @@ impl AppModule {
             pgpool,
             password_provider: FilePasswordProvider::new(),
             link_consent_sealer: HmacLinkConsentSealer::new(FilePasswordProvider::new()),
-            raw_key_generator: Rsa2048RawGenerator,
+            raw_key_generator: RsaRawGenerator,
             key_encryptor: Argon2Encryptor::default(),
-            signer: Rsa2048Signer,
-            prepared_signer_factory: Rsa2048PreparedSignerFactory,
-            verifier: Rsa2048Verifier,
+            signer: RsaSigner,
+            prepared_signer_factory: RsaPreparedSignerFactory,
+            verifier: RsaVerifier,
             http_signer: HttpSignerImpl,
             http_signature_verifier: HttpSignatureVerifierImpl::new()?,
             post_relay_inbox_enabled: inbox_enabled(&public_base_url)?,
@@ -428,7 +428,7 @@ impl DependOnPasswordProvider for AppModule {
 }
 
 impl DependOnRawKeyGenerator for AppModule {
-    type RawKeyGenerator = Rsa2048RawGenerator;
+    type RawKeyGenerator = RsaRawGenerator;
     fn raw_key_generator(&self) -> &Self::RawKeyGenerator {
         &self.raw_key_generator
     }
@@ -442,21 +442,21 @@ impl DependOnKeyEncryptor for AppModule {
 }
 
 impl DependOnSigner for AppModule {
-    type Signer = Rsa2048Signer;
+    type Signer = RsaSigner;
     fn signer(&self) -> &Self::Signer {
         &self.signer
     }
 }
 
 impl DependOnPreparedSignerFactory for AppModule {
-    type PreparedSignerFactory = Rsa2048PreparedSignerFactory;
+    type PreparedSignerFactory = RsaPreparedSignerFactory;
     fn prepared_signer_factory(&self) -> &Self::PreparedSignerFactory {
         &self.prepared_signer_factory
     }
 }
 
 impl DependOnSignatureVerifier for AppModule {
-    type SignatureVerifier = Rsa2048Verifier;
+    type SignatureVerifier = RsaVerifier;
     fn signature_verifier(&self) -> &Self::SignatureVerifier {
         &self.verifier
     }

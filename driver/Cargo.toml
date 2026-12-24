@@ -22,7 +22,6 @@ vodca.workspace = true
 error-stack = { workspace = true }
 
 aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "alloc"] }
-rsa = { version = "0.9", features = ["sha2", "pem"] }
 argon2 = "0.5"
 aes-gcm = "0.10"
 base64 = "0.22"

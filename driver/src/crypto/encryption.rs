@@ -186,13 +186,13 @@ mod tests {
         let encryptor = Argon2Encryptor::default();
 
         let encrypted = encryptor
-            .encrypt(original, password, SigningAlgorithm::Rsa2048)
+            .encrypt(original, password, SigningAlgorithm::Rsa3072)
             .unwrap();
 
         assert!(!encrypted.ciphertext.is_empty());
         assert!(!encrypted.nonce.is_empty());
         assert!(!encrypted.salt.is_empty());
-        assert_eq!(encrypted.algorithm, SigningAlgorithm::Rsa2048);
+        assert_eq!(encrypted.algorithm, SigningAlgorithm::Rsa3072);
 
         let decrypted = encryptor.decrypt(&encrypted, password).unwrap();
         assert_eq!(decrypted.as_slice(), original);
@@ -206,7 +206,7 @@ mod tests {
         let encryptor = Argon2Encryptor::default();
 
         let encrypted = encryptor
-            .encrypt(original, password, SigningAlgorithm::Rsa2048)
+            .encrypt(original, password, SigningAlgorithm::Rsa3072)
             .unwrap();
 
         let result = encryptor.decrypt(&encrypted, wrong_password);

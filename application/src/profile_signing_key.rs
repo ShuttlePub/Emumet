@@ -174,7 +174,7 @@ pub trait EnsureProfileSigningKeysUseCase:
                                     executor,
                                     profile_id,
                                     &Nanoid::<Profile>::new(nanoid),
-                                    SigningAlgorithm::Rsa2048,
+                                    SigningAlgorithm::Rsa3072,
                                 )
                                 .await?;
                                 created += 1;

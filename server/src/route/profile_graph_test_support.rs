@@ -674,7 +674,7 @@ impl RemotePeer {
                     },
                     private_pem,
                     key_id,
-                    &SigningAlgorithm::Rsa2048,
+                    &SigningAlgorithm::Rsa3072,
                 )
                 .await
                 .expect("signing failed");

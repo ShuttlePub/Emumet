@@ -265,7 +265,7 @@ impl DependOnProfileSigningKeyRepository for PostgresDatabase {
 
 #[cfg(test)]
 mod test {
-    use crate::crypto::{Argon2Encryptor, Rsa2048RawGenerator};
+    use crate::crypto::{Argon2Encryptor, RsaRawGenerator};
     use crate::database::PostgresDatabase;
     use crate::http_signing::{HttpSignatureVerifierImpl, HttpSignerImpl};
     use base64::{engine::general_purpose, Engine as _};
@@ -315,12 +315,12 @@ mod test {
         ProfileSigningKey::new(
             SigningKeyId::default(),
             profile_id.clone(),
-            SigningAlgorithm::Rsa2048,
+            SigningAlgorithm::Rsa3072,
             EncryptedPrivateKey {
                 ciphertext: "c".to_string(),
                 nonce: "n".to_string(),
                 salt: "s".to_string(),
-                algorithm: SigningAlgorithm::Rsa2048,
+                algorithm: SigningAlgorithm::Rsa3072,
             },
             "-----BEGIN PUBLIC KEY-----\ntest\n-----END PUBLIC KEY-----".to_string(),
             ActorUrlBuilder::for_profile("https://example.com", nanoid).key_id(),
@@ -503,7 +503,7 @@ mod test {
 
         // Generate and store exactly like the Profile key use case does.
         let password = b"profile-key-test-password";
-        let raw = Rsa2048RawGenerator.generate_raw().unwrap();
+        let raw = RsaRawGenerator.generate_raw().unwrap();
         let encrypted = Argon2Encryptor::default()
             .encrypt(&raw.private_key_pem, password, raw.algorithm)
             .unwrap();

@@ -1,7 +1,6 @@
 use super::*;
 use driver::crypto::{
-    Argon2Encryptor, FilePasswordProvider, Rsa2048PreparedSignerFactory, Rsa2048RawGenerator,
-    Rsa2048Verifier,
+    Argon2Encryptor, FilePasswordProvider, RsaPreparedSignerFactory, RsaRawGenerator, RsaVerifier,
 };
 use driver::database::isolated_db::IsolatedDatabase;
 use driver::database::PostgresDatabase;
@@ -51,7 +50,7 @@ impl KeyEncryptor for CountingEncryptor {
 /// Counts how often a PEM is parsed into a signer (`prepares`) and how often a parsed signer signs
 /// (`signs`).
 struct CountingSignerFactory {
-    inner: Rsa2048PreparedSignerFactory,
+    inner: RsaPreparedSignerFactory,
     prepares: Arc<AtomicUsize>,
     signs: Arc<AtomicUsize>,
 }
@@ -92,10 +91,10 @@ struct TestModule {
     transport: post_relay_delivery::TestTransport,
     database: PostgresDatabase,
     password_provider: Arc<FilePasswordProvider>,
-    raw_key_generator: Arc<Rsa2048RawGenerator>,
+    raw_key_generator: Arc<RsaRawGenerator>,
     key_encryptor: Arc<CountingEncryptor>,
     signer_factory: Arc<CountingSignerFactory>,
-    verifier: Rsa2048Verifier,
+    verifier: RsaVerifier,
     public_base_url: PublicBaseUrl,
     cache: Arc<InstanceKeyCache>,
 }
@@ -110,7 +109,7 @@ impl DependOnPasswordProvider for TestModule {
 }
 
 impl DependOnRawKeyGenerator for TestModule {
-    type RawKeyGenerator = Rsa2048RawGenerator;
+    type RawKeyGenerator = RsaRawGenerator;
     fn raw_key_generator(&self) -> &Self::RawKeyGenerator {
         self.raw_key_generator.as_ref()
     }
@@ -131,7 +130,7 @@ impl DependOnPreparedSignerFactory for TestModule {
 }
 
 impl DependOnSignatureVerifier for TestModule {
-    type SignatureVerifier = Rsa2048Verifier;
+    type SignatureVerifier = RsaVerifier;
     fn signature_verifier(&self) -> &Self::SignatureVerifier {
         &self.verifier
     }
@@ -178,18 +177,18 @@ impl Env {
             transport: post_relay_delivery::TestTransport::default(),
             database: self.iso.database.clone(),
             password_provider: Arc::new(FilePasswordProvider::with_paths(password, password)),
-            raw_key_generator: Arc::new(Rsa2048RawGenerator),
+            raw_key_generator: Arc::new(RsaRawGenerator),
             key_encryptor: Arc::new(CountingEncryptor {
                 inner: Argon2Encryptor::default(),
                 decrypts: decrypts.clone(),
                 decrypt_ns: AtomicU64::new(0),
             }),
             signer_factory: Arc::new(CountingSignerFactory {
-                inner: Rsa2048PreparedSignerFactory,
+                inner: RsaPreparedSignerFactory,
                 prepares: Arc::new(AtomicUsize::new(0)),
                 signs: Arc::new(AtomicUsize::new(0)),
             }),
-            verifier: Rsa2048Verifier,
+            verifier: RsaVerifier,
             public_base_url: PublicBaseUrl::new(base_url.to_string()),
             cache: Arc::new(InstanceKeyCache::default()),
         };
@@ -289,7 +288,7 @@ async fn unique_constraints_alone_keep_one_identity_and_one_active_key() {
             let identity_created = repository
                 .create_identity(&mut connection, &InstanceIdentity::new(origin.clone(), now))
                 .await;
-            let pair = Rsa2048RawGenerator.generate_raw().unwrap();
+            let pair = RsaRawGenerator.generate_raw().unwrap();
             let id = InstanceSigningKeyId::generate();
             let key = InstanceSigningKey::new(
                 id.clone(),
@@ -495,7 +494,7 @@ async fn a_private_key_that_does_not_match_the_public_key_is_refused() {
     let env = Env::new().await;
     let (module, _) = env.process();
     module.ensure_instance_identity().await.unwrap();
-    let other = Rsa2048RawGenerator.generate_raw().unwrap().public_key_pem;
+    let other = RsaRawGenerator.generate_raw().unwrap().public_key_pem;
     env.damage(&format!(
         "UPDATE instance_signing_keys SET public_key_pem = '{other}'"
     ))
@@ -607,7 +606,7 @@ async fn an_identity_whose_keys_are_all_retired_has_no_active_key_either() {
 
 /// A new key as K2's rotation would add it (K1 itself never adds a second key).
 fn new_key(module: &TestModule, origin: &InstanceOrigin) -> InstanceSigningKey {
-    let pair = Rsa2048RawGenerator.generate_raw().unwrap();
+    let pair = RsaRawGenerator.generate_raw().unwrap();
     let id = InstanceSigningKeyId::generate();
     let encrypted = module
         .key_encryptor()
@@ -695,14 +694,14 @@ async fn the_document_publishes_every_unrevoked_key_while_exactly_one_key_is_act
     let unlocked = restarted.unlock_instance_signing_key().await.unwrap();
     assert_eq!(unlocked.key_id_uri(), second.key_id_uri);
     let signature = unlocked.sign(b"payload").unwrap();
-    assert!(Rsa2048Verifier
+    assert!(RsaVerifier
         .verify(
             b"payload",
             &signature,
             actor.public_key[1].public_key_pem.as_bytes()
         )
         .unwrap());
-    assert!(!Rsa2048Verifier
+    assert!(!RsaVerifier
         .verify(
             b"payload",
             &signature,
@@ -747,10 +746,10 @@ async fn a_key_id_is_never_reused() {
     let reused = InstanceSigningKey::new(
         InstanceSigningKeyId::parse(&id).unwrap(),
         1,
-        SigningAlgorithm::Rsa2048,
+        SigningAlgorithm::Rsa3072,
         module
             .key_encryptor()
-            .encrypt(b"x", b"pw", SigningAlgorithm::Rsa2048)
+            .encrypt(b"x", b"pw", SigningAlgorithm::Rsa3072)
             .unwrap(),
         "pem".to_string(),
         uri.clone(),
@@ -867,7 +866,7 @@ async fn the_cache_holds_a_parsed_signer_that_signs_without_parsing_again() {
     let mut signed = 0;
     for task in tasks {
         for (data, signature) in task.await.unwrap() {
-            assert!(Rsa2048Verifier
+            assert!(RsaVerifier
                 .verify(&data, &signature, public_key_pem.as_bytes())
                 .unwrap());
             signed += 1;
@@ -895,7 +894,7 @@ async fn a_decryptable_but_unparsable_private_key_is_refused() {
         .encrypt(
             b"not a pem",
             b"instance-identity-password",
-            SigningAlgorithm::Rsa2048,
+            SigningAlgorithm::Rsa3072,
         )
         .unwrap();
     let json = serde_json::to_string(&encrypted).unwrap();
@@ -922,7 +921,7 @@ async fn unlocked_key_signs_and_verifies_with_the_published_public_key() {
     let unlocked = module.unlock_instance_signing_key().await.unwrap();
     let actor = module.get_instance_actor().await.unwrap();
     let signature = unlocked.sign(b"payload").unwrap();
-    assert!(Rsa2048Verifier
+    assert!(RsaVerifier
         .verify(
             b"payload",
             &signature,
@@ -1021,9 +1020,9 @@ fn dummy_key(
 fn key_selection_rules() {
     let origin = InstanceOrigin::parse(BASE).unwrap();
     let identity = InstanceIdentity::new(origin.clone(), time::OffsetDateTime::now_utc());
-    let active = dummy_key(&origin, KeyState::Active, SigningAlgorithm::Rsa2048);
-    let retired = dummy_key(&origin, KeyState::Retired, SigningAlgorithm::Rsa2048);
-    let revoked = dummy_key(&origin, KeyState::Revoked, SigningAlgorithm::Rsa2048);
+    let active = dummy_key(&origin, KeyState::Active, SigningAlgorithm::Rsa3072);
+    let retired = dummy_key(&origin, KeyState::Retired, SigningAlgorithm::Rsa3072);
+    let revoked = dummy_key(&origin, KeyState::Revoked, SigningAlgorithm::Rsa3072);
 
     // Retired and revoked keys never sign; only the active one is selected.
     let keys = [revoked.clone(), retired.clone(), active.clone()];
@@ -1047,7 +1046,7 @@ fn key_selection_rules() {
     }
     let two = [
         active.clone(),
-        dummy_key(&origin, KeyState::Active, SigningAlgorithm::Rsa2048),
+        dummy_key(&origin, KeyState::Active, SigningAlgorithm::Rsa3072),
     ];
     assert_eq!(
         problem(&select_active_key(&origin, &identity, &two).unwrap_err()),
@@ -1076,7 +1075,7 @@ fn unlocked(id: &InstanceSigningKeyId, revision: i64) -> UnlockedInstanceSigning
         key_id: id.clone(),
         revision,
         key_id_uri: format!("https://emumet.example/ap/instance#key-{id}"),
-        algorithm: SigningAlgorithm::Rsa2048,
+        algorithm: SigningAlgorithm::Rsa3072,
         signer: Box::new(NullSigner),
     }
 }
@@ -1089,7 +1088,7 @@ impl PreparedSigner for NullSigner {
     }
 
     fn algorithm(&self) -> SigningAlgorithm {
-        SigningAlgorithm::Rsa2048
+        SigningAlgorithm::Rsa3072
     }
 }
 

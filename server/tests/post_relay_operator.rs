@@ -42,21 +42,21 @@ impl DependOnKeyEncryptor for Keys {
     }
 }
 impl DependOnRawKeyGenerator for Keys {
-    type RawKeyGenerator = Rsa2048RawGenerator;
-    fn raw_key_generator(&self) -> &Rsa2048RawGenerator {
-        &Rsa2048RawGenerator
+    type RawKeyGenerator = RsaRawGenerator;
+    fn raw_key_generator(&self) -> &RsaRawGenerator {
+        &RsaRawGenerator
     }
 }
 impl DependOnPreparedSignerFactory for Keys {
-    type PreparedSignerFactory = Rsa2048PreparedSignerFactory;
-    fn prepared_signer_factory(&self) -> &Rsa2048PreparedSignerFactory {
-        &Rsa2048PreparedSignerFactory
+    type PreparedSignerFactory = RsaPreparedSignerFactory;
+    fn prepared_signer_factory(&self) -> &RsaPreparedSignerFactory {
+        &RsaPreparedSignerFactory
     }
 }
 impl DependOnSignatureVerifier for Keys {
-    type SignatureVerifier = Rsa2048Verifier;
-    fn signature_verifier(&self) -> &Rsa2048Verifier {
-        &Rsa2048Verifier
+    type SignatureVerifier = RsaVerifier;
+    fn signature_verifier(&self) -> &RsaVerifier {
+        &RsaVerifier
     }
 }
 impl DependOnPublicBaseUrl for Keys {

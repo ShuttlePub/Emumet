@@ -183,7 +183,7 @@ async fn create_key(world: &World, fixture: &Fixture) {
                     executor,
                     profile_id,
                     &nanoid,
-                    SigningAlgorithm::Rsa2048,
+                    SigningAlgorithm::Rsa3072,
                 )
                 .await
             })

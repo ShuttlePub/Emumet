@@ -4,12 +4,13 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 /// Supported signing algorithms
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
-#[derive(Default)]
 pub enum SigningAlgorithm {
-    #[default]
     Rsa2048,
+    #[default]
+    Rsa3072,
+    Rsa4096,
     Ed25519,
 }
 
@@ -17,6 +18,8 @@ impl std::fmt::Display for SigningAlgorithm {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Rsa2048 => write!(f, "rsa2048"),
+            Self::Rsa3072 => write!(f, "rsa3072"),
+            Self::Rsa4096 => write!(f, "rsa4096"),
             Self::Ed25519 => write!(f, "ed25519"),
         }
     }

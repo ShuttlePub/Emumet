@@ -139,7 +139,7 @@ async fn create_profile_key(
                     executor,
                     profile_id,
                     &nanoid,
-                    SigningAlgorithm::Rsa2048,
+                    SigningAlgorithm::Rsa3072,
                 )
                 .await
             })
