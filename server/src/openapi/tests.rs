@@ -367,7 +367,7 @@ fn profile_policy_contract_is_registered_with_authorization_and_errors() {
     let description = actor["description"].as_str().unwrap_or_default();
     assert!(!description.contains("NOT MOUNTED"));
     assert!(description.contains("/ap/profiles/{profile_nanoid}"));
-    assert!(description.contains("#main-key"));
+    assert!(description.contains("#key-{opaque}"));
     assert_eq!(
         actor["tags"],
         serde_json::json!(["ProfileActor"]),

@@ -6,6 +6,7 @@
 //! cheap fingerprint parameters; the key material is a pre-generated RSA pair so a test does not
 //! pay for key generation.
 
+mod actor;
 mod decision;
 mod degraded;
 mod selection;

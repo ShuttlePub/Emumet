@@ -196,6 +196,13 @@ impl TryFrom<OwnerRow> for OwnerState {
 }
 
 #[derive(sqlx::FromRow)]
+struct KeyRowWithLock {
+    #[sqlx(flatten)]
+    key: KeyRow,
+    lock_op_id: Option<i64>,
+}
+
+#[derive(sqlx::FromRow)]
 struct KeyRow {
     id: String,
     owner_kind: String,
@@ -892,6 +899,30 @@ impl KeyOpsRepository for PostgresKeyOpsRepository {
         }
         .convert_error()?;
         rows.into_iter().map(KeyRecord::try_from).collect()
+    }
+
+    async fn profile_actor_keys(
+        &self,
+        executor: &mut Self::Connection,
+        profile: &ProfileId,
+    ) -> error_stack::Result<(Option<i64>, Vec<KeyRecord>), KernelError> {
+        let con: &mut PgConnection = executor;
+        let rows = sqlx::query_as::<_, KeyRowWithLock>(&format!(
+            "SELECT id::text AS id, 'profile'::text AS owner_kind, profile_id AS owner_id, {KEY_TAIL}, \
+             (SELECT lock_op_id FROM key_owner_state \
+               WHERE owner_kind = 'profile' AND owner_id = $1) AS lock_op_id \
+             FROM profile_signing_keys WHERE profile_id = $1 ORDER BY id"
+        ))
+        .bind(*profile.as_ref())
+        .fetch_all(con)
+        .await
+        .convert_error()?;
+        let lock = rows.first().and_then(|row| row.lock_op_id);
+        let keys = rows
+            .into_iter()
+            .map(|row| KeyRecord::try_from(row.key))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((lock, keys))
     }
 
     async fn find_key(

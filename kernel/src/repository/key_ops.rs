@@ -311,6 +311,15 @@ pub trait KeyOpsRepository: Sync + Send + 'static {
         lock: LockMode,
     ) -> impl Future<Output = error_stack::Result<Vec<KeyRecord>, KernelError>> + Send;
 
+    /// The Profile's key rows and the operation that holds its owner lock, read by one statement so
+    /// that a switch committed between two statements cannot mix the two (E1-R AD2). No lock.
+    fn profile_actor_keys(
+        &self,
+        executor: &mut Self::Connection,
+        profile: &ProfileId,
+    ) -> impl Future<Output = error_stack::Result<(Option<OperationId>, Vec<KeyRecord>), KernelError>>
+           + Send;
+
     fn find_key(
         &self,
         executor: &mut Self::Connection,
