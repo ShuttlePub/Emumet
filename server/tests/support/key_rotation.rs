@@ -1008,6 +1008,13 @@ pub async fn run(kind: PeerKind, progress: Arc<Progress>) -> Result<(), Failure>
         Reason::KeyMismatch,
     )?;
     progress.key(2, &k2);
+    // A peer verifies a request with the key it has: the Create follows once it holds K2 (the Update
+    // of the immediate rotation is signed with K2 and carries it), as after the normal rotation.
+    let row = user1
+        .wait_for_key(&p.actor_url, &k2, &k2_pem)
+        .await
+        .map_err(at(5))?;
+    record_peer(&progress, 5, "new", &row, &k2_pem);
     let (_note, sent) = send_create(
         &profile,
         &p.actor_url,
@@ -1017,11 +1024,6 @@ pub async fn run(kind: PeerKind, progress: Arc<Progress>) -> Result<(), Failure>
     .await
     .map_err(at(5))?;
     expect(sent == k2, 5, Reason::KeyMismatch)?;
-    let row = user1
-        .wait_for_key(&p.actor_url, &k2, &k2_pem)
-        .await
-        .map_err(at(5))?;
-    record_peer(&progress, 5, "new", &row, &k2_pem);
     progress.done(5, Some(&k2), Some(&sent));
 
     // ── 6 (Mastodon only, before the bulk rotation): the Delete of the Note of stage 2, signed
