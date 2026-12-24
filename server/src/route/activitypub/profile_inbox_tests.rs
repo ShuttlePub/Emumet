@@ -6,7 +6,7 @@
 
 use crate::handler::AppModule;
 use crate::route::profile_graph_test_support::{
-    peer_private_pem, GraphWorld, LocalProfile, RemotePeer,
+    peer_private_pem, peer_public_pem, stranger_public_pem, GraphWorld, LocalProfile, RemotePeer,
 };
 use axum::http::StatusCode;
 use kernel::interfaces::database::{
@@ -1242,4 +1242,88 @@ async fn a_misdelivered_bare_undo_cannot_swallow_the_follow_addressed_to_another
     );
     assert_eq!(count(&world, "profile_follows").await, 1);
     assert_eq!(jobs(&world, "Accept").await.len(), 1);
+}
+
+/// K7 (K2-07): a Follow from a peer that is only reachable over HTTP. Neither the signing key nor
+/// the inbox is injected, so both the signature check (key lookup by `keyId`) and the Accept
+/// reservation (actor resolution) read the document served here, whatever shape its `publicKey` has.
+async fn follow_from_http_peer_with_public_key(shape: impl FnOnce(&RemotePeer) -> Value) {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    // The signature check fetches the key from the peer; loopback is reachable only through this
+    // allowlist. These tests therefore run in a process of their own (`--ignored --exact`).
+    std::env::set_var("AP_TEST_ALLOWED_FETCH_HOSTS", "127.0.0.1");
+    let world = GraphWorld::new().await;
+    let profile = world.actor_profile().await;
+    let server = MockServer::start().await;
+    let peer = RemotePeer::over_http(&format!("{}/users/bob", server.uri()));
+    let document = json!({
+        "@context": ["https://www.w3.org/ns/activitystreams"],
+        "id": peer.actor_url,
+        "type": "Person",
+        "preferredUsername": "bob",
+        "url": peer.actor_url,
+        "inbox": peer.inbox_url,
+        "outbox": format!("{}/outbox", peer.actor_url),
+        "followers": format!("{}/followers", peer.actor_url),
+        "following": format!("{}/following", peer.actor_url),
+        "publicKey": shape(&peer),
+    });
+    Mock::given(method("GET"))
+        .and(path("/users/bob"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(document))
+        .mount(&server)
+        .await;
+
+    let follow_id = peer.activity_id("k7-follow");
+    let status = peer
+        .post(
+            &world,
+            &profile.nanoid,
+            &peer.follow(&follow_id, &profile.actor_url),
+        )
+        .await;
+    assert_eq!(status, ACCEPTED);
+    assert_eq!(state_of(&world, &follow_id).await, "accepted");
+    let accepts = jobs(&world, "Accept").await;
+    assert_eq!(accepts.len(), 1);
+    assert_eq!(
+        accepts[0].0, peer.inbox_url,
+        "the Accept goes to the inbox of the resolved document"
+    );
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+#[ignore = "K7 receive path: sets AP_TEST_ALLOWED_FETCH_HOSTS for its process; run alone with --ignored --exact"]
+async fn k7_follow_is_accepted_when_the_public_key_is_one_object() {
+    follow_from_http_peer_with_public_key(|peer| {
+        json!({
+            "id": peer.key_id,
+            "owner": peer.actor_url,
+            "publicKeyPem": peer_public_pem(),
+        })
+    })
+    .await;
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+#[ignore = "K7 receive path: sets AP_TEST_ALLOWED_FETCH_HOSTS for its process; run alone with --ignored --exact"]
+async fn k7_follow_is_accepted_when_the_signing_key_is_not_the_first_array_element() {
+    follow_from_http_peer_with_public_key(|peer| {
+        json!([
+            {
+                "id": format!("{}#other-key", peer.actor_url),
+                "owner": peer.actor_url,
+                "publicKeyPem": stranger_public_pem(),
+            },
+            {
+                "id": peer.key_id,
+                "publicKeyPem": peer_public_pem(),
+            },
+        ])
+    })
+    .await;
 }

@@ -1,9 +1,52 @@
 use super::fetch::{client_for_url, validate_fetch_url};
 use super::ACTIVITY_JSON;
 use error_stack::Report;
-use kernel::activitypub::Actor;
 use kernel::KernelError;
 use reqwest::header::{ACCEPT, USER_AGENT};
+use serde::Deserialize;
+
+/// The part of a remote actor document the resolver reads (K2-07). `publicKey` is accepted both as
+/// one object (Mastodon, Iceshrimp) and as an array (Emumet's own documents publish several keys
+/// while a rotation is pending); any other shape is rejected. Unlike `kernel::activitypub::Actor`,
+/// which is what Emumet publishes, only the fields that are used are required.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteActorDocument {
+    id: String,
+    preferred_username: String,
+    inbox: String,
+    public_key: RemotePublicKeys,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RemotePublicKeys {
+    One(RemotePublicKey),
+    Many(Vec<RemotePublicKey>),
+}
+
+/// `id` and `publicKeyPem` are required; `owner` may be absent.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemotePublicKey {
+    id: String,
+    public_key_pem: String,
+    #[allow(dead_code)]
+    owner: Option<String>,
+}
+
+impl RemotePublicKeys {
+    fn is_usable(&self) -> bool {
+        let keys: &[RemotePublicKey] = match self {
+            Self::One(key) => std::slice::from_ref(key),
+            Self::Many(keys) => keys,
+        };
+        !keys.is_empty()
+            && keys
+                .iter()
+                .all(|key| !key.id.is_empty() && !key.public_key_pem.is_empty())
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct ResolvedRemoteActor {
@@ -106,12 +149,16 @@ pub(super) async fn resolve_remote_actor(
             return Err(Report::new(KernelError::Rejected)
                 .attach_printable(format!("Remote actor endpoint returned {status}",)));
         }
-        break response.json::<Actor>().await.map_err(|e| {
+        break response.json::<RemoteActorDocument>().await.map_err(|e| {
             Report::new(KernelError::Rejected)
                 .attach_printable(format!("Remote actor JSON is invalid: {e}"))
         })?;
     };
 
+    if !actor.public_key.is_usable() {
+        return Err(Report::new(KernelError::Rejected)
+            .attach_printable("Remote actor publicKey has no usable key"));
+    }
     let actor_id = reqwest::Url::parse(&actor.id).map_err(|e| {
         Report::new(KernelError::Rejected)
             .attach_printable(format!("Remote actor id is invalid: {e}"))
@@ -137,4 +184,102 @@ pub(super) async fn resolve_remote_actor(
 
 fn same_activitypub_id(left: &str, right: &str) -> bool {
     left.trim_end_matches('/') == right.trim_end_matches('/')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const PEM: &str = "key-material-placeholder";
+
+    fn document(base: &str, public_key: Value) -> Value {
+        json!({
+            "@context": ["https://www.w3.org/ns/activitystreams"],
+            "id": format!("{base}/users/bob"),
+            "type": "Person",
+            "preferredUsername": "bob",
+            "url": format!("{base}/users/bob"),
+            "inbox": format!("{base}/users/bob/inbox"),
+            "outbox": format!("{base}/users/bob/outbox"),
+            "followers": format!("{base}/users/bob/followers"),
+            "following": format!("{base}/users/bob/following"),
+            "publicKey": public_key,
+        })
+    }
+
+    fn key(base: &str, n: usize, owner: bool) -> Value {
+        let mut value = json!({
+            "id": format!("{base}/users/bob#key-{n}"),
+            "publicKeyPem": PEM,
+        });
+        if owner {
+            value["owner"] = json!(format!("{base}/users/bob"));
+        }
+        value
+    }
+
+    async fn resolve_with(public_key: impl FnOnce(&str) -> Value) -> Result<String, ()> {
+        let server = MockServer::start().await;
+        let base = server.uri();
+        Mock::given(method("GET"))
+            .and(path("/users/bob"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(document(&base, public_key(&base))),
+            )
+            .mount(&server)
+            .await;
+        resolve_remote_actor(&format!("{base}/users/bob"))
+            .await
+            .map(|resolved| resolved.inbox_url().unwrap().to_owned())
+            .map_err(|_| ())
+    }
+
+    #[tokio::test]
+    async fn k7_an_object_public_key_resolves() {
+        let inbox = resolve_with(|base| key(base, 1, true)).await.unwrap();
+        assert!(inbox.ends_with("/users/bob/inbox"));
+    }
+
+    #[tokio::test]
+    async fn k7_an_array_of_two_keys_resolves() {
+        resolve_with(|base| json!([key(base, 1, true), key(base, 2, true)]))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn k7_a_key_without_owner_resolves_in_both_shapes() {
+        resolve_with(|base| key(base, 1, false)).await.unwrap();
+        resolve_with(|base| json!([key(base, 1, false)]))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn k7_other_shapes_and_missing_fields_are_rejected() {
+        assert!(
+            resolve_with(|_| json!("https://remote.test/users/bob#main-key"))
+                .await
+                .is_err()
+        );
+        assert!(resolve_with(|_| json!([])).await.is_err());
+        assert!(resolve_with(|_| json!(null)).await.is_err());
+        assert!(resolve_with(|_| json!({"id": "https://remote.test/k"}))
+            .await
+            .is_err());
+        assert!(resolve_with(|_| json!({"publicKeyPem": PEM}))
+            .await
+            .is_err());
+        assert!(
+            resolve_with(|base| json!([key(base, 1, true), {"id": "https://remote.test/k2"}]))
+                .await
+                .is_err()
+        );
+        assert!(resolve_with(|_| json!({"id": "", "publicKeyPem": PEM}))
+            .await
+            .is_err());
+    }
 }

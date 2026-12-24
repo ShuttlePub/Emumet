@@ -435,6 +435,14 @@ pub(crate) fn peer_private_pem() -> &'static [u8] {
     &PEER_KEYS.private_pem
 }
 
+pub(crate) fn peer_public_pem() -> &'static str {
+    &PEER_KEYS.public_pem
+}
+
+pub(crate) fn stranger_public_pem() -> &'static str {
+    &STRANGER_KEYS.public_pem
+}
+
 impl RemotePeer {
     /// Registered peer: its key verifies, and its actor document (inbox) resolves.
     pub fn new() -> Self {
@@ -449,6 +457,16 @@ impl RemotePeer {
         let peer = Self::unresolved_at(actor_url);
         peer.register_actor_document();
         peer
+    }
+
+    /// Peer that is only served over HTTP at `actor_url` (K2-07): nothing is injected, so the
+    /// signing key and the inbox are found through the actor document the test serves.
+    pub fn over_http(actor_url: &str) -> Self {
+        Self {
+            key_id: format!("{actor_url}#main-key"),
+            inbox_url: format!("{actor_url}/inbox"),
+            actor_url: actor_url.to_string(),
+        }
     }
 
     /// Peer whose key verifies but whose actor document cannot be resolved (no inbox known).
