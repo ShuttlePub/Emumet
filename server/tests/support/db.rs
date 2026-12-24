@@ -158,3 +158,46 @@ fn validate_database_url(url: &str) {
         "E2E database host must be one of {allowed_hosts:?}, got: {host}"
     );
 }
+
+/// The numeric id of a Profile (the `profile:<id>` target of the key operation entrances).
+pub async fn profile_numeric_id(profile_nanoid: &str) -> i64 {
+    let pool = connect("profile id lookup").await;
+    let id: i64 = sqlx::query_scalar("SELECT id FROM profiles WHERE nanoid = $1")
+        .bind(profile_nanoid)
+        .fetch_one(&pool)
+        .await
+        .expect("the Profile must exist");
+    pool.close().await;
+    id
+}
+
+/// The latest delivery job of the Profile for an activity type and an inbox: its state and the
+/// `keyId` of the key that signed it when its send was permitted (E1-R G9). `None` when there is
+/// no such job.
+pub async fn latest_delivery_job_key(
+    profile_nanoid: &str,
+    activity_type: &str,
+    target_inbox: &str,
+) -> Option<(String, Option<String>)> {
+    let pool = connect("delivery job key lookup").await;
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        r#"
+        SELECT j.state, k.key_id_uri
+        FROM profile_delivery_jobs j
+        LEFT JOIN profile_signing_keys k ON k.id::text = j.signing_key_id
+        WHERE j.sender_profile_id = (SELECT id FROM profiles WHERE nanoid = $1)
+          AND j.activity_type = $2
+          AND j.target_inbox = $3
+        ORDER BY j.id DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(profile_nanoid)
+    .bind(activity_type)
+    .bind(target_inbox)
+    .fetch_optional(&pool)
+    .await
+    .expect("failed to query the key of a delivery job");
+    pool.close().await;
+    row
+}

@@ -11,6 +11,9 @@ use crate::handler::AppModule;
 use application::key_ops::reencrypt::{
     preview_reencrypt, start_reencrypt, ReencryptRefusal, ReencryptStart, StartReencrypt, Zeroizing,
 };
+use application::key_ops::rotation::bulk::{
+    preview_bulk, start_bulk, BulkPreview, BulkRequest, BulkStartRequest,
+};
 use application::key_ops::rotation::{
     preview_rotation, rotation_result, rotation_status, start_rotation, RotationConfig,
     RotationRequest, RotationTarget, StartOutcome, StartRequest,
@@ -79,6 +82,8 @@ impl TestModeRouter for Router<crate::handler::AppModule> {
             .route("/__test__/keys/status", get(keys_status))
             .route("/__test__/keys/result/{operation_id}", get(keys_result))
             .route("/__test__/keys/sign", post(keys_sign))
+            .route("/__test__/keys/bulk/preview", post(keys_bulk_preview))
+            .route("/__test__/keys/bulk/start", post(keys_bulk_start))
             .route(
                 "/__test__/keys/reencrypt/preview",
                 post(keys_reencrypt_preview),
@@ -255,7 +260,11 @@ async fn keys_start(
         expected_digest: body.expected_digest,
     };
     let outcome = start_rotation(&app, &request).await.map_err(internal)?;
-    Ok(Json(match outcome {
+    Ok(Json(start_outcome_json(outcome)))
+}
+
+fn start_outcome_json(outcome: StartOutcome) -> serde_json::Value {
+    match outcome {
         StartOutcome::Started { operation_id } => {
             serde_json::json!({ "outcome": "started", "operation_id": operation_id })
         }
@@ -279,7 +288,57 @@ async fn keys_start(
             "retry_after": info.retry_after,
             "takeover_waiting": info.takeover_waiting,
         }),
-    }))
+    }
+}
+
+#[derive(Deserialize)]
+struct KeysBulkRequest {
+    mode: String,
+    #[serde(default)]
+    expected_digest: String,
+    #[serde(default)]
+    reason: String,
+}
+
+fn bulk_request(mode: &str, reason: &str) -> Result<BulkRequest, ErrorStatus> {
+    Ok(BulkRequest {
+        mode: parse_mode(mode)?,
+        initiator: Initiator::Test,
+        reason: reason.to_string(),
+    })
+}
+
+/// I-6: what the confirmation of a bulk rotation shows (every Profile key and the instance key)
+/// and the digest the start must carry.
+async fn keys_bulk_preview(
+    State(app): State<AppModule>,
+    headers: HeaderMap,
+    Json(body): Json<KeysBulkRequest>,
+) -> Result<Json<BulkPreview>, ErrorStatus> {
+    verify_token(&headers)?;
+    let request = bulk_request(&body.mode, "test")?;
+    preview_bulk(&app, &request, &RotationConfig::default())
+        .await
+        .map(Json)
+        .map_err(internal)
+}
+
+/// I-6: starts the bulk rotation that `preview` described (`initiator` is always `test`). Progress
+/// and the result come from the `status` and `result` entrances of I-3.
+async fn keys_bulk_start(
+    State(app): State<AppModule>,
+    headers: HeaderMap,
+    Json(body): Json<KeysBulkRequest>,
+) -> Result<Json<serde_json::Value>, ErrorStatus> {
+    verify_token(&headers)?;
+    let request = BulkStartRequest {
+        request: bulk_request(&body.mode, &body.reason)?,
+        expected_digest: body.expected_digest,
+    };
+    let outcome = start_bulk(&app, &request, &RotationConfig::default())
+        .await
+        .map_err(internal)?;
+    Ok(Json(start_outcome_json(outcome)))
 }
 
 async fn keys_status(
@@ -353,7 +412,7 @@ async fn keys_sign(
             let signer: Arc<dyn kernel::interfaces::crypto::PreparedSigner> = Arc::from(
                 app.prepared_signer_factory()
                     .prepare(selection.material.pem(), selection.algorithm)
-                    .map_err(|error| internal(error))?,
+                    .map_err(internal)?,
             );
             selection.material.attach_prepared(signer).clone()
         }

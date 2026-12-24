@@ -615,3 +615,108 @@ async fn mp2_a_runner_that_was_killed_is_replaced_and_the_restarted_process_does
     assert_eq!(rows_under(&db, 2).await, total);
     drop(q);
 }
+
+impl Process {
+    async fn bulk_preview(&self, mode: &str) -> Value {
+        self.call(
+            reqwest::Method::POST,
+            "/__test__/keys/bulk/preview",
+            Some(json!({ "mode": mode })),
+        )
+        .await
+    }
+
+    async fn bulk_start(&self, mode: &str, digest: &Value) -> Value {
+        self.call(
+            reqwest::Method::POST,
+            "/__test__/keys/bulk/start",
+            Some(json!({ "mode": mode, "expected_digest": digest, "reason": "i-6" })),
+        )
+        .await
+    }
+}
+
+/// I-6 (E1-V 3): the entrance of the bulk rotation is closed without the token, shows the
+/// confirmation of every Profile key and the instance key, refuses a stale digest and runs the
+/// rotation that the digest described. Progress and the result are the entrances of I-3.
+#[tokio::test]
+async fn i6_the_bulk_entrance_needs_the_token_and_runs_the_previewed_rotation() {
+    let db = IsolatedDatabase::create().await;
+    let profiles = [
+        seed_profile(&db, "i6_first").await,
+        seed_profile(&db, "i6_second").await,
+        seed_profile(&db, "i6_third").await,
+    ];
+    let refused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let ory = format!("http://{}", refused.local_addr().unwrap());
+    drop(refused);
+    let process = Process::start(&db, 31, &ory).await;
+
+    for path in ["/__test__/keys/bulk/preview", "/__test__/keys/bulk/start"] {
+        let without = client()
+            .post(format!("{}{path}", process.base))
+            .json(&json!({ "mode": "immediate" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            without.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "{path}"
+        );
+        let wrong = client()
+            .post(format!("{}{path}", process.base))
+            .header("x-emumet-test-token", "not-the-token")
+            .json(&json!({ "mode": "immediate" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), reqwest::StatusCode::UNAUTHORIZED, "{path}");
+    }
+    let bad_mode = client()
+        .post(format!("{}/__test__/keys/bulk/preview", process.base))
+        .header("x-emumet-test-token", TOKEN)
+        .json(&json!({ "mode": "sometime" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_mode.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let mut before = Vec::new();
+    for profile in profiles {
+        before.push(active_key_uri(&db, profile).await);
+    }
+    let preview = process.bulk_preview("immediate").await;
+    assert_eq!(preview["profiles"], 3, "{preview}");
+    assert_eq!(preview["instance"], 1, "{preview}");
+    assert_eq!(preview["skipped_marked"], 0, "{preview}");
+    assert_eq!(preview["batches"], 1, "{preview}");
+    assert_eq!(preview["mode"], "immediate", "{preview}");
+    assert_eq!(preview["max_wait_minutes"], 0, "{preview}");
+
+    let stale = process
+        .bulk_start("immediate", &json!("0".repeat(64)))
+        .await;
+    assert_eq!(stale["outcome"], "state_changed", "{stale}");
+    let wrong_mode = process.bulk_start("normal", &preview["digest"]).await;
+    assert_eq!(wrong_mode["outcome"], "state_changed", "{wrong_mode}");
+
+    let started = process.bulk_start("immediate", &preview["digest"]).await;
+    assert_eq!(started["outcome"], "started", "{started}");
+    let operation = started["operation_id"].as_i64().unwrap();
+    process
+        .wait_for(operation, "completed", |r| r["state"] == "completed")
+        .await;
+    for (profile, old) in profiles.iter().zip(&before) {
+        let now = active_key_uri(&db, *profile).await;
+        assert_ne!(&now, old, "the key of profile {profile} was not rotated");
+        let signed = process.sign(&format!("profile:{profile}")).await;
+        assert_eq!(signed["result"], "signed", "{signed}");
+        assert_eq!(signed["key_id"], json!(now));
+    }
+    let used = process.bulk_start("immediate", &preview["digest"]).await;
+    assert_eq!(
+        used["outcome"], "state_changed",
+        "a digest is used up by the rotation it described: {used}"
+    );
+}

@@ -214,3 +214,10 @@ application lib run key_ops::tests::recovery::a_mark_before_the_declaration_deci
 application lib run key_ops::tests::recovery::a_declaration_does_not_end_an_operation_that_has_nothing_to_do_with_rotation
 server test:key_ops_multiprocess run+test-mode mp2_the_re_encryption_is_not_done_while_a_live_process_cannot_see_the_new_password
 server test:key_ops_multiprocess run+test-mode mp2_a_runner_that_was_killed_is_replaced_and_the_restarted_process_does_not_write
+
+# S6: I-6, the test entrance of the bulk rotation (one server process on an isolated database)
+server test:key_ops_multiprocess run+test-mode i6_the_bulk_entrance_needs_the_token_and_runs_the_previewed_rotation
+server test:e2e_ap_key_rotation run helpers::a_public_key_is_the_same_in_spki_and_pkcs1_and_differs_from_another_key
+server test:e2e_ap_key_rotation run helpers::the_rows_of_a_peer_are_read_with_the_lines_of_the_key_restored
+server test:e2e_ap_key_rotation run helpers::only_a_well_formed_key_id_is_published
+server test:e2e_ap_key_rotation run helpers::the_evidence_of_a_failure_names_the_stage_and_an_enumerated_reason_only

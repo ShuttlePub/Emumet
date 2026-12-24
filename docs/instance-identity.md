@@ -21,16 +21,18 @@ migration `20261122000100_instance_identity.sql` (追加のみ。既存テーブ
 | `instance_identity` | deployment に 1 行 (`singleton` が主キーかつ `CHECK (singleton)`)。作成時の `public_origin` を保持 |
 | `instance_signing_keys` | 鍵。`id` (opaque)・`algorithm`・`encrypted_private_key` (JSONB)・`public_key_pem`・`key_id_uri` (UNIQUE)・`revision`・`retired_at`・`revoked_at` |
 
-- **署名に使う状態と公開する状態は別です。** 鍵は次のどれかです。
+- **署名に使う状態と公開する状態は別です。** 鍵は次のどれかです (上から判定し、先に当たったものとする。migration `20261224000001_key_lifecycle_state.sql`)。
 
   | 状態 | 条件 | 署名 | 公開 |
   |---|---|---|---|
-  | active | `retired_at` も `revoked_at` も NULL | する | する |
-  | retired | `retired_at` あり、`revoked_at` NULL | しない | する (過去の署名を検証できるように) |
   | revoked | `revoked_at` あり | しない | しない |
+  | retired | `retired_at` あり | しない | する (過去の署名を検証できるように) |
+  | active | `activated_at` あり | する | する |
+  | published | `published_at` あり | しない | する (事前公開。配列に入る) |
+  | prepared | どれもない | しない | しない |
 
-- **active 鍵は 1 本**: `retired_at IS NULL AND revoked_at IS NULL` の部分 UNIQUE index `instance_signing_keys_one_active`。retired・revoked の鍵の数に制限はありません。active から retired / revoked へ動かす操作は K2 で、K1 にはありません。
-- identity と鍵の素材・識別子は不変です。`instance_identity` の UPDATE / DELETE / TRUNCATE と、`instance_signing_keys` の DELETE / TRUNCATE、および `retired_at`・`revoked_at`・`revision` 以外の列の UPDATE は trigger が拒否します。黙った再生成・差し替えを DB 側でも防ぎます。
+- **active 鍵は 1 本、未 active (prepared・published) の鍵も最大 1 本**: 部分 UNIQUE index。retired・revoked の鍵の数に制限はありません。active から retired / revoked へ動かすのはローテーション (E1。`docs/key-operations-runbook.md` の 9 章) だけで、通常は事前公開 (既定 15 分) の後に切り替え、旧鍵は retired、約 1 日 (24 時間) 後に revoked にして暗号文を消します (`erased_at`)。即時の切替は旧鍵を revoked にして消します。
+- identity と鍵の素材・識別子は不変です。`instance_identity` の UPDATE / DELETE / TRUNCATE と、`instance_signing_keys` の DELETE / TRUNCATE、および状態の列・`pw_version`・`revision`・`undecryptable_*` 以外の列の UPDATE は trigger が拒否します (暗号文は、新しい master key 版への再暗号化と、消去 (NULL) だけを許します)。黙った再生成・差し替えを DB 側でも防ぎます。
 - 秘密鍵は Profile 鍵と同じ RSA-3072 生成 (aws-lc-rs)・Argon2 + AES-GCM による暗号化を再利用し、同じ master key password (`/run/secrets/master-key-password`、開発では `./master-key-password`) で保護します。保存先は別テーブルです。
 - 旧バイナリはこの migration を知らないため、適用後は起動に失敗します。戻す場合は forward fix とし、テーブルを DROP しません (使い捨て DB の複製で確認してください)。
 
@@ -55,22 +57,23 @@ master key password (`current`) が読めず、master key 版もまだ登録さ�
 
 起動時の unlock で、秘密鍵を復号して**一度だけ parse** し、parse 済みの署名ハンドル (`PreparedSigner`) を `UnlockedInstanceSigningKey` に持たせてプロセス内の `InstanceKeyCache` に保持します。PEM そのものは保持しません。署名は `UnlockedInstanceSigningKey::sign` で行い、署名ごとの KDF も PEM の再 parse も走りません。Profile 鍵の署名経路 (`Signer`、署名ごとに parse) は変更していません。
 
-- cache key は key id + `revision`。上限 2 本、TTL 15 分。
-- miss は single-flight (並行する呼び出しは 1 回の KDF の結果を共有)。要求ごとの KDF は走りません。
+- cache は Profile 鍵と共通の (key id, `revision`) の cache です (TTL 15 分、容量に上限)。署名のたびに、DB の確定状態 (active か、ロック中でないか、復号不能の印が無いか、縮退中でないか) を cache より先に判定します。優先は DB の確定状態 > cache > ファイルです。
+- miss は single-flight (並行する呼び出しは 1 回の KDF の結果を共有)。復号は署名用の復号枠 (2) で行い、要求ごとの KDF は走りません。
 - TTL 経過後は DB から再 unlock します。そのとき復号に失敗すれば**エラー**で、古い cache を使い続けません。
+- 復号は、鍵が暗号化された master key 版が見えるときだけ行います。見えなければ `VersionUnavailable` で DB は変えません。指紋で確かめた版で暗号文が認証に失敗したときだけ `aead` の印を付け、`Undecryptable` にします (`docs/key-operations-runbook.md` の 6 章)。
 - parse 済みの鍵は drop 時にゼロ化され (復号した PEM は parse 直後に drop)、`Debug` は `[REDACTED]`。ログ・DTO・ディスクには出しません。
-- TTL は、DB 上で失効した鍵が cache に残る時間の上限にすぎず、**緊急失効の保証ではありません**。通知・操作・失効時の cache 無効化は K2 の範囲です。`revision` が、その無効化のための境界です。
+- TTL は、cache の鍵が DB 上の失効の後も残る時間の上限です。保証は「失効の commit の後に始まる判定が、その鍵を返さない」までで、判定の後に完了する署名・送信は保証外です。
 
 delivery worker (S1) は `UnlockInstanceSigningKeyUseCase` から鍵を得て署名します。
 
-## 5. K1 の範囲外 (K2)
+## 5. 鍵のライフサイクル (E1) と範囲外
 
-次の操作は追加していません (repository にも、HTTP にも、運営者向けサブコマンドにもありません)。
+鍵の rotate (通常: 事前公開 → 切替、即時)、旧鍵の公開猶予 (retired の鍵を配列に残す)、一括ローテーション、復号できない鍵の作り直し、master key password の再設定・紛失の宣言は E1 の機能です。操作の手順は `docs/key-operations-runbook.md` を参照してください。公開文書 (`/ap/instance`) の `publicKey` は配列で、active・published・retired の鍵を出します (prepared・revoked は出しません)。
 
-- 鍵の rotate / revoke、旧鍵の公開猶予、緊急失効
+次は E1 にもありません。
+
+- 管理画面・HTTP の入口 (E2)、緊急用の CLI (E7a)、通知の送信 (E2)
 - identity の差し替え・origin の移行
-
-`instance_signing_keys.retired_at` / `revoked_at` / `revision`、公開文書が複数の鍵を扱えること、鍵ハンドル (key id + revision) の境界は、K2 がこれらを実装するための土台です。
 
 ## 6. 検証 (CI)
 

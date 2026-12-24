@@ -46,3 +46,91 @@ jobs:
           name: key-ops-db
           path: ${{ runner.temp }}/key-ops-db.json
           if-no-files-found: error
+
+  # K2-09 (E1-V 6.2): the key lifecycle against a real Mastodon and a real Iceshrimp. The script
+  # `e2e/run-ap-e2e.sh` starts the same infrastructure as the `e2e` job of e2e.yml, but with
+  # EMUMET_E2E_SUITE=key-rotation it runs only the two tests of e2e/key-rotation-required.txt. Their
+  # output, the script's own output and every temporary file stay in a private directory of the runner;
+  # what is published is the summary rebuilt from the validated results and the typed JSON that the
+  # tests write (stage numbers, keyIds of the form `{actor}#key-{opaque}`, enumerated reasons).
+  # IT-6 is this job run again by whoever merges after E1 and E3, with the authentication helper of
+  # that time (E1-V 6.3).
+  key-rotation-e2e:
+    name: Key rotation against Mastodon and Iceshrimp
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Self-test of the evidence summary (redaction and range checks)
+        run: bash e2e/key-evidence-summary.sh self-test
+      - name: Create master-key-password file
+        run: |
+          echo -n "ci-test-master-key-password" > master-key-password
+          chmod 600 master-key-password
+      - name: Run the key rotation tests (output stays private) and publish only the checked result
+        run: |
+          set -uo pipefail
+          private=$(mktemp -d "$RUNNER_TEMP/key-rotation.XXXXXX")
+          chmod 700 "$private"
+          mkdir -p "$private/raw" "$private/tmp" "$private/evidence" "$RUNNER_TEMP/public"
+          status=0
+          TMPDIR="$private/tmp" EMUMET_E2E_SUITE=key-rotation \
+            KEY_ROTATION_RAW_DIR="$private/raw" KEY_ROTATION_EVIDENCE_DIR="$private/evidence" \
+            bash e2e/run-ap-e2e.sh >"$private/run.out" 2>&1 || status=$?
+          echo "e2e script exit status: $status"
+          summary=0
+          bash e2e/key-evidence-summary.sh summarize "$private/raw" e2e/key-rotation-required.txt \
+            "$RUNNER_TEMP/public/key-rotation-e2e.json" || summary=$?
+          for peer in mastodon iceshrimp; do
+            evidence="$private/evidence/key-rotation-$peer.json"
+            if [ -f "$evidence" ] && jq -e '.version == 1 and ([.keys[]? | select(. != null)] | all(test("^https?://[A-Za-z0-9._:/-]+#key-[A-Za-z0-9_-]+$")))' "$evidence" >/dev/null; then
+              cp "$evidence" "$RUNNER_TEMP/public/"
+              jq -r '"\(.peer) image=\(.peer_image_tag) stages=\(.stages | length) failed_stage=\(.failed_stage) failed_reason=\(.failed_reason)"' "$evidence"
+            else
+              echo "$peer: no valid evidence document"
+              summary=1
+            fi
+          done
+          [ "$status" -eq 0 ] && [ "$summary" -eq 0 ]
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: key-rotation-e2e
+          path: ${{ runner.temp }}/public
+          if-no-files-found: error
+
+  # K2-13 (5b) (E1-V 6.6): what the instance key looks like on the wire, from the real relay delivery
+  # of the post-relay stack. The one test is run alone and privately (T1_PRIVATE_DIR); its raw output
+  # never reaches the log or an artifact. The same case is skipped by the post-relay job of e2e.yml.
+  key-relay-conformance:
+    name: Instance key conformance of the post-relay delivery (K2-13 5b)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Self-test of the evidence summary (redaction and range checks)
+        run: bash e2e/key-evidence-summary.sh self-test
+      - name: Run the conformance case privately and publish only the checked result
+        run: |
+          set -uo pipefail
+          private=$(mktemp -d "$RUNNER_TEMP/key-relay.XXXXXX")
+          chmod 700 "$private"
+          mkdir -p "$private/raw" "$private/t1" "$RUNNER_TEMP/public"
+          status=0
+          T1_PRIVATE_DIR="$private/t1" T1_FILTER=key_conformance::k2_13_5b_instance_key_conformance \
+            bash e2e/post-relay/run.sh >"$private/run.out" 2>&1 || status=$?
+          echo "post-relay script exit status: $status"
+          if [ -f "$private/t1/result.log" ]; then cp "$private/t1/result.log" "$private/raw/0.log"; else : >"$private/raw/0.log"; fi
+          echo "$status" >"$private/raw/0.exit"
+          bash e2e/key-evidence-summary.sh summarize "$private/raw" e2e/key-relay-required.txt \
+            "$RUNNER_TEMP/public/key-relay-conformance.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: key-relay-conformance
+          path: ${{ runner.temp }}/public
+          if-no-files-found: error

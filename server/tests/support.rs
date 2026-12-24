@@ -28,5 +28,8 @@ pub mod mastodon;
 #[path = "support/mastodon_setup.rs"]
 pub mod mastodon_setup;
 
+#[path = "support/key_rotation.rs"]
+pub mod key_rotation;
+
 #[path = "support/profile_signer.rs"]
 pub mod profile_signer;

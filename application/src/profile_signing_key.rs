@@ -151,7 +151,7 @@ pub trait CreateProfileSigningKeyUseCase:
     }
 }
 
-impl<T: ?Sized> CreateProfileSigningKeyUseCase for T where
+impl<T> CreateProfileSigningKeyUseCase for T where
     T: 'static
         + Sync
         + Send
