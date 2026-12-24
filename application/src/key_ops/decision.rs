@@ -57,6 +57,7 @@ pub const REASON_OPERATION_ENDED: &str = "operation_ended";
 pub const REASON_SUPERSEDED: &str = "superseded";
 
 /// The fixed Update's end condition (OC1), `None` while it may still be sent.
+#[allow(clippy::too_many_arguments)]
 fn fixed_update_end(
     mode: OperationMode,
     now: OffsetDateTime,

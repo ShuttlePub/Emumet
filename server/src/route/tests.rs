@@ -858,7 +858,8 @@ fn main_serves_only_the_root_router() {
 /// post-relay sender after both signing identities have been provisioned. B1 adds independent
 /// bounded JWKS warm-up, not an awaited startup dependency. E1 S2 adds the master key observer
 /// (O1 every 15 seconds), the deferred instance identity and the Profile key self-repair, all
-/// started before the projection and delivery workers (E1-P IN1).
+/// started before the projection and delivery workers (E1-P IN1). E1 S3 adds the rotation worker (the
+/// runner of key rotations and the sweeper of retired keys) right after the delivery worker.
 #[test]
 fn main_starts_the_expected_workers() {
     let main_rs = include_str!("../main.rs");
@@ -872,7 +873,7 @@ fn main_starts_the_expected_workers() {
         .collect();
     assert_eq!(
         spawns.len(),
-        10,
+        11,
         "unexpected worker start in main.rs: {spawns:?}"
     );
     for (index, expected) in [
@@ -885,6 +886,7 @@ fn main_starts_the_expected_workers() {
         "registration_guard::spawn_if_enabled",
         "registration_guard::spawn_monitor",
         "spawn_profile_delivery_worker(",
+        "worker::spawn_rotation_worker(",
         "post_relay_worker::spawn(",
     ]
     .iter()

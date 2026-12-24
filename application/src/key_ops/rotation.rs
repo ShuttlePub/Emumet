@@ -8,6 +8,7 @@
 
 pub mod runner;
 pub mod switch;
+pub mod worker;
 
 use super::signing::KeySigning;
 use super::write::write_ticket;
@@ -449,7 +450,7 @@ async fn busy_info<D: KeyRotating>(
         operation.state != OperationState::Completed
             && operation
                 .lease_expires_at
-                .map_or(true, |expires| expires <= now)
+                .is_none_or(|expires| expires <= now)
     });
     let switch_due = repository
         .batches(conn, holder)

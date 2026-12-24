@@ -6,7 +6,7 @@
 
 use super::degraded::{select, why};
 use super::support::{Env, TestModule};
-use crate::instance_identity::EnsureInstanceIdentityUseCase;
+use crate::instance_identity::{EnsureInstanceIdentityUseCase, UnlockInstanceSigningKeyUseCase};
 use crate::key_ops::rotation::{
     drive_operation, new_planned_opaque, preview_rotation, rotation_result, rotation_status,
     start_rotation, sweep_revocations, DriveOutcome, RotationConfig, RotationRequest,
@@ -383,12 +383,27 @@ async fn the_instance_key_is_published_first_and_a_pre_publication_is_the_only_w
     let DriveOutcome::Waiting(Some(_)) = outcome else {
         panic!("the new key is published for 15 minutes first: {outcome:?}")
     };
-    // Still signing with the old key; the new one is in the array already.
+    // Still signing with the old key; the new one is in the array already. The post-relay sender
+    // unlocks the key for every send, so it follows the database in the same way (T28).
     assert_eq!(select(&w.p, &owner).await.unwrap().key_id_uri, old);
+    assert_eq!(
+        w.p.unlock_instance_signing_key()
+            .await
+            .unwrap()
+            .key_id_uri(),
+        old
+    );
     shift_clock(&w.env, 16 * 60).await;
     assert_eq!(w.drive(op).await, DriveOutcome::Finished);
     let new = select(&w.p, &owner).await.unwrap().key_id_uri;
     assert_ne!(new, old);
+    assert_eq!(
+        w.p.unlock_instance_signing_key()
+            .await
+            .unwrap()
+            .key_id_uri(),
+        new
+    );
     let result = rotation_result(&w.p, op).await.unwrap().unwrap();
     assert_eq!(result.completion, Some("done"));
 }
@@ -582,4 +597,71 @@ async fn a_retired_key_is_revoked_once_its_publication_time_has_passed() {
     shift_clock(&w.env, 26 * 3600).await;
     assert_eq!(sweep_revocations(&w.p, 10).await.unwrap(), 1);
     assert_eq!(sweep_revocations(&w.p, 10).await.unwrap(), 0);
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn ra_a_new_key_prepared_under_an_older_write_version_is_rejected_and_redone() {
+    const B: &[u8] = b"password-b";
+    let env = Env::new().await;
+    let p = env.process_with(
+        Some(A),
+        Some(B),
+        super::support::FixedRawGenerator::slow(std::time::Duration::from_millis(400)),
+    );
+    p.start().await.unwrap();
+    assert_eq!(env.register_version(&p, B).await, 2);
+    p.observe().await;
+    let (profile, _) = env.seed_profile(&p).await;
+    sqlx::query("UPDATE profiles SET username = 'ra' WHERE id = $1")
+        .bind(*profile.as_ref())
+        .execute(&env.iso.pool)
+        .await
+        .unwrap();
+    assert_eq!(p.ensure_profile_signing_keys().await.unwrap().created, 1);
+    let w = World {
+        env,
+        p,
+        profile,
+        nanoid: String::new(),
+        config: RotationConfig::default(),
+    };
+    let op = w.start(w.profile_target(), OperationMode::Immediate).await;
+
+    // While the new key is being generated (outside any transaction, under version 1) the write
+    // version moves to 2: the store is refused by the gate and the whole save is redone under 2.
+    let moving = async {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        w.env.set_write_version(2).await;
+    };
+    let (mut outcome, ()) = tokio::join!(w.drive(op), moving);
+    // A change of the write version moves the generation: the process takes part again only after
+    // its next observation (O2), then the same operation goes on.
+    for _ in 0..3 {
+        if outcome == DriveOutcome::Finished {
+            break;
+        }
+        assert!(
+            matches!(
+                outcome,
+                DriveOutcome::NotEligible | DriveOutcome::Waiting(None)
+            ),
+            "{outcome:?}"
+        );
+        w.p.observe().await;
+        outcome = w.drive(op).await;
+    }
+    assert_eq!(outcome, DriveOutcome::Finished);
+    assert_eq!(
+        w.env
+            .count(&format!(
+                "SELECT count(*) FROM profile_signing_keys \
+                 WHERE profile_id = {} AND activated_at IS NOT NULL AND retired_at IS NULL \
+                   AND revoked_at IS NULL AND pw_version = 2",
+                w.profile.as_ref()
+            ))
+            .await,
+        1,
+        "the active key was saved under the new write version"
+    );
 }

@@ -153,6 +153,15 @@ async fn run_server(shutdown_deadline: &mut Option<std::time::Instant>) -> Resul
         profile_delivery_poll_interval_from_env(),
     );
 
+    // Runs the rotations whose lease this process can take and revokes retired keys that are due
+    // (E1-R EP1, TX5). Which process runs an operation is decided by the lease in the database.
+    let (key_rotation_shutdown, _key_rotation_handle) =
+        application::key_ops::rotation::worker::spawn_rotation_worker(
+            app.clone(),
+            format!("{}-{}", worker_id, uuid::Uuid::new_v4()),
+            application::key_ops::rotation::RotationConfig::default(),
+        );
+
     #[cfg(feature = "test-mode")]
     {
         let token = std::env::var("EMUMET_TEST_MODE_TOKEN");
@@ -207,6 +216,7 @@ async fn run_server(shutdown_deadline: &mut Option<std::time::Instant>) -> Resul
         shutdown.trigger();
     }
     profile_delivery_shutdown.trigger();
+    key_rotation_shutdown.trigger();
     let drained = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
         let http_drain = async {
             match serve_result {

@@ -9,8 +9,32 @@
 //! next operation start while the previous one still runs. No database transaction may be held
 //! while the closure runs (the caller's responsibility; the closure has no connection).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
+
+/// How many closures of a pool run at once, and the most that ever did (PL-e reads the peak).
+#[derive(Debug, Default)]
+struct Meter {
+    now: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+struct Running<'a>(&'a Meter);
+
+impl<'a> Running<'a> {
+    fn enter(meter: &'a Meter) -> Self {
+        let now = meter.now.fetch_add(1, Ordering::SeqCst) + 1;
+        meter.peak.fetch_max(now, Ordering::SeqCst);
+        Self(meter)
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.now.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// Capacity of the decrypt pool.
 pub const DECRYPT_SLOTS: usize = 2;
@@ -38,6 +62,8 @@ impl std::error::Error for PoolError {}
 pub struct KeyOpsPools {
     key: Arc<Semaphore>,
     decrypt: Arc<Semaphore>,
+    key_meter: Arc<Meter>,
+    decrypt_meter: Arc<Meter>,
     key_capacity: usize,
     capacity: Option<super::capacity::Capacity>,
 }
@@ -49,6 +75,8 @@ impl KeyOpsPools {
         Arc::new(Self {
             key: Arc::new(Semaphore::new(key_capacity)),
             decrypt: Arc::new(Semaphore::new(DECRYPT_SLOTS)),
+            key_meter: Arc::default(),
+            decrypt_meter: Arc::default(),
             key_capacity,
             capacity: None,
         })
@@ -107,6 +135,8 @@ impl KeyOpsPools {
         Arc::new(Self {
             key: Arc::new(Semaphore::new(key_capacity)),
             decrypt: Arc::new(Semaphore::new(DECRYPT_SLOTS)),
+            key_meter: Arc::default(),
+            decrypt_meter: Arc::default(),
             key_capacity,
             capacity: Some(capacity),
         })
@@ -125,13 +155,30 @@ impl KeyOpsPools {
         DECRYPT_SLOTS
     }
 
+    /// The most closures that ran at once in the key pool and in the decrypt pool since the last
+    /// [`Self::reset_peaks`] (PL-e).
+    pub fn peaks(&self) -> (usize, usize) {
+        (
+            self.key_meter.peak.load(Ordering::SeqCst),
+            self.decrypt_meter.peak.load(Ordering::SeqCst),
+        )
+    }
+
+    pub fn reset_peaks(&self) {
+        for meter in [&self.key_meter, &self.decrypt_meter] {
+            meter
+                .peak
+                .store(meter.now.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+    }
+
     /// Runs `work` on a blocking thread holding a key-pool permit.
     pub async fn run_key<T, F>(&self, work: F) -> Result<T, PoolError>
     where
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        run(&self.key, work).await
+        run(&self.key, &self.key_meter, work).await
     }
 
     /// Runs `work` on a blocking thread holding a decrypt-pool permit.
@@ -140,11 +187,11 @@ impl KeyOpsPools {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        run(&self.decrypt, work).await
+        run(&self.decrypt, &self.decrypt_meter, work).await
     }
 }
 
-async fn run<T, F>(pool: &Arc<Semaphore>, work: F) -> Result<T, PoolError>
+async fn run<T, F>(pool: &Arc<Semaphore>, meter: &Arc<Meter>, work: F) -> Result<T, PoolError>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
@@ -154,8 +201,10 @@ where
         .acquire_owned()
         .await
         .map_err(|_| PoolError::Closed)?;
+    let meter = meter.clone();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let _running = Running::enter(&meter);
         work()
     })
     .await

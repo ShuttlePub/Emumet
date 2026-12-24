@@ -1138,7 +1138,18 @@ impl KeyOpsRepository for PostgresKeyOpsRepository {
         job_id: i64,
     ) -> error_stack::Result<Option<DecisionJob>, KernelError> {
         let con: &mut PgConnection = executor;
-        let row: Option<(String, i32, Option<String>, Option<OffsetDateTime>, Option<i64>, Option<i64>, Option<String>, Option<i64>, Option<i64>)> =
+        type Row = (
+            String,
+            i32,
+            Option<String>,
+            Option<OffsetDateTime>,
+            Option<i64>,
+            Option<i64>,
+            Option<String>,
+            Option<i64>,
+            Option<i64>,
+        );
+        let row: Option<Row> =
             sqlx::query_as(
                 "SELECT state, attempt_count, lease_token, lease_expires_at, key_operation_id, key_unit_id, \
                    signing_key_id, signing_key_revision, owner_gen \

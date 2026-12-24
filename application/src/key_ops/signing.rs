@@ -46,7 +46,7 @@ pub enum SigningUnavailable {
     NoActiveKey,
     /// The process cannot see the master key password version any active key needs.
     Degraded,
-    /// The owner's keys are being rotated. Not produced before the owner state lock exists (S3).
+    /// The owner's keys are being rotated (the owner state row carries a lock).
     Locked,
     Undecryptable,
     /// This key's version is not visible to this process (or the process is not eligible to

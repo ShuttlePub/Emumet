@@ -18,7 +18,8 @@
 #   self-test                         the redaction and range checks above, on synthetic logs
 #
 # List file: lines `<package> <target> <mode> <name>`; target `lib`, `bin:<binary>` or `test:<binary>`; mode `run`
-# or `ignored` (the test is `#[ignore]` and is run with `--ignored`). `#` starts a comment.
+# or `ignored` (the test is `#[ignore]` and is run with `--ignored`); a `+test-mode` suffix builds the
+# package with its `test-mode` feature (the test starts the server binary). `#` starts a comment.
 set -euo pipefail
 
 NAME_RE='^[A-Za-z0-9_:]+$'
@@ -37,7 +38,8 @@ read_list() {
     [ -z "${rest:-}" ] || die "unexpected fields in the list"
     [[ $pkg =~ $PKG_RE ]] || die "bad package in the list"
     [[ $target == lib || $target =~ ^test:[A-Za-z0-9_]+$ || $target =~ ^bin:[A-Za-z0-9_]+$ ]] || die "bad target in the list"
-    [[ $mode == run || $mode == ignored ]] || die "bad mode in the list"
+    [[ $mode == run || $mode == ignored || $mode == run+test-mode || $mode == ignored+test-mode ]] \
+      || die "bad mode in the list"
     [[ $name =~ $NAME_RE ]] || die "bad test name in the list"
     PKGS+=("$pkg"); TARGETS+=("$target"); MODES+=("$mode"); NAMES+=("$name")
   done <"$1"
@@ -103,11 +105,17 @@ summarize() {
   [ "$ok" -eq "$total" ]
 }
 
+feature_key() {
+  if [[ $1 == *+test-mode ]]; then echo test-mode; else echo default; fi
+}
+
 target_flags() {
+  local features=""
+  [[ ${2:-} == *+test-mode ]] && features=" --features test-mode"
   case "$1" in
-    lib) echo "--lib" ;;
-    test:*) echo "--test ${1#test:}" ;;
-    bin:*) echo "--bin ${1#bin:}" ;;
+    lib) echo "--lib$features" ;;
+    test:*) echo "--test ${1#test:}$features" ;;
+    bin:*) echo "--bin ${1#bin:}$features" ;;
   esac
 }
 
@@ -124,9 +132,9 @@ run_all() {
   local i name flags exit_code listing
   declare -A LISTED=()
   for ((i = 0; i < ${#NAMES[@]}; i++)); do
-    local group="${PKGS[$i]} ${TARGETS[$i]}"
+    local group="${PKGS[$i]} ${TARGETS[$i]} $(feature_key "${MODES[$i]}")"
     if [ -z "${LISTED[$group]+x}" ]; then
-      flags=$(target_flags "${TARGETS[$i]}")
+      flags=$(target_flags "${TARGETS[$i]}" "${MODES[$i]}")
       listing="$private/list-$(printf '%s' "$group" | tr -c 'A-Za-z0-9' '_').txt"
       # shellcheck disable=SC2086
       cargo test --locked -p "${PKGS[$i]}" $flags -- --list >"$listing" 2>/dev/null || true
@@ -135,16 +143,16 @@ run_all() {
   done
   for ((i = 0; i < ${#NAMES[@]}; i++)); do
     name=${NAMES[$i]}
-    listing=${LISTED["${PKGS[$i]} ${TARGETS[$i]}"]}
+    listing=${LISTED["${PKGS[$i]} ${TARGETS[$i]} $(feature_key "${MODES[$i]}")"]}
     # The name must be in the target's list (a test that was renamed away is `missing`, not skipped).
     if ! grep -Fxq "$name: test" "$listing"; then
       : >"$private/raw/$i.log"
       echo 1 >"$private/raw/$i.exit"
       continue
     fi
-    flags=$(target_flags "${TARGETS[$i]}")
+    flags=$(target_flags "${TARGETS[$i]}" "${MODES[$i]}")
     local extra=""
-    [ "${MODES[$i]}" = ignored ] && extra="--ignored"
+    [[ ${MODES[$i]} == ignored* ]] && extra="--ignored"
     set +e
     # shellcheck disable=SC2086
     cargo test --locked -p "${PKGS[$i]}" $flags -- $extra --exact "$name" --test-threads=1 \

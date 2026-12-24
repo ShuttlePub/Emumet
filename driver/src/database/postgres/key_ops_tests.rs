@@ -256,10 +256,10 @@ async fn a_key_walks_prepared_published_active_retired_erased_and_the_cache_toke
         1
     );
     assert!(
-        repo.erase_key(&mut conn, &KeyRef::Profile(new.id().clone()), now)
+        !repo
+            .erase_key(&mut conn, &KeyRef::Profile(new.id().clone()), now)
             .await
-            .unwrap()
-            == false,
+            .unwrap(),
         "an active key is never erased"
     );
 }

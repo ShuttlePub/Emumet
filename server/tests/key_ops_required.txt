@@ -117,3 +117,42 @@ server bin:server run cutover::tests::account_and_organization_profile_creation_
 server bin:server run cutover::tests::migrated_profiles_are_actors_with_a_verifiable_key_and_deliver_a_signed_follow
 server bin:server run cutover::tests::dormant::older_precheck_can_be_added_to_an_already_cut_over_database_without_resetting_it
 server bin:server run route::activitypub::profile_actor::tests::actor_document_is_served_only_for_profiles_with_username_and_key
+
+# S3: the decision of a send (G1 to G9, OC1 to OC3), the Profile actor document (AD1, AD2), the repository
+# (one primary operation, reservations, key states, the write-back CAS: Ra, P5R), the 401 policy (RT1)
+application lib run key_ops::tests::decision::a_current_key_and_a_held_lease_are_permitted_and_the_signing_key_is_recorded_g9
+application lib run key_ops::tests::decision::a_lost_lease_writes_nothing_and_sends_nothing_g1
+application lib run key_ops::tests::decision::a_normal_job_signed_with_a_key_that_is_not_active_any_more_is_signed_again_g8
+application lib run key_ops::tests::decision::degraded_restricted_locked_and_unavailable_keys_give_the_job_back_without_counting_g3_to_g6
+application lib run key_ops::tests::decision::a_signing_result_that_counts_is_left_to_the_attempt_record_g7
+application lib run key_ops::tests::decision::the_update_of_the_locking_rotation_is_sent_while_the_owner_is_locked_and_ends_at_its_deadline_g2
+application lib run key_ops::tests::decision::a_marked_old_key_a_moved_generation_and_a_newer_key_end_a_fixed_update_g2
+application lib run key_ops::tests::decision::a_job_whose_sender_row_is_deleted_is_decided_as_deleted_once
+application lib run key_ops::tests::actor::the_document_follows_the_key_states_and_the_lock
+driver lib run database::postgres::key_ops_tests::one_unfinished_primary_operation_and_any_number_of_emergencies
+driver lib run database::postgres::key_ops_tests::a_target_has_one_unreleased_reservation_and_is_free_after_release
+driver lib run database::postgres::key_ops_tests::a_key_walks_prepared_published_active_retired_erased_and_the_cache_token_moves
+driver lib run database::postgres::key_ops_tests::the_write_back_cas_is_classified_after_a_concurrent_change
+kernel lib run entity::profile_graph::delivery_policy::unauthorized_tests::a_401_is_retried_the_configured_number_of_times_and_then_fails
+kernel lib run entity::profile_graph::delivery_policy::unauthorized_tests::the_total_attempt_limit_still_ends_a_401_that_is_within_its_own_count
+kernel lib run entity::profile_graph::delivery_policy::unauthorized_tests::other_client_errors_and_the_retryable_statuses_are_decided_as_before
+
+# S3: the single and emergency rotation of a Profile key and the instance key (ST1 to ST3, EN1, SW1 to SW3, UP1, FS1,
+# MK1, CM1, CT1, NO1, NO2, TX5, the lease), PL-e (every path in its pool, also when callers are cancelled)
+application lib run key_ops::tests::rotation::a_normal_rotation_locks_publishes_the_new_key_waits_and_switches
+application lib run key_ops::tests::rotation::an_update_that_is_still_open_at_the_deadline_is_cut_off
+application lib run key_ops::tests::rotation::an_immediate_rotation_switches_at_once_and_fixes_the_update_to_the_new_key
+application lib run key_ops::tests::rotation::the_instance_key_is_published_first_and_a_pre_publication_is_the_only_wait
+application lib run key_ops::tests::rotation::an_immediate_instance_rotation_has_no_wait
+application lib run key_ops::tests::rotation::a_start_whose_confirmation_is_stale_or_busy_is_refused
+application lib run key_ops::tests::rotation::an_emergency_rotation_needs_a_process_that_can_write
+application lib run key_ops::tests::rotation::a_key_marked_before_the_lock_is_skipped_and_the_new_key_is_discarded
+application lib run key_ops::tests::rotation::a_runner_that_lost_its_lease_is_shut_out_and_the_new_runner_continues
+application lib run key_ops::tests::rotation::a_process_that_cannot_see_the_version_does_not_run_the_operation
+application lib run key_ops::tests::rotation::a_retired_key_is_revoked_once_its_publication_time_has_passed
+application lib run key_ops::tests::rotation::ra_a_new_key_prepared_under_an_older_write_version_is_rejected_and_redone
+application lib run key_ops::tests::pools::each_path_runs_in_its_own_pool
+application lib run key_ops::tests::pools::together_and_cancelled_they_never_exceed_the_two_pools
+
+# MP-1: two server processes on one isolated database (I-3, test-mode build)
+server test:key_ops_multiprocess run+test-mode mp1_a_warm_process_follows_another_process_rotation_lock_and_mark
