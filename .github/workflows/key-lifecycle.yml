@@ -1,8 +1,4 @@
-          mkdir -p "$private/raw" "$private/t1" "$private/evidence" "$RUNNER_TEMP/public"
-          status=0
-          KEY_CONFORMANCE_EVIDENCE_DIR="$private/evidence" T1_PRIVATE_DIR="$private/t1" \
-            T1_FILTER=key_conformance::k2_13_5b_instance_key_conformance \
-            bash e2e/post-relay/run.sh >"$private/run.out" 2>&1 || status=$?name: Key lifecycle
+name: Key lifecycle
 
 # E1 (K2): the tests the key lifecycle depends on, run one by one against PostgreSQL 16. The raw
 # output of a run stays in a private directory of the runner and is never printed or uploaded; what

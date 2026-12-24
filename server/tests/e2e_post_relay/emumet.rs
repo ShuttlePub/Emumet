@@ -264,7 +264,17 @@ impl Emumet {
         let (status, body) = self
             .api("POST", "/api/v1/accounts", jwt, Some(json!({"name": format!("T1 {username}"), "is_bot": false, "profile_username": username})))
             .await;
-        assert_eq!(status, 201, "account creation: {body}");
+        // The warnings of the authentication middleware say why a request was refused (no token, key
+        // or claim is in them), so a 401 is explained without the whole server log.
+        let refused = self
+            .logs()
+            .lines()
+            .filter(|line| line.contains("auth_middleware") || line.contains("JWKS"))
+            .rev()
+            .take(6)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(status, 201, "account creation: {body}\n{refused}");
         (
             body["id"].as_str().unwrap().into(),
             body["profile_id"].as_str().unwrap().into(),
