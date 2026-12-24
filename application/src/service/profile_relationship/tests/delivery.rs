@@ -15,7 +15,7 @@ use kernel::interfaces::repository::{
 use kernel::prelude::entity::{
     DeliveryActivityType, DeliveryClaimPolicy, DeliveryFailureReason, DeliveryResultClass,
     GraphActivityId, GraphInboxUrl, NewProfileDeliveryJob, ProfileDeliveryJobState,
-    ProfileDeliveryPolicy,
+    ProfileDeliveryPolicy, ProfileId,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -556,6 +556,17 @@ async fn stall_key_reads(env: &Env) -> sqlx::Transaction<'static, sqlx::Postgres
     tx
 }
 
+/// Waits until the first job of the Profile has been claimed `attempts` times (a claim counts an attempt).
+async fn wait_for_attempt(env: &Env, profile: &ProfileId, attempts: i32) {
+    for _ in 0..600 {
+        if env.jobs_of(profile).await[0].attempt_count >= attempts {
+            return;
+        }
+        tokio::time::sleep(StdDuration::from_millis(50)).await;
+    }
+    panic!("the job was not claimed {attempts} time(s) within 30 seconds");
+}
+
 #[test_with::env(DATABASE_URL)]
 #[tokio::test]
 async fn a_worker_that_lost_its_lease_while_signing_does_not_send() {
@@ -566,14 +577,18 @@ async fn a_worker_that_lost_its_lease_while_signing_does_not_send() {
 
     // worker-a は job を取得した後、鍵の取得で止まる。その間に lease が切れ、worker-b が回収する
     // (worker-b も鍵の取得で止まる)。鍵の取得が再開すると、worker-a は lease を失っているので送信しない。
+    // The order is fixed by the claims themselves, not by sleeps (a slow runner delayed the claims and
+    // let worker-a take the job again after it lost the lease): worker-b starts when worker-a holds
+    // the job (attempt 1), the key reads are released when worker-b holds it (attempt 2).
     let worker_a = env.cycle("worker-a");
     let worker_b = async {
-        tokio::time::sleep(StdDuration::from_millis(400)).await;
+        wait_for_attempt(&env, &setup.alice.profile_id, 1).await;
         env.advance_clock(Duration::seconds(121));
         env.cycle("worker-b").await
     };
     let release = async {
-        tokio::time::sleep(StdDuration::from_millis(1200)).await;
+        wait_for_attempt(&env, &setup.alice.profile_id, 2).await;
+        tokio::time::sleep(StdDuration::from_millis(300)).await;
         key_lock.commit().await.unwrap();
     };
     let (a, b, ()) = tokio::join!(worker_a, worker_b, release);

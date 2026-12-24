@@ -37,46 +37,51 @@ fn parameters(header: &str) -> HashMap<String, String> {
     out
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs the T1 stack: bash e2e/post-relay/run.sh"]
-async fn k2_13_5b_instance_key_conformance() {
-    let w = World::setup().await;
-    let a = w.linked("k2135b", 0).await;
+/// The name of the first check that failed (a fixed word of this file, nothing from the request).
+type Check = Result<(), &'static str>;
+
+fn ensure(condition: bool, name: &'static str) -> Check {
+    if condition {
+        Ok(())
+    } else {
+        Err(name)
+    }
+}
+
+/// The checks of the contract. A failure carries only the fixed name of the check, so that the
+/// job can publish where it failed without publishing anything of the request or the document.
+async fn conformance(w: &World, a: &Linked) -> Check {
     let activity = w.peer.note("instance key conformance");
     let response = w.peer.deliver_json(&w.server, &a.profile, &activity).await;
-    assert_eq!(response.status(), 202);
+    ensure(response.status() == 202, "delivery_accepted")?;
     let accepted = w.receiver.wait_accepted(1, Duration::from_secs(60)).await;
     let request = &accepted[0];
 
-    let header = request
-        .headers
-        .get("signature")
-        .expect("the relay request carries a Signature header");
+    let header = request.headers.get("signature").ok_or("signature_header")?;
     let signature = parameters(header);
-    let key_id = signature.get("keyId").expect("keyId").clone();
+    let key_id = signature.get("keyId").ok_or("key_id_parameter")?.clone();
     let instance_actor = format!("{PUBLIC}/ap/instance");
 
     // The keyId: `{origin}/ap/instance#key-{opaque}`.
     let opaque = key_id
         .strip_prefix(&format!("{instance_actor}#key-"))
-        .unwrap_or_else(|| panic!("keyId is not {{origin}}/ap/instance#key-{{opaque}}: {key_id}"));
-    assert!(
+        .ok_or("key_id_form")?;
+    ensure(
         !opaque.is_empty()
             && opaque
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
-        "the opaque part of the keyId is a URL-safe token: {opaque}"
-    );
+        "key_id_opaque",
+    )?;
     // The algorithm and the covered headers.
-    assert_eq!(
-        signature.get("algorithm").map(String::as_str),
-        Some("rsa-sha256")
-    );
-    assert_eq!(
-        signature.get("headers").map(String::as_str),
-        Some("(request-target) host date digest"),
-        "the signature covers exactly these headers, in this order"
-    );
+    ensure(
+        signature.get("algorithm").map(String::as_str) == Some("rsa-sha256"),
+        "algorithm",
+    )?;
+    ensure(
+        signature.get("headers").map(String::as_str) == Some("(request-target) host date digest"),
+        "covered_headers",
+    )?;
 
     // The real instance actor document: `publicKey` is an array and the keyId selects an
     // RSA-3072 key whose owner is the instance actor.
@@ -84,33 +89,31 @@ async fn k2_13_5b_instance_key_conformance() {
         .no_proxy()
         .timeout(Duration::from_secs(10))
         .build()
-        .unwrap()
+        .map_err(|_| "document_client")?
         .get(w.server.url("/ap/instance"))
         .header("accept", "application/activity+json")
         .send()
         .await
-        .unwrap()
+        .map_err(|_| "document_fetch")?
         .json()
         .await
-        .unwrap();
-    assert_eq!(document["id"], instance_actor.as_str());
-    let keys = document["publicKey"]
-        .as_array()
-        .expect("`publicKey` of the instance actor is an array");
-    assert!(!keys.is_empty());
+        .map_err(|_| "document_json")?;
+    ensure(document["id"] == instance_actor.as_str(), "document_id")?;
+    let keys = document["publicKey"].as_array().ok_or("public_key_array")?;
+    ensure(!keys.is_empty(), "public_key_not_empty")?;
     let mut ids: Vec<&str> = keys.iter().filter_map(|k| k["id"].as_str()).collect();
-    assert_eq!(ids.len(), keys.len(), "every key has an id");
+    ensure(ids.len() == keys.len(), "every_key_has_an_id")?;
     ids.sort_unstable();
     ids.dedup();
-    assert_eq!(ids.len(), keys.len(), "the key ids are distinct");
+    ensure(ids.len() == keys.len(), "key_ids_distinct")?;
     let key = keys
         .iter()
         .find(|k| k["id"] == key_id.as_str())
-        .expect("the keyId of the signature selects a key of the document");
-    assert_eq!(key["owner"], instance_actor.as_str());
-    let pem = key["publicKeyPem"].as_str().expect("publicKeyPem");
-    let public = rsa::RsaPublicKey::from_public_key_pem(pem).expect("an SPKI public key");
-    assert_eq!(public.n().bits(), 3072, "the instance key is RSA-3072");
+        .ok_or("key_selected_by_key_id")?;
+    ensure(key["owner"] == instance_actor.as_str(), "key_owner")?;
+    let pem = key["publicKeyPem"].as_str().ok_or("public_key_pem")?;
+    let public = rsa::RsaPublicKey::from_public_key_pem(pem).map_err(|_| "spki_public_key")?;
+    ensure(public.n().bits() == 3072, "rsa_3072")?;
 
     // The signature verifies with that key over the signing string of the request itself.
     let digest = format!(
@@ -120,22 +123,47 @@ async fn k2_13_5b_instance_key_conformance() {
             Sha256::digest(&request.outer_body)
         )
     );
-    assert_eq!(request.headers.get("digest"), Some(&digest));
+    ensure(
+        request.headers.get("digest") == Some(&digest),
+        "digest_header",
+    )?;
     let signing_string = format!(
         "(request-target): post {TARGET}\nhost: {}\ndate: {}\ndigest: {}",
-        request.headers.get("host").expect("host"),
-        request.headers.get("date").expect("date"),
+        request.headers.get("host").ok_or("host_header")?,
+        request.headers.get("date").ok_or("date_header")?,
         digest,
     );
     let raw = base64::Engine::decode(
         &base64::engine::general_purpose::STANDARD,
-        signature.get("signature").expect("signature"),
+        signature.get("signature").ok_or("signature_parameter")?,
     )
-    .expect("a base64 signature");
+    .map_err(|_| "signature_base64")?;
     VerifyingKey::<Sha256>::new(public)
         .verify(
             signing_string.as_bytes(),
-            &Signature::try_from(raw.as_slice()).expect("a signature of the key size"),
+            &Signature::try_from(raw.as_slice()).map_err(|_| "signature_size")?,
         )
-        .expect("the instance key verifies the signature of the relay request");
+        .map_err(|_| "signature_verifies")?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the T1 stack: bash e2e/post-relay/run.sh"]
+async fn k2_13_5b_instance_key_conformance() {
+    let w = World::setup().await;
+    let a = w.linked("k2135b", 0).await;
+    let outcome = conformance(&w, &a).await;
+    // The job publishes this document (fixed words only) next to the checked test result.
+    if let Ok(dir) = std::env::var("KEY_CONFORMANCE_EVIDENCE_DIR") {
+        let document = serde_json::json!({
+            "version": 1,
+            "ok": outcome.is_ok(),
+            "failed_check": outcome.err(),
+        });
+        let _ = std::fs::write(
+            std::path::Path::new(&dir).join("key-conformance.json"),
+            serde_json::to_string_pretty(&document).unwrap(),
+        );
+    }
+    assert!(outcome.is_ok(), "the instance key conformance check failed");
 }

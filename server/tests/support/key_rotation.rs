@@ -49,6 +49,7 @@ pub enum Reason {
     RequestFailed,
     NotObserved,
     KeyMismatch,
+    JobKeyMismatch,
     Timeout,
     Unexpected,
 }
@@ -827,9 +828,21 @@ async fn job_signed_with(
     inbox_url: &str,
     expected: &str,
 ) -> bool {
-    match db::latest_delivery_job_key(profile_nanoid, activity_type, inbox_url).await {
-        Some((state, Some(key_id))) => state == "delivered" && key_id == expected,
-        _ => false,
+    // The peer may answer (an Accept, the second follower seen) a moment before the worker has stored
+    // the job as delivered, so the job is read again for a while before it counts as not signed.
+    let started = Instant::now();
+    loop {
+        if let Some((state, Some(key_id))) =
+            db::latest_delivery_job_key(profile_nanoid, activity_type, inbox_url).await
+        {
+            if state == "delivered" && key_id == expected {
+                return true;
+            }
+        }
+        if started.elapsed() > Duration::from_secs(30) {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 
@@ -904,12 +917,12 @@ pub async fn run(kind: PeerKind, progress: Arc<Progress>) -> Result<(), Failure>
     expect(
         job_signed_with(&profile, "Accept", user1.inbox_url(), &k0).await,
         2,
-        Reason::KeyMismatch,
+        Reason::JobKeyMismatch,
     )?;
     expect(
         job_signed_with(&profile, "Follow", user1.inbox_url(), &k0).await,
         2,
-        Reason::KeyMismatch,
+        Reason::JobKeyMismatch,
     )?;
     progress.done(2, Some(&k0), Some(&sent));
 
@@ -970,7 +983,7 @@ pub async fn run(kind: PeerKind, progress: Arc<Progress>) -> Result<(), Failure>
     expect(
         job_signed_with(&profile, "Follow", user2.inbox_url(), &k1).await,
         4,
-        Reason::KeyMismatch,
+        Reason::JobKeyMismatch,
     )?;
     progress.done(4, Some(&k1), Some(&sent));
 

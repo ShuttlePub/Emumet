@@ -1,4 +1,8 @@
-name: Key lifecycle
+          mkdir -p "$private/raw" "$private/t1" "$private/evidence" "$RUNNER_TEMP/public"
+          status=0
+          KEY_CONFORMANCE_EVIDENCE_DIR="$private/evidence" T1_PRIVATE_DIR="$private/t1" \
+            T1_FILTER=key_conformance::k2_13_5b_instance_key_conformance \
+            bash e2e/post-relay/run.sh >"$private/run.out" 2>&1 || status=$?name: Key lifecycle
 
 # E1 (K2): the tests the key lifecycle depends on, run one by one against PostgreSQL 16. The raw
 # output of a run stays in a private directory of the runner and is never printed or uploaded; what
@@ -119,15 +123,26 @@ jobs:
           set -uo pipefail
           private=$(mktemp -d "$RUNNER_TEMP/key-relay.XXXXXX")
           chmod 700 "$private"
-          mkdir -p "$private/raw" "$private/t1" "$RUNNER_TEMP/public"
+          mkdir -p "$private/raw" "$private/t1" "$private/evidence" "$RUNNER_TEMP/public"
           status=0
-          T1_PRIVATE_DIR="$private/t1" T1_FILTER=key_conformance::k2_13_5b_instance_key_conformance \
+          KEY_CONFORMANCE_EVIDENCE_DIR="$private/evidence" T1_PRIVATE_DIR="$private/t1" \
+            T1_FILTER=key_conformance::k2_13_5b_instance_key_conformance \
             bash e2e/post-relay/run.sh >"$private/run.out" 2>&1 || status=$?
           echo "post-relay script exit status: $status"
           if [ -f "$private/t1/result.log" ]; then cp "$private/t1/result.log" "$private/raw/0.log"; else : >"$private/raw/0.log"; fi
           echo "$status" >"$private/raw/0.exit"
+          summary=0
           bash e2e/key-evidence-summary.sh summarize "$private/raw" e2e/key-relay-required.txt \
-            "$RUNNER_TEMP/public/key-relay-conformance.json"
+            "$RUNNER_TEMP/public/key-relay-conformance.json" || summary=$?
+          # Only fixed words of the test code (the name of the first check that failed) are published.
+          evidence="$private/evidence/key-conformance.json"
+          if [ -f "$evidence" ] && jq -e '.version == 1 and (.ok | type == "boolean") and (.failed_check == null or (.failed_check | test("^[a-z0-9_]+$")))' "$evidence" >/dev/null; then
+            cp "$evidence" "$RUNNER_TEMP/public/"
+            jq -r '"key conformance: ok=\(.ok) failed_check=\(.failed_check)"' "$evidence"
+          else
+            echo "key conformance: no valid evidence document"
+          fi
+          [ "$summary" -eq 0 ]
       - uses: actions/upload-artifact@v4
         if: always()
         with:
