@@ -4,11 +4,12 @@
   "traits": {
     "email": "testuser@example.com"
   },
-  "credentials": {
-    "password": {
-      "config": {
-        "password": "testuser"
-      }
+  "verifiable_addresses": [
+    {
+      "value": "testuser@example.com",
+      "verified": true,
+      "via": "email",
+      "status": "completed"
     }
-  }
+  ]
 }

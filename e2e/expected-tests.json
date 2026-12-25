@@ -1,0 +1,186 @@
+{
+  "registration-enforcement": {
+    "package": "server",
+    "target": {
+      "bin": "server"
+    },
+    "features": [],
+    "prefix": "registration_guard::kratos_e2e::",
+    "timeout_secs": 1200,
+    "ids": [
+      "registration_guard::kratos_e2e::real_kratos_code_flow_limits",
+      "registration_guard::kratos_e2e::real_kratos_courier_redelivery",
+      "registration_guard::kratos_e2e::real_kratos_d15_q01_through_q11",
+      "registration_guard::kratos_e2e::real_kratos_q08_smtp_failure"
+    ]
+  },
+  "post-relay": {
+    "package": "server",
+    "target": {
+      "test": "e2e_post_relay"
+    },
+    "features": [
+      "test-mode"
+    ],
+    "prefix": "",
+    "timeout_secs": 1200,
+    "ids": [
+      "alarms::alarms_lock_wait_connection_pressure_and_projector_failure",
+      "alarms::alarms_missing_stale_low_capacity_quota_saturation_and_reservation_mismatch",
+      "alarms::alarms_purge_delay_deadline_near_backlog_and_repeated_401",
+      "alarms::alarms_sustained_quota_rejection_and_quarantine_full_fire_and_clear",
+      "alarms::alarms_sustained_refusals_per_reason_fire_from_the_telemetry_log_and_clear",
+      "capacity::capacity_monitor_clock_diagnostic",
+      "capacity::capacity_supply_every_30s_fails_closed_after_90s_and_applies_thresholds_with_hysteresis",
+      "case01_real_auth_profile_link_signed_inbox_to_relay",
+      "delivery::case10_401_and_503_retry_400_403_409_permanent_redirect_rejected",
+      "delivery::case11_receiver_accepts_then_disconnects_same_receipt_and_envelope_are_resent",
+      "delivery::case12_stop_after_persistence_restart_and_lease_recovery",
+      "intake::case02_raw_bytes_unknown_fields_non_ascii_and_whitespace_survive",
+      "intake::case03_to_string_actor_object_no_id_ld_json_and_array_object_are_forwarded",
+      "intake::case04_duplicate_keys_type_arrays_and_oversized_original_headers",
+      "intake::case05_follow_block_excluded_known_and_unknown_undo_accept_reject",
+      "intake::case06_early_undo_defense_and_independent_profiles",
+      "intake::case07_failure_after_receipt_persistence_rolls_back_and_retry_is_not_lost",
+      "intake::case08_one_activity_is_delivered_independently_to_multiple_profiles",
+      "intake::case09_unlinked_profile_leaves_only_a_body_free_hourly_bucket",
+      "leak::case30_no_body_secret_or_actor_identifier_in_logs_audit_cli_or_counters",
+      "lifecycle::case16_relink_never_leaks_old_jobs_or_quarantine_to_the_new_home",
+      "lifecycle::case17_transfer_keeps_the_link_and_only_the_new_owner_can_operate_it",
+      "lifecycle::case18_suspend_ban_hold_without_extending_and_deactivation_revokes_even_if_the_profile_row_stays",
+      "lifecycle::case19_deactivate_and_reactivate_in_one_batch_and_old_event_replay_keep_a_new_link",
+      "link_consent::case40_fault_injection_at_the_commit_and_accept_stops_with_the_real_hydra",
+      "link_consent::case41_reconsent_replaces_the_grant_only_and_siblings_keep_refreshing",
+      "link_consent::case42_an_organization_reconsent_by_another_admin_keeps_the_previous_granters_other_link",
+      "link_consent::case43_with_the_private_setting_off_only_an_activity_addressed_to_public_is_relayed",
+      "link_consent::case44_the_management_api_revokes_at_the_real_hydra_only_after_the_last_unlink_of_the_pair",
+      "link_consent::case45_a_pair_linked_again_after_its_revocation_refreshes",
+      "link_consent::case46_a_consent_for_the_pair_waits_for_the_revocation_in_flight_and_its_grant_survives",
+      "link_consent::case47_a_consent_completed_between_the_unlink_commit_and_the_revocation_check_keeps_the_pair",
+      "link_consent::case48_the_private_setting_off_cancels_and_stops_real_deliveries_with_and_without_the_collection",
+      "link_consent::case49_a_consent_continued_by_another_account_keeps_the_original_request",
+      "operator::case24_profile_bulk_redeliver_and_discard_via_cli_with_competing_workers",
+      "operator::case28_redelivery_near_the_retention_limit_has_a_fresh_signature_keeps_expiry_and_bytes",
+      "ory_outage::case20_ory_stopped_or_unresponsive_relay_keeps_working_and_protected_apis_fail_closed",
+      "races::case13_p0_p1_p2_p4_x_three_revokers_x_auto_and_operator",
+      "races::case14_stalled_http_does_not_delay_unlink_deactivation_or_projector",
+      "races::case15_worker_past_its_absolute_send_deadline_does_not_send",
+      "receiver_p1::case26_27_receiver_p1_procedure_rejects_every_defect_and_needs_no_link_table",
+      "release_image::case29_release_image_operator_commands_run_beside_a_live_worker",
+      "retention::case21_two_processes_share_quota_rate_limit_and_reservations",
+      "retention::case22_success_and_cancel_leave_no_job_attempt_or_terminal_rows",
+      "retention::case23_72_hour_and_30_day_boundaries_with_injected_time",
+      "retention::case25_full_quarantine_rejects_new_admission_but_keeps_accepted_bodies",
+      "supplier::capacity_supplier_keeps_a_fixed_period_deducting_work_time_and_records_overruns"
+    ],
+    "elsewhere": [
+      "key_conformance::k2_13_5b_instance_key_conformance"
+    ]
+  },
+  "post-relay-conformance": {
+    "package": "server",
+    "target": {
+      "test": "e2e_post_relay"
+    },
+    "features": [
+      "test-mode"
+    ],
+    "prefix": "",
+    "timeout_secs": 1200,
+    "ids": [
+      "key_conformance::k2_13_5b_instance_key_conformance"
+    ]
+  },
+  "ap-basic": {
+    "package": "server",
+    "target": {
+      "test": "e2e_basic_flow"
+    },
+    "features": [],
+    "prefix": "",
+    "timeout_secs": 900,
+    "ids": [
+      "account_creation_requires_a_profile_username",
+      "login_create_and_update_integrated_account",
+      "media_upload_flows_to_actor_icon_end_to_end",
+      "support::ap_peer::tests::ap_peer_captures_inbox_activity",
+      "support::ap_peer::tests::ap_peer_serves_actor_document",
+      "support::ap_peer::tests::ap_peer_serves_webfinger"
+    ]
+  },
+  "ap-mock": {
+    "package": "server",
+    "target": {
+      "test": "e2e_ap_mock"
+    },
+    "features": [],
+    "prefix": "",
+    "timeout_secs": 900,
+    "ids": [
+      "actor_document_publishes_the_profile_key",
+      "follow_by_acct_resolves_the_peer_over_webfinger",
+      "inbound_activitypub_block_is_acknowledged_and_changes_nothing",
+      "inbound_follow_creates_a_follower_and_delivers_a_verifiable_accept",
+      "inbox_refuses_to_fetch_keys_from_internal_hosts_directly_or_by_redirect",
+      "inbox_rejects_unsigned_requests",
+      "individual_block_detaches_relations_and_announces_an_activitypub_block",
+      "mute_is_idempotent_per_target_and_changes_no_relation",
+      "outbound_follow_delivers_a_follow_signed_with_the_profile_key",
+      "retired_account_federation_surface_answers_gone",
+      "support::ap_peer::tests::ap_peer_captures_inbox_activity",
+      "support::ap_peer::tests::ap_peer_serves_actor_document",
+      "support::ap_peer::tests::ap_peer_serves_webfinger",
+      "unfollow_delivers_undo_and_a_failing_peer_does_not_undo_the_unfollow",
+      "usernames_with_dot_underscore_and_hyphen_are_actors",
+      "webfinger_resolves_the_profile_actor_by_username"
+    ]
+  },
+  "ap-iceshrimp": {
+    "package": "server",
+    "target": {
+      "test": "e2e_ap_iceshrimp"
+    },
+    "features": [],
+    "prefix": "",
+    "timeout_secs": 1800,
+    "ids": [
+      "iceshrimp_full_federation_scenario",
+      "support::ap_peer::tests::ap_peer_captures_inbox_activity",
+      "support::ap_peer::tests::ap_peer_serves_actor_document",
+      "support::ap_peer::tests::ap_peer_serves_webfinger"
+    ]
+  },
+  "ap-mastodon": {
+    "package": "server",
+    "target": {
+      "test": "e2e_ap_mastodon"
+    },
+    "features": [],
+    "prefix": "",
+    "timeout_secs": 1800,
+    "ids": [
+      "mastodon_full_federation_scenario",
+      "support::ap_peer::tests::ap_peer_captures_inbox_activity",
+      "support::ap_peer::tests::ap_peer_serves_actor_document",
+      "support::ap_peer::tests::ap_peer_serves_webfinger"
+    ]
+  },
+  "ap-key-rotation": {
+    "package": "server",
+    "target": {
+      "test": "e2e_ap_key_rotation"
+    },
+    "features": [],
+    "prefix": "",
+    "timeout_secs": 1800,
+    "ids": [
+      "key_rotation_iceshrimp",
+      "key_rotation_mastodon"
+    ],
+    "elsewhere": [
+      "support::ap_peer::tests::ap_peer_captures_inbox_activity",
+      "support::ap_peer::tests::ap_peer_serves_actor_document",
+      "support::ap_peer::tests::ap_peer_serves_webfinger"
+    ]
+  }
+}
