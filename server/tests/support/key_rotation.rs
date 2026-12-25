@@ -127,6 +127,10 @@ pub struct Evidence {
     peer_image_tag: &'static str,
     keys: Keys,
     operations: Operations,
+    /// Mastodon only: the test made the stored actor of the Profile look a day old before the
+    /// immediate and the bulk rotation, so that the peer fetches the actor again (see
+    /// `mark_peer_actor_stale`). Always false for Iceshrimp.
+    peer_actor_marked_stale: bool,
     bulk_units_switched: Option<usize>,
     stages: Vec<StageRecord>,
     peer_rows: Vec<PeerRow>,
@@ -157,6 +161,7 @@ impl Progress {
                 stages: Vec::new(),
                 peer_rows: Vec::new(),
                 delete_observation: None,
+                peer_actor_marked_stale: false,
                 failed_stage: None,
                 failed_reason: None,
             }),
@@ -386,6 +391,27 @@ async fn peer_psql(target: &[&str; 3], sql: &str) -> Result<String, Reason> {
         return Err(Reason::RequestFailed);
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Mastodon fetches the actor of a sender again when a signature does not verify only if what it
+/// holds is more than a day old (`possibly_stale?`). A key that the peer has never seen (the Update of
+/// an immediate or a bulk rotation is signed with the new key) is therefore learned after a day at the
+/// earliest. The test does not wait a day: it makes the stored actor look two days old (the one
+/// statement in which a peer database is written) and records that it did.
+async fn mark_peer_actor_stale(progress: &Progress, actor_url: &str) -> Result<(), Reason> {
+    let actor = sql_literal(actor_url);
+    let updated = peer_psql(
+        &MASTODON_DB,
+        &format!(
+            "update accounts set last_webfingered_at = now() - interval '2 days' where uri = '{actor}'"
+        ),
+    )
+    .await?;
+    if updated != "UPDATE 1" {
+        return Err(Reason::NotObserved);
+    }
+    progress.evidence.lock().unwrap().peer_actor_marked_stale = true;
+    Ok(())
 }
 
 /// A URL that is safe to put between the single quotes of a SQL literal.
@@ -989,6 +1015,11 @@ pub async fn run(kind: PeerKind, progress: Arc<Progress>) -> Result<(), Failure>
 
     // ── 5: an immediate rotation (K2).
     progress.enter(5);
+    if kind == PeerKind::Mastodon {
+        mark_peer_actor_stale(&progress, &p.actor_url)
+            .await
+            .map_err(at(5))?;
+    }
     let immediate = rotate_profile(&profile, "immediate").await.map_err(at(5))?;
     progress.evidence.lock().unwrap().operations.immediate = Some(immediate);
     let result = wait_completed(immediate, Duration::from_secs(5 * 60))
@@ -1062,6 +1093,14 @@ pub async fn run(kind: PeerKind, progress: Arc<Progress>) -> Result<(), Failure>
         7,
         Reason::Unexpected,
     )?;
+    if kind == PeerKind::Mastodon {
+        mark_peer_actor_stale(&progress, &p.actor_url)
+            .await
+            .map_err(at(7))?;
+        mark_peer_actor_stale(&progress, &p2.actor_url)
+            .await
+            .map_err(at(7))?;
+    }
     let (bulk, preview) = bulk_rotate("immediate").await.map_err(at(7))?;
     progress.evidence.lock().unwrap().operations.bulk = Some(bulk);
     expect(

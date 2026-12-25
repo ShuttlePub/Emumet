@@ -580,11 +580,19 @@ async fn a_worker_that_lost_its_lease_while_signing_does_not_send() {
     // The order is fixed by the claims themselves, not by sleeps (a slow runner delayed the claims and
     // let worker-a take the job again after it lost the lease): worker-b starts when worker-a holds
     // the job (attempt 1), the key reads are released when worker-b holds it (attempt 2).
-    let worker_a = env.cycle("worker-a");
+    //
+    // Each worker takes one job per cycle. The worker clock here runs ahead of the database clock, so a
+    // worker that has lost its lease and went on to claim again could take the job from worker-b while
+    // it sends (the lease a permitted send runs under is judged on the database clock).
+    let one_job = ProfileDeliveryPolicy {
+        batch_size: 1,
+        ..ProfileDeliveryPolicy::default()
+    };
+    let worker_a = env.cycle_with("worker-a", &one_job);
     let worker_b = async {
         wait_for_attempt(&env, &setup.alice.profile_id, 1).await;
         env.advance_clock(Duration::seconds(121));
-        env.cycle("worker-b").await
+        env.cycle_with("worker-b", &one_job).await
     };
     let release = async {
         wait_for_attempt(&env, &setup.alice.profile_id, 2).await;
@@ -593,8 +601,13 @@ async fn a_worker_that_lost_its_lease_while_signing_does_not_send() {
     };
     let (a, b, ()) = tokio::join!(worker_a, worker_b, release);
 
-    assert_eq!((a.lease_lost, a.delivered), (1, 0), "{a:?}");
-    assert_eq!(b.delivered, 1, "{b:?}");
+    let received = env.inbox_requests().await.len();
+    let picture = format!(
+        "a={a:?} b={b:?} received={received} attempts={:?}",
+        attempts(&env, &setup).await
+    );
+    assert_eq!((a.lease_lost, a.delivered), (1, 0), "{picture}");
+    assert_eq!(b.delivered, 1, "{picture}");
     assert_eq!(
         env.inbox_requests().await.len(),
         1,

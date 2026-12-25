@@ -150,9 +150,27 @@ async fn conformance(w: &World, a: &Linked) -> Check {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs the T1 stack: bash e2e/post-relay/run.sh"]
 async fn k2_13_5b_instance_key_conformance() {
-    let w = World::setup().await;
-    let a = w.linked("k2135b", 0).await;
-    let outcome = conformance(&w, &a).await;
+    // A panic of the stack (setup, linking, a helper that asserts) is reported by the stage it
+    // happened in: the job log of this test is private, so a fixed word is all that is published.
+    let stage = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let body = {
+        let stage = stage.clone();
+        tokio::spawn(async move {
+            let w = World::setup().await;
+            stage.store(1, std::sync::atomic::Ordering::SeqCst);
+            let a = w.linked("k2135b", 0).await;
+            stage.store(2, std::sync::atomic::Ordering::SeqCst);
+            conformance(&w, &a).await
+        })
+    };
+    let outcome = match body.await {
+        Ok(outcome) => outcome,
+        Err(_) => Err(match stage.load(std::sync::atomic::Ordering::SeqCst) {
+            0 => "panic_in_stack_setup",
+            1 => "panic_in_linking",
+            _ => "panic_in_delivery_or_checks",
+        }),
+    };
     // The job publishes this document (fixed words only) next to the checked test result.
     if let Ok(dir) = std::env::var("KEY_CONFORMANCE_EVIDENCE_DIR") {
         let document = serde_json::json!({
