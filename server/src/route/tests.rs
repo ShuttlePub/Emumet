@@ -852,8 +852,8 @@ fn main_serves_only_the_root_router() {
 }
 
 /// The production entrypoint starts projection, Registration Gate webhook, provider maintenance,
-/// independent enforcement probing and (since the P4 cutover) the Profile delivery worker. Whoever
-/// adds another worker has to update this list deliberately. S1 adds the separately stoppable
+/// independent enforcement probing, the auth mail sender (E4) and (since the P4 cutover) the Profile
+/// delivery worker. Whoever adds another worker has to update this list deliberately. S1 adds the separately stoppable
 /// post-relay sender after both signing identities have been provisioned. B1 adds independent
 /// bounded JWKS warm-up, not an awaited startup dependency.
 #[test]
@@ -869,7 +869,7 @@ fn main_starts_the_expected_workers() {
         .collect();
     assert_eq!(
         spawns.len(),
-        7,
+        8,
         "unexpected worker start in main.rs: {spawns:?}"
     );
     for (index, expected) in [
@@ -878,6 +878,7 @@ fn main_starts_the_expected_workers() {
         "webhook_worker::spawn(",
         "registration_guard::spawn_if_enabled",
         "registration_guard::spawn_monitor",
+        "auth_mail::spawn(",
         "spawn_profile_delivery_worker(",
         "post_relay_worker::spawn(",
     ]

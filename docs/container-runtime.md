@@ -114,6 +114,9 @@ image has none, so provide them in the container environment.
 | `REGISTRATION_PROTECTION_SUCCESS_TTL_SECS`, `REGISTRATION_PROTECTION_PROBE_MAX_AGE_SECS`, `REGISTRATION_PROOF_REUSE_WINDOW_SECS`, `REGISTRATION_EMAIL_MAX_PER_SOURCE_HOUR` | built-in policy | Positive integers only; anything else is ignored. |
 | `REGISTRATION_ENFORCEMENT_ENABLED` | `false` | Registration hook listener (preparation only). Needs a hook secret (`REGISTRATION_HOOK_SECRET` or `_FILE`). Also `REGISTRATION_HOOK_LISTEN` (default `127.0.0.1:8081`: unreachable from outside the container unless changed), `REGISTRATION_HOOK_ALLOWED_PEERS` (`127.0.0.1,::1`), `REGISTRATION_PROTECTION_POLL_SECS` (`30`). |
 | `REGISTRATION_ENFORCEMENT_PROBE_TARGETS`, `REGISTRATION_ENFORCEMENT_PROBE_PERIOD_SECS` | Kratos URLs above, `30` | Kratos enforcement probe. |
+| `AUTH_MAIL_COURIER_SECRET` / `_FILE`, `AUTH_MAIL_PERMIT_SECRET` / `_FILE` | unset (listener not started) | Authentication mail internal listener (courier receiver and permit endpoint). Both secrets are needed; see `docs/auth-mail.md`. |
+| `AUTH_MAIL_COURIER_LISTEN`, `AUTH_MAIL_COURIER_ALLOWED_PEERS`, `AUTH_MAIL_PERMIT_ALLOWED_PEERS` | `127.0.0.1:8082`, `127.0.0.1,::1`, `127.0.0.1,::1` | Listener address and the peers allowed on each endpoint. |
+| `AUTH_MAIL_SITE_HOST` | unset (mails are not sent) | `host[:port]` of the screen where the code is typed; shown in the mail's warning line. Required for sending. |
 
 ### Read by the code but unused by the server
 
