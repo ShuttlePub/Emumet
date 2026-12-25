@@ -1,0 +1,68 @@
+name: Auth mail
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  auth-mail-db:
+    name: Auth mail (E4) with PostgreSQL
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:16@sha256:1a6ab3f5345eb6dbe04a1349529caabdb0ab09293a09590fad07b2246bfa4b54
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: auth_mail_test
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-timeout 2s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run the auth mail tests against a real database
+        env:
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/auth_mail_test
+        run: |
+          set -o pipefail
+          cargo test -p kernel auth_mail 2>&1 | tee auth-mail-kernel.log
+          cargo test -p driver auth_mail 2>&1 | tee auth-mail-driver.log
+          cargo test -p application auth_mail 2>&1 | tee auth-mail-application.log
+          cargo test -p server auth_mail 2>&1 | tee auth-mail-server.log
+          cargo test -p server main_starts_the_expected_workers 2>&1 | tee auth-mail-workers.log
+          cargo test -p driver registration_protection 2>&1 | tee auth-mail-regression-driver.log
+          cargo test -p application registration_protection::tests 2>&1 | tee auth-mail-regression-application.log
+      - name: Check that every required test really ran
+        run: |
+          # Required: at least one test ran, none failed, and no test binary that ran tests ignored
+          # (skipped) any. Binaries without matching tests (doc-tests, other integration tests) are fine.
+          # `! grep` does not trip `set -e`, so a forbidden line is rejected with an explicit `if`.
+          for log in auth-mail-kernel.log auth-mail-driver.log auth-mail-application.log auth-mail-server.log auth-mail-workers.log; do
+            grep -E 'test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;' "$log"
+            if grep -E 'test result: .* [1-9][0-9]* ignored;' "$log"; then exit 1; fi
+            if grep -E 'test result: FAILED' "$log"; then exit 1; fi
+          done
+          # Regression: nothing may fail. The existing external live tests may stay ignored.
+          for log in auth-mail-regression-driver.log auth-mail-regression-application.log; do
+            grep -E 'test result: ok\. [1-9][0-9]* passed; 0 failed;' "$log"
+            if grep -E 'test result: FAILED' "$log"; then exit 1; fi
+          done
+      - name: Keep only the result lines
+        if: always()
+        run: |
+          for log in auth-mail-*.log; do
+            grep -E '^test result:' "$log" | sed "s|^|$log: |" >> auth-mail-results.txt || true
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: auth-mail-results
+          path: auth-mail-results.txt
+          if-no-files-found: ignore

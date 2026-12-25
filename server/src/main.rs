@@ -1,5 +1,6 @@
 mod api;
 mod auth;
+mod auth_mail;
 mod cutover;
 mod error;
 mod handler;
@@ -146,6 +147,7 @@ async fn run_server(shutdown_deadline: &mut Option<std::time::Instant>) -> Resul
     use application::service::registration_enforcement_probe::RegistrationEnforcementMonitorUseCase;
     app.refresh_registration_enforcement().await?;
     let enforcement_shutdown = registration_guard::spawn_monitor(Arc::new(app.clone()));
+    let auth_mail_shutdown = auth_mail::spawn(Arc::new(app.clone()));
 
     let (profile_delivery_shutdown, _profile_delivery_handle) = spawn_profile_delivery_worker(
         Arc::new(app.clone()),
@@ -218,6 +220,7 @@ async fn run_server(shutdown_deadline: &mut Option<std::time::Instant>) -> Resul
     jwks_warmup.abort();
     projection_shutdown.trigger();
     enforcement_shutdown.trigger();
+    auth_mail_shutdown.trigger();
     if let Some(shutdown) = registration_shutdown {
         shutdown.trigger();
     }

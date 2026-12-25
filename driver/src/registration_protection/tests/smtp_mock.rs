@@ -27,6 +27,10 @@ pub struct SmtpScript {
     pub close_on: Option<String>,
     /// true なら DATA の本文を受け取った後に応答しない。
     pub silent_data_end: bool,
+    /// true なら DATA の本文を受け取った後に、応答せずに接続を切る。
+    pub close_after_body: bool,
+    /// DATA コマンドへの応答 (既定は `354 ...`)。`3` で始まらなければ本文を受け取らずにその応答を返す。
+    pub data_command_reply: Option<String>,
 }
 
 impl Default for SmtpScript {
@@ -43,6 +47,8 @@ impl Default for SmtpScript {
             silent_on: None,
             close_on: None,
             silent_data_end: false,
+            close_after_body: false,
+            data_command_reply: None,
         }
     }
 }
@@ -194,7 +200,16 @@ async fn handle(
             }
             format!("{}\r\n", script.rcpt_reply)
         } else if upper == "DATA" {
-            writer.write_all(b"354 end with <CRLF>.<CRLF>\r\n").await?;
+            let command_reply = script
+                .data_command_reply
+                .clone()
+                .unwrap_or_else(|| "354 end with <CRLF>.<CRLF>".to_string());
+            writer
+                .write_all(format!("{command_reply}\r\n").as_bytes())
+                .await?;
+            if !command_reply.starts_with('3') {
+                continue;
+            }
             let mut data = String::new();
             loop {
                 line.clear();
@@ -205,6 +220,9 @@ async fn handle(
                     break;
                 }
                 data.push_str(&line);
+            }
+            if script.close_after_body {
+                return Ok(());
             }
             if script.silent_data_end {
                 tokio::time::sleep(std::time::Duration::from_secs(60)).await;
