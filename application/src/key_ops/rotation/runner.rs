@@ -94,7 +94,8 @@ async fn acquire_lease<D: KeyRotating>(
                 {
                     return Ok(Err(DriveOutcome::NotEligible));
                 }
-                if !has_runnable_stage(&deps, conn, &operation).await? {
+                let stages = lane_stages(&deps, conn, &operation, false).await?;
+                if stages.hold_back() {
                     // E1-0 5.4: a process that can run no stage does not hold the operation. The
                     // lease it still owns is given up so that a process that can run it takes it.
                     if operation.lease_owner.as_deref() == Some(worker.as_str()) {
@@ -106,10 +107,16 @@ async fn acquire_lease<D: KeyRotating>(
                     return Ok(Err(DriveOutcome::Waiting(None)));
                 }
                 if operation.interrupt_reason.as_deref() == Some(VERSION_MISSING) {
-                    let now = repository.now(conn).await?;
-                    repository
-                        .set_interruption(conn, operation_id, None, &serde_json::json!([]), now)
-                        .await?;
+                    if stages.needs_write_version {
+                        // Another stage can go on, the preparation still cannot: only a live
+                        // process that sees W ends the interruption.
+                        note_version_missing(&deps, conn, &operation).await?;
+                    } else {
+                        let now = repository.now(conn).await?;
+                        repository
+                            .set_interruption(conn, operation_id, None, &serde_json::json!([]), now)
+                            .await?;
+                    }
                 }
                 match repository
                     .take_lease(conn, operation_id, &worker, &token, lease_duration)
@@ -129,29 +136,94 @@ async fn acquire_lease<D: KeyRotating>(
 
 const VERSION_MISSING: &str = "version_missing";
 
-/// Whether this process can run a stage of the operation now (E1-0 5.4). Preparing a key needs the
-/// write version W; every other stage (batch start, lock, switch, settle) needs no key material.
-/// An operation with nothing to prepare is runnable, so that it is still looked at and finished.
-async fn has_runnable_stage<D: KeyRotating>(
+/// What the lanes of an operation leave to this process (E1-0 5.4).
+#[derive(Debug, Clone, Copy, Default)]
+struct LaneStages {
+    /// A lane waits to prepare a key and this process cannot use the write version W.
+    needs_write_version: bool,
+    /// A lane has a stage that can go on now.
+    can_go_on: bool,
+}
+
+impl LaneStages {
+    /// A preparation this process cannot do is left, and nothing else goes on: it must not hold
+    /// the operation. Waiting for times only, with nothing to prepare, is not such a case.
+    fn hold_back(self) -> bool {
+        self.needs_write_version && !self.can_go_on
+    }
+}
+
+/// Classifies the next action of both lanes. `tried` says that both lanes have just been tried
+/// without progress, so a settlement that only trying can decide does not count as going on.
+async fn lane_stages<D: KeyRotating>(
     deps: &D,
     conn: &mut Conn<D>,
     operation: &Operation,
-) -> error_stack::Result<bool, KernelError> {
+    tried: bool,
+) -> error_stack::Result<LaneStages, KernelError> {
+    let mut stages = LaneStages::default();
     if can_write_in(deps, conn).await? {
-        return Ok(true);
+        stages.can_go_on = true;
+        return Ok(stages);
     }
-    let mut blocked = false;
+    let now = deps.key_ops_repository().now(conn).await?;
     for lane in [Lane::Profile, Lane::Instance] {
         let Some((batch, units)) = lane_batch_in(deps, conn, operation.id, lane).await? else {
             continue;
         };
-        match choose_action(operation, &batch, &units) {
-            Some(Action::Prepare(_)) => blocked = true,
-            Some(_) => return Ok(true),
-            None => {}
+        let Some(action) = choose_action(operation, &batch, &units) else {
+            continue;
+        };
+        match action.readiness(now) {
+            Readiness::Ready => stages.can_go_on = true,
+            Readiness::NeedsProbe => stages.can_go_on |= !tried,
+            Readiness::NeedsWriteVersion => stages.needs_write_version = true,
+            Readiness::NotDue => {}
         }
     }
-    Ok(!blocked)
+    Ok(stages)
+}
+
+/// The end of a drive in which no lane moved (E1-0 5.4): a runner that took the operation for a
+/// stage it could run, and is left with a preparation it cannot do next to stages that only wait,
+/// gives the lease up instead of renewing it on every drive.
+async fn release_if_held_back<D: KeyRotating>(
+    deps: &D,
+    lease: &Lease,
+) -> error_stack::Result<(), KernelError> {
+    let (lease, tx_deps) = (lease.clone(), deps.clone());
+    deps.transaction_manager()
+        .transaction(move |conn: &mut Conn<D>| {
+            let deps = tx_deps;
+            Box::pin(async move {
+                let repository = deps.key_ops_repository();
+                repository.lock_control(conn).await?;
+                let Some(operation) = repository
+                    .confirm_lease(conn, lease.operation_id, &lease.token, lease.epoch)
+                    .await?
+                else {
+                    return Ok(());
+                };
+                if !deps
+                    .master_key_repository()
+                    .is_eligible(conn, deps.key_runtime().boot_id())
+                    .await?
+                {
+                    return Ok(());
+                }
+                if lane_stages(&deps, conn, &operation, true)
+                    .await?
+                    .hold_back()
+                {
+                    repository
+                        .release_lease(conn, lease.operation_id, &lease.token)
+                        .await?;
+                    note_version_missing(&deps, conn, &operation).await?;
+                }
+                Ok(())
+            })
+        })
+        .await
 }
 
 /// E1-0 1.3 `version_missing`: no live process that took part in the current generation sees W, so
@@ -247,6 +319,30 @@ enum Action {
     Switch(SwitchKind, Vec<i64>, Option<OffsetDateTime>),
     /// J_u of the locked units and J of the batch (CT1, CT2).
     Settle(i64),
+}
+
+/// Whether a chosen action can be carried out now (E1-0 5.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Readiness {
+    /// It needs no key material and no time holds it back.
+    Ready,
+    /// P: it needs the write version W.
+    NeedsWriteVersion,
+    /// A switch whose time has not come. The switch itself decides again after (3) (TM1).
+    NotDue,
+    /// J_u and J: only trying tells whether a delivery is still open.
+    NeedsProbe,
+}
+
+impl Action {
+    fn readiness(&self, now: OffsetDateTime) -> Readiness {
+        match self {
+            Action::Prepare(_) => Readiness::NeedsWriteVersion,
+            Action::Switch(_, _, Some(due)) if now < *due => Readiness::NotDue,
+            Action::StartBatch(_) | Action::Switch(..) => Readiness::Ready,
+            Action::Settle(_) => Readiness::NeedsProbe,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -436,6 +532,7 @@ pub async fn drive_operation<D: KeyRotating>(
             }
         }
         if !progressed {
+            release_if_held_back(deps, &lease).await?;
             return Ok(DriveOutcome::Waiting(waiting.unwrap_or(None)));
         }
     }
@@ -1207,4 +1304,46 @@ pub async fn sweep_revocations<D: KeyRotating>(
         revoked += usize::from(done);
     }
     Ok(revoked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stage_is_ready_only_when_neither_time_nor_key_material_holds_it_back() {
+        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::DAY;
+        let switch = |kind, due| Action::Switch(kind, vec![1], due);
+        let cases = [
+            (Action::StartBatch(1), Readiness::Ready),
+            (Action::Prepare(Vec::new()), Readiness::NeedsWriteVersion),
+            (Action::Settle(1), Readiness::NeedsProbe),
+            (switch(SwitchKind::Lock, None), Readiness::Ready),
+            (
+                switch(SwitchKind::SwitchLocked, Some(now + time::Duration::SECOND)),
+                Readiness::NotDue,
+            ),
+            (
+                switch(
+                    SwitchKind::SwitchInstance,
+                    Some(now + time::Duration::SECOND),
+                ),
+                Readiness::NotDue,
+            ),
+            (
+                switch(SwitchKind::SwitchLocked, Some(now)),
+                Readiness::Ready,
+            ),
+            (
+                switch(
+                    SwitchKind::SwitchInstance,
+                    Some(now - time::Duration::SECOND),
+                ),
+                Readiness::Ready,
+            ),
+        ];
+        for (index, (action, expected)) in cases.into_iter().enumerate() {
+            assert_eq!(action.readiness(now), expected, "case {index}");
+        }
+    }
 }

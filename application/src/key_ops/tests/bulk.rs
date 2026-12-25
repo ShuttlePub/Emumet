@@ -1395,3 +1395,233 @@ async fn a_runner_that_took_over_a_bulk_rotation_goes_on_where_it_stopped() {
         1
     );
 }
+
+impl BulkWorld {
+    /// `(state, interrupt_reason, lease_owner)` of the operation.
+    async fn holding(&self, op: i64) -> (String, Option<String>, Option<String>) {
+        sqlx::query_as(
+            "SELECT state, interrupt_reason, lease_owner FROM key_operations WHERE id = $1",
+        )
+        .bind(op)
+        .fetch_one(&self.env.iso.pool)
+        .await
+        .unwrap()
+    }
+
+    /// `(lease_epoch, lease_token)` of the operation.
+    async fn lease(&self, op: i64) -> (i64, Option<String>) {
+        sqlx::query_as("SELECT lease_epoch, lease_token FROM key_operations WHERE id = $1")
+            .bind(op)
+            .fetch_one(&self.env.iso.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn execute(&self, sql: &str) {
+        sqlx::query(sql).execute(&self.env.iso.pool).await.unwrap();
+    }
+
+    /// Every save of a new instance key is refused as one made under a version that is no longer
+    /// W, so its preparation stays open while the Profile lane goes on.
+    async fn refuse_instance_keys(&self) {
+        self.execute(
+            "CREATE FUNCTION test_refuse_instance_key() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'refused by the test' USING ERRCODE = 'EKW01'; END $$",
+        )
+        .await;
+        self.execute(
+            "CREATE TRIGGER test_refuse_instance_key BEFORE INSERT ON instance_signing_keys \
+             FOR EACH ROW EXECUTE FUNCTION test_refuse_instance_key()",
+        )
+        .await;
+    }
+
+    async fn accept_instance_keys(&self) {
+        self.execute("DROP TRIGGER test_refuse_instance_key ON instance_signing_keys")
+            .await;
+    }
+}
+
+fn held(
+    state: &str,
+    reason: Option<&str>,
+    owner: Option<&str>,
+) -> (String, Option<String>, Option<String>) {
+    (
+        state.to_string(),
+        reason.map(str::to_string),
+        owner.map(str::to_string),
+    )
+}
+
+/// 5.4: the first batch and the instance of a bulk rotation wait for their times when the runner
+/// loses the file of the write version. Once it is left with the preparation of the second batch
+/// and the instance's time, a process that sees W takes the operation at once. The lease is an hour
+/// long, so no takeover here is by expiry.
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn a_bulk_runner_without_the_write_version_waiting_for_the_instance_hands_the_next_batch_over(
+) {
+    let mut w = bulk_world(51, 51, 50).await;
+    w.config.lease = time::Duration::hours(1);
+    let q = w.env.started(Some(A), None).await;
+    let op = w.start(OperationMode::Normal).await;
+    let first = w.members(op, 1).await;
+    let second = w.members(op, 2).await;
+    assert_eq!((first.len(), second.len()), (50, 1));
+    assert!(matches!(w.drive(op).await, DriveOutcome::Waiting(Some(_))));
+    assert_eq!(w.unit_stage(op, "instance", 0).await, "published");
+    assert_eq!(w.unit_stage(op, "profile", first[0]).await, "locked");
+    assert_eq!(w.unit_stage(op, "profile", second[0]).await, "pending");
+    let old_instance = w.instance_active_uri().await;
+
+    w.p.ring.set_current(None);
+    w.p.observe().await;
+    // Only times are waited for and nothing is to be prepared: P goes on holding the operation.
+    assert!(matches!(w.drive(op).await, DriveOutcome::Waiting(Some(_))));
+    assert_eq!(w.holding(op).await, held("running", None, Some("w1")));
+
+    // The first batch is due, the instance is not.
+    shift_clock(&w.env, 3 * 60).await;
+    assert_eq!(
+        w.env
+            .count(&format!(
+                "SELECT count(*) FROM key_operations WHERE id = {op} AND lease_owner = 'w1' \
+                   AND lease_expires_at > emumet_key_clock()"
+            ))
+            .await,
+        1,
+        "the lease of P is still valid"
+    );
+    assert!(matches!(w.drive(op).await, DriveOutcome::Waiting(_)));
+    assert_eq!(
+        w.unit_outcome(op, "profile", first[0]).await.as_deref(),
+        Some("switched")
+    );
+    assert_eq!(w.unit_stage(op, "profile", second[0]).await, "pending");
+    assert_eq!(w.reservations().await, 2, "batch 2 and the instance");
+    assert_eq!(w.holding(op).await, held("running", None, None));
+    let (epoch, _) = w.lease(op).await;
+
+    // The instance's switch that is still ahead is not a stage P can run.
+    assert_eq!(w.drive(op).await, DriveOutcome::Waiting(None));
+    assert_eq!(w.holding(op).await, held("running", None, None));
+    assert_eq!(w.lease(op).await, (epoch, None));
+
+    let outcome = drive_operation(&q, op, "w2", &w.config).await.unwrap();
+    assert!(
+        matches!(outcome, DriveOutcome::Waiting(Some(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(w.holding(op).await, held("running", None, Some("w2")));
+    let taken = w.lease(op).await;
+    assert_eq!(taken.0, epoch + 1);
+    assert_eq!(w.unit_stage(op, "profile", second[0]).await, "locked");
+    assert_eq!(w.key_rows(second[0]).await, 2, "Q made the new key");
+    assert_eq!(w.unit_stage(op, "instance", 0).await, "published");
+    assert_eq!(w.instance_active_uri().await, old_instance);
+
+    assert_eq!(w.drive(op).await, DriveOutcome::Lost);
+    assert_eq!(w.lease(op).await, taken, "the lease of Q is untouched");
+}
+
+/// 5.4: a preparation is left next to a Profile switch. The switch that is still ahead does not let
+/// a process without W hold the operation; the one that is due runs without key material. The lease
+/// of another process is neither given up nor overwritten.
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn a_preparation_next_to_a_profile_switch_releases_the_lease_until_the_switch_is_due() {
+    let mut w = bulk_world(4, 4, 2).await;
+    w.config.lease = time::Duration::hours(1);
+    w.refuse_instance_keys().await;
+    let op = w.start(OperationMode::Normal).await;
+    let first = w.members(op, 1).await;
+    let second = w.members(op, 2).await;
+    assert!(matches!(w.drive(op).await, DriveOutcome::Waiting(_)));
+    assert_eq!(w.unit_stage(op, "profile", first[0]).await, "locked");
+    assert_eq!(w.unit_stage(op, "instance", 0).await, "pending");
+    assert_eq!(w.holding(op).await, held("running", None, Some("w1")));
+
+    // The only process loses the file of W while the switch of batch 1 is ahead.
+    w.p.ring.set_current(None);
+    w.p.observe().await;
+    let missing = held("interrupted", Some("version_missing"), None);
+    assert_eq!(w.drive(op).await, DriveOutcome::Waiting(None));
+    assert_eq!(w.holding(op).await, missing);
+    let (epoch, _) = w.lease(op).await;
+    assert_eq!(w.drive(op).await, DriveOutcome::Waiting(None));
+    assert_eq!(w.lease(op).await, (epoch, None), "not taken again");
+
+    // The switch is due: it needs no key material, the preparations after it do.
+    shift_clock(&w.env, 3 * 60).await;
+    assert!(matches!(w.drive(op).await, DriveOutcome::Waiting(_)));
+    assert_eq!(
+        w.unit_outcome(op, "profile", first[0]).await.as_deref(),
+        Some("switched")
+    );
+    assert_eq!(w.unit_stage(op, "profile", second[0]).await, "pending");
+    assert_eq!(w.holding(op).await, missing);
+
+    // A process with W takes over and waits for the switch of batch 2.
+    let q = w.env.started(Some(A), None).await;
+    let outcome = drive_operation(&q, op, "w2", &w.config).await.unwrap();
+    assert!(matches!(outcome, DriveOutcome::Waiting(_)), "{outcome:?}");
+    assert_eq!(w.unit_stage(op, "profile", second[0]).await, "locked");
+    assert_eq!(w.holding(op).await, held("running", None, Some("w2")));
+    let taken = w.lease(op).await;
+    assert_eq!(w.drive(op).await, DriveOutcome::Waiting(None));
+    assert_eq!(w.holding(op).await, held("running", None, Some("w2")));
+    assert_eq!(w.lease(op).await, taken, "the lease of Q is untouched");
+}
+
+/// 5.4: a preparation is left next to a delivery that is still open. A process without W tries the
+/// settlement but does not keep the lease, and the interruption does not come and go on every drive.
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn a_preparation_next_to_an_open_delivery_does_not_keep_the_lease() {
+    let mut w = bulk_world(1, 1, 1).await;
+    w.config.lease = time::Duration::hours(1);
+    let profile = w.profiles[0];
+    w.follow_remote(profile, "peer.example").await;
+    w.refuse_instance_keys().await;
+    let op = w.start(OperationMode::Normal).await;
+    assert!(matches!(w.drive(op).await, DriveOutcome::Waiting(_)));
+    assert_eq!(w.unit_stage(op, "profile", profile).await, "locked");
+    assert_eq!(w.unit_stage(op, "instance", 0).await, "pending");
+    assert_eq!(w.holding(op).await, held("running", None, Some("w1")));
+
+    w.p.ring.set_current(None);
+    w.p.observe().await;
+    let missing = held("interrupted", Some("version_missing"), None);
+    assert!(matches!(w.drive(op).await, DriveOutcome::Waiting(_)));
+    assert_eq!(w.holding(op).await, missing);
+    w.execute("CREATE TABLE test_state_changes (state TEXT NOT NULL)")
+        .await;
+    w.execute(
+        "CREATE FUNCTION test_log_state() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN INSERT INTO test_state_changes VALUES (NEW.state); RETURN NEW; END $$",
+    )
+    .await;
+    w.execute(
+        "CREATE TRIGGER test_log_state AFTER UPDATE ON key_operations FOR EACH ROW \
+         WHEN (OLD.state IS DISTINCT FROM NEW.state) EXECUTE FUNCTION test_log_state()",
+    )
+    .await;
+    assert!(matches!(w.drive(op).await, DriveOutcome::Waiting(_)));
+    assert_eq!(w.holding(op).await, missing);
+    assert_eq!(
+        w.env.count("SELECT count(*) FROM test_state_changes").await,
+        0
+    );
+
+    // A process with W appears: the interruption ends and P still does not keep the lease.
+    let q = w.env.started(Some(A), None).await;
+    assert!(matches!(w.drive(op).await, DriveOutcome::Waiting(_)));
+    assert_eq!(w.holding(op).await, held("running", None, None));
+    w.accept_instance_keys().await;
+    let outcome = drive_operation(&q, op, "w2", &w.config).await.unwrap();
+    assert!(matches!(outcome, DriveOutcome::Waiting(_)), "{outcome:?}");
+    assert_eq!(w.unit_stage(op, "instance", 0).await, "published");
+    assert_eq!(w.unit_stage(op, "profile", profile).await, "locked");
+    assert_eq!(w.holding(op).await, held("running", None, Some("w2")));
+}

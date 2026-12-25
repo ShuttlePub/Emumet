@@ -235,3 +235,8 @@ application lib run key_ops::tests::recovery::x12_a_c25_resume_that_comes_first_
 application lib run key_ops::tests::recovery::x12_a_declaration_that_comes_first_wins_and_the_c25_resume_is_refused
 application lib run key_ops::tests::recovery::x16_a_declaration_takes_no_owner_or_key_lock_after_it_holds_the_state_row
 application lib run key_ops::tests::reencrypt::a_confirmation_that_waits_for_an_answer_keeps_its_epoch_until_the_runner_is_replaced
+# PR #141 R2: a runner without the write version does not keep an operation for stages that only wait
+application lib run key_ops::rotation::runner::tests::a_stage_is_ready_only_when_neither_time_nor_key_material_holds_it_back
+application lib run key_ops::tests::bulk::a_bulk_runner_without_the_write_version_waiting_for_the_instance_hands_the_next_batch_over
+application lib run key_ops::tests::bulk::a_preparation_next_to_a_profile_switch_releases_the_lease_until_the_switch_is_due
+application lib run key_ops::tests::bulk::a_preparation_next_to_an_open_delivery_does_not_keep_the_lease
