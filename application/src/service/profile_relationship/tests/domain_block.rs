@@ -415,7 +415,7 @@ async fn a_domain_block_detaches_pending_and_accepted_relations_in_both_directio
     // Wire level: what the signed worker really POSTs to the peer is exactly two Undo and one Reject.
     deliver_all(&env).await;
     let requests = env.inbox_requests().await;
-    let key_id = format!("{LOCAL_BASE}/ap/profiles/{}#main-key", alice.nanoid);
+    let key_id = env.stored_key_id(&alice.nanoid).await;
     let mut types = Vec::new();
     for request in &requests {
         assert_eq!(

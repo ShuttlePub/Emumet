@@ -5,6 +5,7 @@
 //! These are domain-agnostic serialization models — no database or
 //! business logic is included.
 
+use crate::entity::KeyOpaque;
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
@@ -105,9 +106,10 @@ impl ActorUrlBuilder {
         format!("{}/following", self.actor_id())
     }
 
-    /// Signing key URI (`{actor_id}#main-key`).
-    pub fn key_id(&self) -> String {
-        format!("{}#main-key", self.actor_id())
+    /// Signing key URI (`{actor_id}#key-{opaque}`). The opaque part is random and generated once per
+    /// key; it is stored with the key and never derived again.
+    pub fn key_id(&self, opaque: &KeyOpaque) -> String {
+        format!("{}#key-{}", self.actor_id(), opaque)
     }
 }
 
@@ -144,9 +146,28 @@ pub struct Actor {
     pub following: String,
     #[serde(rename = "publicKey")]
     pub public_key: PublicKey,
+    /// The retired keys, and the previous active key while a rotation holds the Profile locked
+    /// (E1-R AD1). FEP-521a `Multikey` entries; absent when there is none.
+    #[serde(
+        rename = "assertionMethod",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub assertion_method: Vec<Multikey>,
 }
 
 impl Actor {
+    /// Adds the `assertionMethod` entries (and the context terms they need).
+    pub fn with_assertion_methods(mut self, methods: Vec<Multikey>) -> Self {
+        if !methods.is_empty() {
+            self.context.push(serde_json::Value::String(
+                "https://w3id.org/security/multikey/v1".to_string(),
+            ));
+            self.assertion_method = methods;
+        }
+        self
+    }
+
     /// Construct a new `Actor` from domain data.
     ///
     /// All ActivityPub endpoint URLs are derived from `urls`
@@ -197,6 +218,7 @@ impl Actor {
                 owner: actor_id,
                 public_key_pem: public_key_pem.to_string(),
             },
+            assertion_method: Vec::new(),
         }
     }
 }
@@ -220,6 +242,18 @@ impl ImageObject {
 // ---------------------------------------------------------------------------
 // PublicKey
 // ---------------------------------------------------------------------------
+
+/// A FEP-521a `Multikey` verification method: the key of an `assertionMethod` entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct Multikey {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub type_: String,
+    pub controller: String,
+    pub public_key_multibase: String,
+}
 
 /// An ActivityPub public key object attached to an Actor.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -471,9 +505,10 @@ mod tests {
             urls.following(),
             "https://example.com/ap/profiles/p1nano/following"
         );
+        let opaque = KeyOpaque::parse("k3yOpaqueValue0123").unwrap();
         assert_eq!(
-            urls.key_id(),
-            "https://example.com/ap/profiles/p1nano#main-key"
+            urls.key_id(&opaque),
+            "https://example.com/ap/profiles/p1nano#key-k3yOpaqueValue0123"
         );
         // The Account based builder is unchanged.
         assert_eq!(
@@ -500,9 +535,10 @@ mod tests {
             urls.following(),
             "https://example.com/ap/accounts/abc123/following"
         );
+        let opaque = KeyOpaque::parse("k3yOpaqueValue0123").unwrap();
         assert_eq!(
-            urls.key_id(),
-            "https://example.com/ap/accounts/abc123#main-key"
+            urls.key_id(&opaque),
+            "https://example.com/ap/accounts/abc123#key-k3yOpaqueValue0123"
         );
     }
 
@@ -511,9 +547,10 @@ mod tests {
         let urls = ActorUrlBuilder::new("https://example.com///", "abc123");
 
         assert_eq!(urls.actor_id(), "https://example.com/ap/accounts/abc123");
+        let opaque = KeyOpaque::parse("k3yOpaqueValue0123").unwrap();
         assert_eq!(
-            urls.key_id(),
-            "https://example.com/ap/accounts/abc123#main-key"
+            urls.key_id(&opaque),
+            "https://example.com/ap/accounts/abc123#key-k3yOpaqueValue0123"
         );
     }
 

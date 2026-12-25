@@ -1,158 +1,180 @@
+//! RSA signing keys on `aws-lc-rs` (K2-08). The key length is part of the algorithm
+//! ([`SigningAlgorithm`]); new keys are RSA-3072. Private keys are stored (encrypted) as PKCS#8 PEM
+//! and public keys are published as SubjectPublicKeyInfo PEM, as before. The PEM text is only a
+//! transport form built from the DER at the edge: it is never written in source form here.
+
+use super::aws_rsa::{verify_rsa_sha256_spki, AwsRsaKeyGenerator, AwsRsaSigner, RsaBits};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use error_stack::{Report, Result};
 use kernel::interfaces::crypto::{
     PreparedSigner, PreparedSignerFactory, RawKeyGenerator, RawKeyPair, SignatureVerifier, Signer,
     SigningAlgorithm,
 };
 use kernel::KernelError;
-use rand::rngs::OsRng;
-use rsa::sha2::Sha256;
-use rsa::{
-    pkcs1v15::{SigningKey, VerifyingKey},
-    pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey, LineEnding},
-    signature::{SignatureEncoding, Signer as RsaSigner, Verifier},
-    RsaPrivateKey, RsaPublicKey,
-};
 use zeroize::Zeroizing;
 
-/// RSA-2048 raw key pair generator (without encryption)
+const PRIVATE_KEY_LABEL: &str = "PRIVATE KEY";
+const PUBLIC_KEY_LABEL: &str = "PUBLIC KEY";
+
+fn internal(what: impl Into<String>) -> Report<KernelError> {
+    Report::new(KernelError::Internal).attach_printable(what.into())
+}
+
+/// `algorithm` → the RSA modulus size it names. `None` for non-RSA algorithms.
+pub fn rsa_bits_of(algorithm: SigningAlgorithm) -> Option<RsaBits> {
+    match algorithm {
+        SigningAlgorithm::Rsa2048 => Some(RsaBits::Rsa2048),
+        SigningAlgorithm::Rsa3072 => Some(RsaBits::Rsa3072),
+        SigningAlgorithm::Rsa4096 => Some(RsaBits::Rsa4096),
+        SigningAlgorithm::Ed25519 => None,
+    }
+}
+
+pub fn rsa_algorithm_of(bits: RsaBits) -> SigningAlgorithm {
+    match bits {
+        RsaBits::Rsa2048 => SigningAlgorithm::Rsa2048,
+        RsaBits::Rsa3072 => SigningAlgorithm::Rsa3072,
+        RsaBits::Rsa4096 => SigningAlgorithm::Rsa4096,
+    }
+}
+
+pub(crate) fn pem_encode(label: &str, der: &[u8]) -> Zeroizing<String> {
+    let body = STANDARD.encode(der);
+    let mut out = String::with_capacity(body.len() + body.len() / 64 + 2 * label.len() + 40);
+    out.push_str("-----BEGIN ");
+    out.push_str(label);
+    out.push_str("-----\n");
+    for chunk in body.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+        out.push('\n');
+    }
+    out.push_str("-----END ");
+    out.push_str(label);
+    out.push_str("-----\n");
+    Zeroizing::new(out)
+}
+
+pub(crate) fn pem_decode(label: &str, pem: &[u8]) -> Result<Zeroizing<Vec<u8>>, KernelError> {
+    let text = std::str::from_utf8(pem).map_err(|_| internal("PEM is not valid UTF-8"))?;
+    let begin = format!("-----BEGIN {label}-----");
+    let end = format!("-----END {label}-----");
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    if lines.next() != Some(begin.as_str()) {
+        return Err(internal(format!("PEM does not start with a {label} block")));
+    }
+    let mut body = Zeroizing::new(String::new());
+    let mut closed = false;
+    for line in lines {
+        if line == end {
+            closed = true;
+            break;
+        }
+        body.push_str(line);
+    }
+    if !closed {
+        return Err(internal(format!("PEM {label} block is not terminated")));
+    }
+    STANDARD
+        .decode(body.as_bytes())
+        .map(Zeroizing::new)
+        .map_err(|_| internal("PEM body is not valid base64"))
+}
+
+/// RSA-3072 raw key pair generator (without encryption).
 #[derive(Debug, Clone, Copy, Default)]
-pub struct Rsa2048RawGenerator;
+pub struct RsaRawGenerator;
 
-impl RawKeyGenerator for Rsa2048RawGenerator {
+const GENERATED_BITS: RsaBits = RsaBits::Rsa3072;
+
+impl RawKeyGenerator for RsaRawGenerator {
     fn generate_raw(&self) -> Result<RawKeyPair, KernelError> {
-        // Generate RSA-2048 key pair
-        let private_key = RsaPrivateKey::new(&mut OsRng, 2048).map_err(|e| {
-            Report::new(KernelError::Internal)
-                .attach_printable(format!("Failed to generate RSA-2048 key: {e}"))
-        })?;
-
-        let public_key = RsaPublicKey::from(&private_key);
-
-        // Convert to PEM format
-        // Note: SecretDocument already implements Zeroize on drop
-        let private_key_pem = private_key.to_pkcs8_pem(LineEnding::LF).map_err(|e| {
-            Report::new(KernelError::Internal)
-                .attach_printable(format!("Failed to encode private key as PEM: {e}"))
-        })?;
-
-        let public_key_pem = public_key.to_public_key_pem(LineEnding::LF).map_err(|e| {
-            Report::new(KernelError::Internal)
-                .attach_printable(format!("Failed to encode public key as PEM: {e}"))
-        })?;
-
+        let pair = AwsRsaKeyGenerator::new(GENERATED_BITS).generate()?;
         Ok(RawKeyPair {
-            public_key_pem,
-            // Note: SecretDocument (private_key_pem source) already implements Zeroize on drop.
-            // The copy to Vec<u8> is wrapped in Zeroizing for defense in depth.
-            private_key_pem: Zeroizing::new(private_key_pem.as_bytes().to_vec()),
-            algorithm: SigningAlgorithm::Rsa2048,
+            public_key_pem: pem_encode(PUBLIC_KEY_LABEL, pair.spki_der()).to_string(),
+            private_key_pem: Zeroizing::new(
+                pem_encode(PRIVATE_KEY_LABEL, pair.pkcs8_der())
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            algorithm: rsa_algorithm_of(GENERATED_BITS),
         })
     }
 
     fn algorithm(&self) -> SigningAlgorithm {
-        SigningAlgorithm::Rsa2048
+        rsa_algorithm_of(GENERATED_BITS)
     }
 }
 
-/// RSA-2048 signer using PKCS#1 v1.5 + SHA-256
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Rsa2048Signer;
+/// Parses a PKCS#8 PEM private key into an aws-lc signer.
+pub fn rsa_signer_from_pem(private_key_pem: &[u8]) -> Result<AwsRsaSigner, KernelError> {
+    let der = pem_decode(PRIVATE_KEY_LABEL, private_key_pem)?;
+    AwsRsaSigner::from_pkcs8_der(&der)
+}
 
-impl Signer for Rsa2048Signer {
+/// RSA signer using PKCS#1 v1.5 + SHA-256 (any supported key length).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RsaSigner;
+
+impl Signer for RsaSigner {
     fn sign(&self, data: &[u8], private_key_pem: &[u8]) -> Result<Vec<u8>, KernelError> {
-        let pem_str = std::str::from_utf8(private_key_pem).map_err(|e| {
-            Report::new(KernelError::Internal)
-                .attach_printable(format!("Invalid UTF-8 in private key PEM: {e}"))
-        })?;
-
-        let private_key = RsaPrivateKey::from_pkcs8_pem(pem_str).map_err(|e| {
-            Report::new(KernelError::Internal)
-                .attach_printable(format!("Failed to parse private key PEM: {e}"))
-        })?;
-
-        let signing_key = SigningKey::<Sha256>::new(private_key);
-        let signature = signing_key.sign(data);
-
-        Ok(signature.to_bytes().to_vec())
+        rsa_signer_from_pem(private_key_pem)?.sign(data)
     }
 }
 
-/// Parses an RSA-2048 private key once into a signer that holds the parsed key.
+/// Parses an RSA private key once into a signer that holds the parsed key. The algorithm names the
+/// expected key length; a key of another length is rejected.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct Rsa2048PreparedSignerFactory;
+pub struct RsaPreparedSignerFactory;
 
-impl PreparedSignerFactory for Rsa2048PreparedSignerFactory {
+impl PreparedSignerFactory for RsaPreparedSignerFactory {
     fn prepare(
         &self,
         private_key_pem: &[u8],
         algorithm: SigningAlgorithm,
     ) -> Result<Box<dyn PreparedSigner>, KernelError> {
-        if algorithm != SigningAlgorithm::Rsa2048 {
-            return Err(Report::new(KernelError::Internal)
-                .attach_printable(format!("Not an RSA-2048 key: {algorithm}")));
+        let bits = rsa_bits_of(algorithm)
+            .ok_or_else(|| internal(format!("Not an RSA key algorithm: {algorithm}")))?;
+        let signer = rsa_signer_from_pem(private_key_pem)?;
+        if signer.bits() != bits.bits() {
+            return Err(internal(format!(
+                "The key is not {algorithm}: it has {} bits",
+                signer.bits()
+            )));
         }
-        let pem_str = std::str::from_utf8(private_key_pem).map_err(|e| {
-            Report::new(KernelError::Internal)
-                .attach_printable(format!("Invalid UTF-8 in private key PEM: {e}"))
-        })?;
-        let private_key = RsaPrivateKey::from_pkcs8_pem(pem_str).map_err(|e| {
-            Report::new(KernelError::Internal)
-                .attach_printable(format!("Failed to parse private key PEM: {e}"))
-        })?;
-        Ok(Box::new(Rsa2048PreparedSigner {
-            signing_key: SigningKey::<Sha256>::new(private_key),
-        }))
+        Ok(Box::new(RsaPreparedSigner { signer, algorithm }))
     }
 }
 
-/// RSA-2048 (PKCS#1 v1.5 + SHA-256) signer over an already parsed key. The `rsa` private key
-/// zeroizes itself on drop; `Debug` prints nothing of it.
-struct Rsa2048PreparedSigner {
-    signing_key: SigningKey<Sha256>,
+/// An RSA (PKCS#1 v1.5 + SHA-256) signer over an already parsed key.
+struct RsaPreparedSigner {
+    signer: AwsRsaSigner,
+    algorithm: SigningAlgorithm,
 }
 
-impl PreparedSigner for Rsa2048PreparedSigner {
+impl PreparedSigner for RsaPreparedSigner {
     fn sign(&self, data: &[u8]) -> Result<Vec<u8>, KernelError> {
-        Ok(self.signing_key.sign(data).to_bytes().to_vec())
+        self.signer.sign(data)
     }
 
     fn algorithm(&self) -> SigningAlgorithm {
-        SigningAlgorithm::Rsa2048
+        self.algorithm
     }
 }
 
-/// RSA-2048 signature verifier using PKCS#1 v1.5 + SHA-256
+/// RSA signature verifier using PKCS#1 v1.5 + SHA-256 (public keys of 2048 to 8192 bits).
 #[derive(Debug, Clone, Copy, Default)]
-pub struct Rsa2048Verifier;
+pub struct RsaVerifier;
 
-impl SignatureVerifier for Rsa2048Verifier {
+impl SignatureVerifier for RsaVerifier {
     fn verify(
         &self,
         data: &[u8],
         signature: &[u8],
         public_key_pem: &[u8],
     ) -> Result<bool, KernelError> {
-        let pem_str = std::str::from_utf8(public_key_pem).map_err(|e| {
-            Report::new(KernelError::Internal)
-                .attach_printable(format!("Invalid UTF-8 in public key PEM: {e}"))
-        })?;
-
-        let public_key = RsaPublicKey::from_public_key_pem(pem_str).map_err(|e| {
-            Report::new(KernelError::Internal)
-                .attach_printable(format!("Failed to parse public key PEM: {e}"))
-        })?;
-
-        let verifying_key = VerifyingKey::<Sha256>::new(public_key);
-
-        let sig = rsa::pkcs1v15::Signature::try_from(signature).map_err(|e| {
-            Report::new(KernelError::Internal)
-                .attach_printable(format!("Invalid signature format: {e}"))
-        })?;
-
-        match verifying_key.verify(data, &sig) {
-            Ok(()) => Ok(true),
-            Err(_) => Ok(false),
-        }
+        let spki = pem_decode(PUBLIC_KEY_LABEL, public_key_pem)?;
+        verify_rsa_sha256_spki(&spki, data, signature)
     }
 }
 
@@ -161,86 +183,81 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_rsa2048_raw_generation() {
-        let generator = Rsa2048RawGenerator;
-
-        let result = generator.generate_raw();
-        assert!(result.is_ok());
-
-        let key_pair = result.unwrap();
-        assert!(key_pair.public_key_pem.contains("BEGIN PUBLIC KEY"));
+    fn raw_generation_defaults_to_rsa3072() {
+        let key_pair = RsaRawGenerator.generate_raw().unwrap();
+        assert!(key_pair
+            .public_key_pem
+            .starts_with(&format!("-----BEGIN {PUBLIC_KEY_LABEL}-----")));
         assert!(!key_pair.private_key_pem.is_empty());
-        assert_eq!(key_pair.algorithm, SigningAlgorithm::Rsa2048);
-
-        // Verify private key is valid PEM
-        let private_key_str = String::from_utf8_lossy(&key_pair.private_key_pem);
-        assert!(private_key_str.contains("BEGIN PRIVATE KEY"));
+        assert_eq!(key_pair.algorithm, SigningAlgorithm::Rsa3072);
+        let spki = pem_decode(PUBLIC_KEY_LABEL, key_pair.public_key_pem.as_bytes()).unwrap();
+        assert!(
+            spki.len() > 3072 / 8,
+            "a 3072 bit SPKI is longer than the modulus"
+        );
+        assert_eq!(
+            rsa_signer_from_pem(&key_pair.private_key_pem)
+                .unwrap()
+                .bits(),
+            3072
+        );
     }
 
     #[test]
-    fn test_sign_and_verify() {
-        let generator = Rsa2048RawGenerator;
-        let key_pair = generator.generate_raw().unwrap();
-
-        let signer = Rsa2048Signer;
-        let verifier = Rsa2048Verifier;
-
+    fn sign_and_verify() {
+        let key_pair = RsaRawGenerator.generate_raw().unwrap();
         let data = b"Hello, ActivityPub!";
-        let signature = signer.sign(data, &key_pair.private_key_pem).unwrap();
-
-        let is_valid = verifier
+        let signature = RsaSigner.sign(data, &key_pair.private_key_pem).unwrap();
+        assert!(RsaVerifier
             .verify(data, &signature, key_pair.public_key_pem.as_bytes())
-            .unwrap();
-        assert!(is_valid);
+            .unwrap());
+        assert!(!RsaVerifier
+            .verify(
+                b"Tampered message",
+                &signature,
+                key_pair.public_key_pem.as_bytes()
+            )
+            .unwrap());
     }
 
     #[test]
-    fn prepared_signer_signs_like_the_per_call_signer_and_rejects_other_algorithms() {
-        let key_pair = Rsa2048RawGenerator.generate_raw().unwrap();
-        let prepared = Rsa2048PreparedSignerFactory
-            .prepare(&key_pair.private_key_pem, SigningAlgorithm::Rsa2048)
+    fn prepared_signer_signs_like_the_per_call_signer_and_checks_the_algorithm() {
+        let key_pair = RsaRawGenerator.generate_raw().unwrap();
+        let prepared = RsaPreparedSignerFactory
+            .prepare(&key_pair.private_key_pem, SigningAlgorithm::Rsa3072)
             .unwrap();
         let data = b"prepared signer";
         // PKCS#1 v1.5 is deterministic: both paths produce the same bytes.
         assert_eq!(
             prepared.sign(data).unwrap(),
-            Rsa2048Signer.sign(data, &key_pair.private_key_pem).unwrap()
+            RsaSigner.sign(data, &key_pair.private_key_pem).unwrap()
         );
-        assert_eq!(prepared.algorithm(), SigningAlgorithm::Rsa2048);
-        assert!(Rsa2048Verifier
-            .verify(
-                data,
-                &prepared.sign(data).unwrap(),
-                key_pair.public_key_pem.as_bytes()
-            )
-            .unwrap());
-        assert!(Rsa2048PreparedSignerFactory
+        assert_eq!(prepared.algorithm(), SigningAlgorithm::Rsa3072);
+        assert!(RsaPreparedSignerFactory
             .prepare(&key_pair.private_key_pem, SigningAlgorithm::Ed25519)
             .is_err());
-        assert!(Rsa2048PreparedSignerFactory
-            .prepare(b"not a pem", SigningAlgorithm::Rsa2048)
+        assert!(
+            RsaPreparedSignerFactory
+                .prepare(&key_pair.private_key_pem, SigningAlgorithm::Rsa2048)
+                .is_err(),
+            "the algorithm names the key length"
+        );
+        assert!(RsaPreparedSignerFactory
+            .prepare(b"not a pem", SigningAlgorithm::Rsa3072)
             .is_err());
     }
 
     #[test]
-    fn test_verify_wrong_data_fails() {
-        let generator = Rsa2048RawGenerator;
-        let key_pair = generator.generate_raw().unwrap();
-
-        let signer = Rsa2048Signer;
-        let verifier = Rsa2048Verifier;
-
-        let data = b"Original message";
-        let signature = signer.sign(data, &key_pair.private_key_pem).unwrap();
-
-        let tampered_data = b"Tampered message";
-        let is_valid = verifier
-            .verify(
-                tampered_data,
-                &signature,
-                key_pair.public_key_pem.as_bytes(),
-            )
-            .unwrap();
-        assert!(!is_valid);
+    fn pem_round_trip_and_rejection() {
+        let der = vec![1u8, 2, 3, 4, 5, 250, 251, 252];
+        let pem = pem_encode(PUBLIC_KEY_LABEL, &der);
+        assert_eq!(
+            pem_decode(PUBLIC_KEY_LABEL, pem.as_bytes())
+                .unwrap()
+                .to_vec(),
+            der
+        );
+        assert!(pem_decode(PRIVATE_KEY_LABEL, pem.as_bytes()).is_err());
+        assert!(pem_decode(PUBLIC_KEY_LABEL, b"garbage").is_err());
     }
 }

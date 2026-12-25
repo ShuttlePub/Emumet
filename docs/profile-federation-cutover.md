@@ -83,7 +83,7 @@ username・期待 version・射影行の有無を JSON で出す。id/version �
    - `generated the one-time actor keys of Profiles that had none` (created = 今回新規生成した数。無効化・未射影 Profile も含む) または `every Profile already has an actor key`
 4. **スモーク確認**:
    - `GET /.well-known/webfinger?resource=acct:{username}@{PUBLIC_BASE_URL の host[:port]}` → 200、`self` link が `{PUBLIC_BASE_URL}/ap/profiles/{nanoid}`
-   - `GET /ap/profiles/{nanoid}` (Accept: `application/activity+json`) → 200、`publicKey.id` が `{actor}#main-key`
+   - `GET /ap/profiles/{nanoid}` (Accept: `application/activity+json`) → 200、`publicKey.id` が保存した keyId（`{actor}#key-{opaque}`。固定の文字列ではない）
    - `GET /ap/accounts/{account_nanoid}` → **410 Gone** (新 actor へ redirect しない)、`/internal/v1/accounts/{id}/sign` → 410
    - 外部 instance (Mastodon / Iceshrimp) から Profile actor を検索して Follow → `GET /api/v1/profiles/{nanoid}/followers` に載り、Accept が配送される
    - `POST /api/v1/profiles/{nanoid}/follows` で外部 actor を Follow → 相手の inbox に署名付き Follow が届く

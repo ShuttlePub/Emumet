@@ -112,7 +112,7 @@ async fn request(
             },
             peer_private_pem(),
             &peer.key_id,
-            &kernel::interfaces::crypto::SigningAlgorithm::Rsa2048,
+            &kernel::interfaces::crypto::SigningAlgorithm::Rsa3072,
         )
         .await
         .unwrap();

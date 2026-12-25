@@ -92,10 +92,20 @@ async fn run_server(shutdown_deadline: &mut Option<std::time::Instant>) -> Resul
     // Applies the migrations (the in-place cutover migration included), then generates the actor
     // keys of Profiles that have none. Both happen before any worker or route is started.
     let app = AppModule::new().await?;
+    // Start-up order of the key engine (E1-P IN1): capacity (decided in `AppModule::new`, right
+    // after the migration) -> master key versions -> first observation -> the instance actor
+    // identity and its key (W4) -> the actor keys of Profiles that have none (W3, self-repair).
+    // A configuration that cannot work (no current password file, key ciphertext without a version,
+    // a different PUBLIC_BASE_URL) stops the start-up; an undecryptable key or a version this process
+    // cannot see does not: the process starts degraded and nothing is regenerated.
+    application::key_ops::observer::start_key_engine(&app).await?;
+    let _key_observer = application::key_ops::observer::spawn_observer(app.clone());
+    let instance = instance_identity::provision_instance_identity(&app).await?;
+    let _deferred_instance_identity = instance
+        .deferred
+        .then(|| instance_identity::spawn_deferred_instance_identity(app.clone()));
     cutover::provision_profile_keys(&app).await?;
-    // The instance actor identity and its key (post-relay signer). Nothing is repaired: a different
-    // PUBLIC_BASE_URL or a key that cannot be decrypted stops the start-up here.
-    instance_identity::provision_instance_identity(&app).await?;
+    let _profile_key_self_repair = cutover::spawn_profile_key_self_repair(app.clone());
     // The migrations and the key provisioning above are never interrupted half way. A stop request
     // that arrived meanwhile is honoured now, before any worker or listener exists.
     if shutdown.is_requested() {
@@ -144,6 +154,21 @@ async fn run_server(shutdown_deadline: &mut Option<std::time::Instant>) -> Resul
         ProfileDeliveryPolicy::default(),
         profile_delivery_poll_interval_from_env(),
     );
+
+    // Runs the rotations whose lease this process can take and revokes retired keys that are due
+    // (E1-R EP1, TX5). Which process runs an operation is decided by the lease in the database.
+    // The loop runs under the name of the process's key runtime, the one a C-25 resume takes its
+    // lease for.
+    let key_worker_name = {
+        use application::key_ops::runtime::DependOnKeyRuntime;
+        app.key_runtime().worker_id().to_string()
+    };
+    let (key_rotation_shutdown, _key_rotation_handle) =
+        application::key_ops::rotation::worker::spawn_rotation_worker(
+            app.clone(),
+            key_worker_name,
+            application::key_ops::rotation::RotationConfig::default(),
+        );
 
     #[cfg(feature = "test-mode")]
     {
@@ -200,6 +225,7 @@ async fn run_server(shutdown_deadline: &mut Option<std::time::Instant>) -> Resul
         shutdown.trigger();
     }
     profile_delivery_shutdown.trigger();
+    key_rotation_shutdown.trigger();
     let drained = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
         let http_drain = async {
             match serve_result {

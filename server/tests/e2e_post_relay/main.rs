@@ -10,6 +10,7 @@ mod delivery;
 mod emumet;
 mod hydra_proxy;
 mod intake;
+mod key_conformance;
 mod leak;
 mod lifecycle;
 mod link_consent;

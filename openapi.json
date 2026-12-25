@@ -81,7 +81,7 @@
         "tags": [
           "ProfileActor"
         ],
-        "description": "Profile ActivityPub actor document (1 Profile = 1 actor, ADR 0002). Actor id: {PUBLIC_BASE_URL}/ap/profiles/{profile_nanoid}; inbox/outbox/followers/following are that URL plus /inbox, /outbox, /followers, /following; the key id is that URL plus #main-key; preferredUsername is the Profile username. A Profile is only an actor once it has a username and a Profile signing key (404 otherwise); every Profile has both after the cutover. The public key published here is the only way to obtain a Profile key: there is no signing or key-export API.",
+        "description": "Profile ActivityPub actor document (1 Profile = 1 actor, ADR 0002). Actor id: {PUBLIC_BASE_URL}/ap/profiles/{profile_nanoid}; inbox/outbox/followers/following are that URL plus /inbox, /outbox, /followers, /following; the key id is that URL plus #key-{opaque} (a random opaque part per key; a rotation changes it); preferredUsername is the Profile username. publicKey is the active key (the new key while a key rotation holds the Profile locked); retired keys and, while locked, the previous key are listed in assertionMethod (FEP-521a Multikey). A Profile is only an actor once it has a username and a Profile signing key (404 otherwise); every Profile has both after the cutover. The public key published here is the only way to obtain a Profile key: there is no signing or key-export API.",
         "operationId": "get_profile_actor",
         "parameters": [
           {
@@ -4269,6 +4269,13 @@
             "type": "array",
             "items": {}
           },
+          "assertionMethod": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Multikey"
+            },
+            "description": "The retired keys, and the previous active key while a rotation holds the Profile locked\n(E1-R AD1). FEP-521a `Multikey` entries; absent when there is none."
+          },
           "followers": {
             "type": "string"
           },
@@ -4979,6 +4986,30 @@
             }
           }
         ]
+      },
+      "Multikey": {
+        "type": "object",
+        "description": "A FEP-521a `Multikey` verification method: the key of an `assertionMethod` entry.",
+        "required": [
+          "id",
+          "type",
+          "controller",
+          "publicKeyMultibase"
+        ],
+        "properties": {
+          "controller": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "publicKeyMultibase": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        }
       },
       "MyOrganizationResponse": {
         "type": "object",

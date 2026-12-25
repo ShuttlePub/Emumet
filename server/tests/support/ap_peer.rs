@@ -225,7 +225,7 @@ pub async fn generate_cavage_signature(
             &request,
             private_key_pem,
             key_id,
-            &SigningAlgorithm::Rsa2048,
+            &SigningAlgorithm::Rsa3072,
         )
         .await
         .expect("signing failed");

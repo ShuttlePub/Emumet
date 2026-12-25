@@ -4,7 +4,7 @@
 //!
 //! * actor id / `url` / `publicKey.owner`: `{PUBLIC_BASE_URL}/ap/profiles/{profile_nanoid}`
 //! * inbox / outbox / followers / following: that URL + `/inbox` `/outbox` `/followers` `/following`
-//! * key id: that URL + `#main-key`
+//! * key id: that URL + `#key-{opaque}` (the opaque part is random per key, E1-P U-5)
 //! * acct: `username@{PUBLIC_BASE_URL host[:port]}` resolved by `/.well-known/webfinger`
 //!
 //! The nanoid (not the username) is the path component, so the actor URI is derived from the
@@ -30,7 +30,7 @@ use std::collections::HashMap;
     get,
     path = "/ap/profiles/{profile_nanoid}",
     description = "Profile ActivityPub actor document (1 Profile = 1 actor, ADR 0002). \
-Actor id: {PUBLIC_BASE_URL}/ap/profiles/{profile_nanoid}; inbox/outbox/followers/following are that URL plus /inbox, /outbox, /followers, /following; the key id is that URL plus #main-key; preferredUsername is the Profile username. \
+Actor id: {PUBLIC_BASE_URL}/ap/profiles/{profile_nanoid}; inbox/outbox/followers/following are that URL plus /inbox, /outbox, /followers, /following; the key id is that URL plus #key-{opaque} (a random opaque part per key; a rotation changes it); preferredUsername is the Profile username. publicKey is the active key (the new key while a key rotation holds the Profile locked); retired keys and, while locked, the previous key are listed in assertionMethod (FEP-521a Multikey). \
 A Profile is only an actor once it has a username and a Profile signing key (404 otherwise); every Profile has both after the cutover. \
 The public key published here is the only way to obtain a Profile key: there is no signing or key-export API.",
     params(("profile_nanoid" = String, Path, description = "Profile nanoid (external ID)")),

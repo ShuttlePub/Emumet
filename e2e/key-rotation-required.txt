@@ -1,0 +1,4 @@
+# The tests of the `key-rotation-e2e` job (E1-V 6.2). Each line: <package> <target> <mode> <name>, in the
+# order e2e/run-ap-e2e.sh runs them (the index is the name of its raw log). Read by key-evidence-summary.sh.
+server test:e2e_ap_key_rotation ignored key_rotation_mastodon
+server test:e2e_ap_key_rotation ignored key_rotation_iceshrimp

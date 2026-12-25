@@ -1,6 +1,9 @@
 //! Shipped server commands; optionally the same cases run against a locally built release image.
-use application::instance_identity::{
-    DependOnInstanceKeyCache, EnsureInstanceIdentityUseCase, InstanceKeyCache,
+use application::instance_identity::EnsureInstanceIdentityUseCase;
+use application::key_ops::{
+    observer::start_key_engine,
+    pool::KeyOpsPools,
+    runtime::{DependOnKeyRuntime, KeyRuntime},
 };
 use driver::{
     crypto::*,
@@ -23,16 +26,14 @@ use std::{process::Output, sync::Arc};
 #[derive(Clone)]
 struct Keys {
     db: PostgresDatabase,
-    password: FilePasswordProvider,
-    cache: Arc<InstanceKeyCache>,
+    key_runtime: Arc<KeyRuntime>,
     encryptor: Argon2Encryptor,
     origin: PublicBaseUrl,
 }
 kernel::impl_database_delegation!(Keys, db, PostgresDatabase);
-impl DependOnPasswordProvider for Keys {
-    type PasswordProvider = FilePasswordProvider;
-    fn password_provider(&self) -> &FilePasswordProvider {
-        &self.password
+impl DependOnKeyRuntime for Keys {
+    fn key_runtime(&self) -> &Arc<KeyRuntime> {
+        &self.key_runtime
     }
 }
 impl DependOnKeyEncryptor for Keys {
@@ -42,31 +43,26 @@ impl DependOnKeyEncryptor for Keys {
     }
 }
 impl DependOnRawKeyGenerator for Keys {
-    type RawKeyGenerator = Rsa2048RawGenerator;
-    fn raw_key_generator(&self) -> &Rsa2048RawGenerator {
-        &Rsa2048RawGenerator
+    type RawKeyGenerator = RsaRawGenerator;
+    fn raw_key_generator(&self) -> &RsaRawGenerator {
+        &RsaRawGenerator
     }
 }
 impl DependOnPreparedSignerFactory for Keys {
-    type PreparedSignerFactory = Rsa2048PreparedSignerFactory;
-    fn prepared_signer_factory(&self) -> &Rsa2048PreparedSignerFactory {
-        &Rsa2048PreparedSignerFactory
+    type PreparedSignerFactory = RsaPreparedSignerFactory;
+    fn prepared_signer_factory(&self) -> &RsaPreparedSignerFactory {
+        &RsaPreparedSignerFactory
     }
 }
 impl DependOnSignatureVerifier for Keys {
-    type SignatureVerifier = Rsa2048Verifier;
-    fn signature_verifier(&self) -> &Rsa2048Verifier {
-        &Rsa2048Verifier
+    type SignatureVerifier = RsaVerifier;
+    fn signature_verifier(&self) -> &RsaVerifier {
+        &RsaVerifier
     }
 }
 impl DependOnPublicBaseUrl for Keys {
     fn public_base_url(&self) -> &PublicBaseUrl {
         &self.origin
-    }
-}
-impl DependOnInstanceKeyCache for Keys {
-    fn instance_key_cache(&self) -> &InstanceKeyCache {
-        &self.cache
     }
 }
 async fn fixture(db: &PostgresDatabase, count: usize, linked: bool) -> (Account, Vec<Profile>) {
@@ -446,11 +442,17 @@ async fn post_relay_operator_preview_confirm_discard_empty_redelivery_and_exact_
     }
     let keys = Keys {
         db: db.clone(),
-        password: FilePasswordProvider::with_paths(&password, &password),
-        cache: Arc::new(InstanceKeyCache::default()),
+        key_runtime: KeyRuntime::new(
+            Arc::new(PasswordRing::with_paths(
+                password.to_string_lossy(),
+                password.to_string_lossy(),
+            )),
+            KeyOpsPools::new(2),
+        ),
         encryptor: Argon2Encryptor::default(),
         origin: PublicBaseUrl::new("https://emumet.example".into()),
     };
+    start_key_engine(&keys).await.unwrap();
     keys.ensure_instance_identity().await.unwrap();
     let o = run(
         &[

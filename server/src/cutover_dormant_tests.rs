@@ -185,7 +185,7 @@ async fn dormant_cutover(set_later: bool) {
     let before = r.retained_snapshot().await;
 
     // These are the production startup steps, with the Account still deactivated.
-    r.iso.apply_reset().await;
+    r.migrate().await;
     assert_eq!(provision_profile_keys(&r.module).await.unwrap().created, 1);
     let keys = r.key_rows().await;
     assert_eq!(keys.len(), 1);
@@ -231,7 +231,7 @@ async fn dormant_cutover(set_later: bool) {
             "dormant-profile".to_string()
         )
     );
-    r.iso.apply_reset().await;
+    r.migrate().await;
     assert_eq!(provision_profile_keys(&r.module).await.unwrap().created, 0);
     assert_eq!(r.key_rows().await, keys);
 }
@@ -360,7 +360,7 @@ async fn dormant_unnamed_profile_refuses_before_p4_and_can_be_recovered() {
         0,
         "no reactivation or projection restoration"
     );
-    r.iso.apply_reset().await;
+    r.migrate().await;
     assert_eq!(provision_profile_keys(&r.module).await.unwrap().created, 1);
     let keys = r.key_rows().await;
     assert_eq!(
@@ -405,7 +405,7 @@ async fn older_precheck_can_be_added_to_an_already_cut_over_database_without_res
     let before = r.retained_snapshot().await;
     let legacy = r.legacy_counts().await;
     // The added precheck is cutover-only; the ledger prevents a spurious restart refusal.
-    r.iso.apply_reset().await;
+    r.migrate().await;
     assert_eq!(r.retained_snapshot().await, before);
     assert_eq!(r.legacy_counts().await, legacy, "no repeated reset");
     let applied: bool = sqlx::query_scalar(

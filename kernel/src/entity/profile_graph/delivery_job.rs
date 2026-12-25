@@ -23,6 +23,8 @@ pub enum DeliveryActivityType {
     Undo,
     /// 個別 actor の block (`object` = 相手 actor)。
     Block,
+    /// 鍵のローテーションが送る `Update(Person)` (E1-R B1)。署名鍵は job を作るときに固定する。
+    Update,
 }
 
 impl DeliveryActivityType {
@@ -33,6 +35,7 @@ impl DeliveryActivityType {
             Self::Reject => "Reject",
             Self::Undo => "Undo",
             Self::Block => "Block",
+            Self::Update => "Update",
         }
     }
 
@@ -43,6 +46,7 @@ impl DeliveryActivityType {
             "Reject" => Ok(Self::Reject),
             "Undo" => Ok(Self::Undo),
             "Block" => Ok(Self::Block),
+            "Update" => Ok(Self::Update),
             other => Err(Report::new(KernelError::Internal)
                 .attach_printable(format!("unknown delivery activity type: {other}"))),
         }
@@ -107,6 +111,8 @@ pub enum DeliveryResultClass {
     HttpServerError,
     HttpRedirect,
     HttpClientError,
+    /// 401 (E1-R RT1: 初回の後に設定値の回数だけ再送する)。
+    HttpUnauthorized,
     HttpUnexpectedStatus,
     /// 署名の生成に失敗した (送信していない)。
     SigningFailed,
@@ -128,6 +134,7 @@ impl DeliveryResultClass {
             Self::HttpServerError => "http_server_error",
             Self::HttpRedirect => "http_redirect",
             Self::HttpClientError => "http_client_error",
+            Self::HttpUnauthorized => "http_unauthorized",
             Self::HttpUnexpectedStatus => "http_unexpected_status",
             Self::SigningFailed => "signing_failed",
             Self::InvalidTarget => "invalid_target",
@@ -146,6 +153,7 @@ impl DeliveryResultClass {
             "http_server_error" => Self::HttpServerError,
             "http_redirect" => Self::HttpRedirect,
             "http_client_error" => Self::HttpClientError,
+            "http_unauthorized" => Self::HttpUnauthorized,
             "http_unexpected_status" => Self::HttpUnexpectedStatus,
             "signing_failed" => Self::SigningFailed,
             "invalid_target" => Self::InvalidTarget,
@@ -349,6 +357,20 @@ pub struct ClaimedProfileDeliveryJob {
     /// 古い worker の結果記録は拒否される。
     pub lease_token: String,
     pub lease_expires_at: OffsetDateTime,
+    /// これまでに受けた 401 の数 (E1-R RT1)。
+    pub unauthorized_count: i32,
+    /// 鍵のローテーションの Update (署名鍵を固定した job) のとき。
+    pub key_update: Option<ClaimedKeyUpdate>,
+}
+
+/// 鍵のローテーションの Update job が持つ固定値 (E1-R B1)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimedKeyUpdate {
+    pub operation_id: i64,
+    pub unit_id: i64,
+    pub signing_key_id: String,
+    pub signing_key_revision: i64,
+    pub owner_gen: i64,
 }
 
 /// 送信結果。次の状態の決定 (バックオフ・上限判断) は worker (P3o) が行い、保存層は結果を記録するだけ。

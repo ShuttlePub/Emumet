@@ -1,0 +1,2 @@
+# The test of the `key-relay-conformance` job (E1-V 6.6, K2-13 5b). Same form as key_ops_required.txt.
+server test:e2e_post_relay ignored key_conformance::k2_13_5b_instance_key_conformance

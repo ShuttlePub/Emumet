@@ -71,6 +71,19 @@ pub trait ProfileDeliveryJobRepository: Sync + Send + 'static {
         outcome: &DeliveryAttemptOutcome,
     ) -> impl Future<Output = error_stack::Result<RecordAttemptOutcome, KernelError>> + Send;
 
+    /// 送信せずに job を戻す: 試行に数えない (E1 D2。署名に使う鍵をこのプロセスが読めない、など)。
+    ///
+    /// `claim` の lease をまだ保持しているときだけ、取得で増やした試行回数を戻し、lease を外して
+    /// `next_attempt_at = now + delay` で再び due にする。試行の履歴は残さない。lease を失っていれば何も
+    /// 変えず false。
+    fn defer_uncounted(
+        &self,
+        executor: &mut Self::Connection,
+        claim: &ClaimedProfileDeliveryJob,
+        now: OffsetDateTime,
+        delay: time::Duration,
+    ) -> impl Future<Output = error_stack::Result<bool, KernelError>> + Send;
+
     /// 送信の直前に lease を確認して延長する (P3o が追加した操作。P2 の取得・記録の契約は変えない)。
     ///
     /// `claim` の lease をまだ保持している (job が `InFlight` で `lease_token` が一致し、試行番号が同じで、

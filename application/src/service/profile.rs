@@ -1,18 +1,14 @@
 use crate::dto::profile::{CreateProfileDto, ProfileDto};
+use crate::key_ops::write::retry_key_write;
 use crate::profile_signing_key::CreateProfileSigningKeyUseCase;
 use crate::service::session_context::OrganizationContext;
 use error_stack::Report;
-use kernel::interfaces::config::DependOnPublicBaseUrl;
-use kernel::interfaces::crypto::{
-    DependOnPasswordProvider, DependOnSigningKeyGenerator, SigningAlgorithm,
-};
+use kernel::interfaces::crypto::SigningAlgorithm;
 use kernel::interfaces::database::{DependOnTransactionManager, TransactionManager};
 use kernel::interfaces::event::EventApplier;
 use kernel::interfaces::home_link::{DependOnHomeLinkStore, HomeLinkStore};
 use kernel::interfaces::read_model::{DependOnProfileReadModel, ProfileReadModel};
-use kernel::interfaces::repository::{
-    AggregateRepository, DependOnProfileRepository, DependOnProfileSigningKeyRepository,
-};
+use kernel::interfaces::repository::{AggregateRepository, DependOnProfileRepository};
 use kernel::prelude::entity::{
     Nanoid, Profile, ProfileDisplayName, ProfileId, ProfileSummary, ProfileUsername,
 };
@@ -25,10 +21,7 @@ pub trait CreateOrganizationProfileUseCase:
     + DependOnProfileRepository
     + DependOnProfileReadModel
     + DependOnTransactionManager
-    + DependOnProfileSigningKeyRepository
-    + DependOnSigningKeyGenerator
-    + DependOnPublicBaseUrl
-    + DependOnPasswordProvider
+    + CreateProfileSigningKeyUseCase
     + DependOnHomeLinkStore
 {
     /// Creates an organization-owned Profile. `username` is required (P4) and validated before
@@ -55,45 +48,61 @@ pub trait CreateOrganizationProfileUseCase:
 
             let account_id = org_context.org_account_id;
             let account_nanoid = org_context.org_account_nanoid;
-            let deps = self.clone();
-            let key_pair = self.generate_profile_key_pair()?;
-            let profile = self
-                .transaction_manager()
-                .transaction(move |executor| {
-                    Box::pin(async move {
-                        deps.home_link_store()
-                            .lock_accounts(executor, std::slice::from_ref(&account_id))
-                            .await?;
-                        let command = Profile::create_with_username(
-                            ProfileId::new(kernel::generate_id()),
-                            account_id,
-                            display_name,
-                            summary,
-                            None,
-                            None,
-                            Nanoid::<Profile>::default(),
-                            username,
-                        );
-                        let event = deps.profile_repository().save(executor, command).await?;
-                        let mut profile = None;
-                        Profile::apply(&mut profile, event)?;
-                        let profile = profile.ok_or_else(|| {
-                            Report::new(KernelError::Internal)
-                                .attach_printable("Failed to construct organization profile")
-                        })?;
-                        deps.profile_read_model().create(executor, &profile).await?;
-                        deps.store_profile_signing_key(
-                            executor,
-                            profile.id().clone(),
-                            profile.nanoid(),
-                            SigningAlgorithm::Rsa2048,
-                            key_pair,
-                        )
-                        .await?;
-                        Ok(profile)
-                    })
-                })
-                .await?;
+            let profile = retry_key_write(self, |ticket| {
+                let (account_id, display_name, summary, username) = (
+                    account_id.clone(),
+                    display_name.clone(),
+                    summary.clone(),
+                    username.clone(),
+                );
+                let deps = self.clone();
+                async move {
+                    // Generated before the gate-holding transaction (RSA generation must not eat
+                    // its time budget); the attempt is redone when the write version changes.
+                    let prepared = deps.prepare_profile_key(ticket).await?;
+                    let tx_deps = deps.clone();
+                    deps.transaction_manager()
+                        .transaction(move |executor| {
+                            let deps = tx_deps;
+                            Box::pin(async move {
+                                deps.home_link_store()
+                                    .lock_accounts(executor, std::slice::from_ref(&account_id))
+                                    .await?;
+                                let command = Profile::create_with_username(
+                                    ProfileId::new(kernel::generate_id()),
+                                    account_id,
+                                    display_name,
+                                    summary,
+                                    None,
+                                    None,
+                                    Nanoid::<Profile>::default(),
+                                    username,
+                                );
+                                let event =
+                                    deps.profile_repository().save(executor, command).await?;
+                                let mut profile = None;
+                                Profile::apply(&mut profile, event)?;
+                                let profile = profile.ok_or_else(|| {
+                                    Report::new(KernelError::Internal).attach_printable(
+                                        "Failed to construct organization profile",
+                                    )
+                                })?;
+                                deps.profile_read_model().create(executor, &profile).await?;
+                                deps.store_profile_signing_key(
+                                    executor,
+                                    profile.id().clone(),
+                                    profile.nanoid(),
+                                    SigningAlgorithm::Rsa3072,
+                                    prepared,
+                                )
+                                .await?;
+                                Ok(profile)
+                            })
+                        })
+                        .await
+                }
+            })
+            .await?;
             Ok(ProfileDto::new(profile.into(), account_nanoid, None, None))
         }
     }
@@ -105,10 +114,7 @@ impl<T> CreateOrganizationProfileUseCase for T where
         + DependOnProfileRepository
         + DependOnProfileReadModel
         + DependOnTransactionManager
-        + DependOnProfileSigningKeyRepository
-        + DependOnSigningKeyGenerator
-        + DependOnPublicBaseUrl
-        + DependOnPasswordProvider
+        + CreateProfileSigningKeyUseCase
         + DependOnHomeLinkStore
 {
 }

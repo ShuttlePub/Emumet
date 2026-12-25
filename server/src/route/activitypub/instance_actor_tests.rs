@@ -35,7 +35,8 @@ async fn world() -> World {
     .with_password_provider(FilePasswordProvider::with_paths(
         password.path(),
         password.path(),
-    ));
+    ))
+    .await;
     let origin = InstanceOrigin::parse(module.public_base_url().as_str()).unwrap();
     let router = build_test_router(module.clone());
     World {

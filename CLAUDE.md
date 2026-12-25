@@ -99,7 +99,9 @@ Account / Profile creation and the start-up Profile key provisioning require a m
 - Production: `/run/secrets/master-key-password`
 - Development: `./master-key-password` (create manually, `chmod 600`)
 
-The instance actor (`{PUBLIC_BASE_URL}/ap/instance`, P1 post-relay signer) is provisioned at start-up with the same password: it creates the identity and its key only when neither exists and refuses to start on a different `PUBLIC_BASE_URL`, an undecryptable or damaged key (it never regenerates). See `docs/instance-identity.md`.
+Signing keys are RSA-3072 (aws-lc-rs). The first start registers the password as master key version 1 (`master_key_versions`: salt and an Argon2id fingerprint, never the password) and every key row records the version it is encrypted under. A process that cannot see the version of a stored key (the file was replaced by another password) starts degraded: it signs nothing, delivers nothing and regenerates nothing until the right file is back; a key whose ciphertext does not authenticate is marked undecryptable and is never regenerated. `<file>.next` is the slot of the next password. Start-up order: migration, capacity decision, version registration and first observation, instance actor, Profile keys, workers.
+
+The instance actor (`{PUBLIC_BASE_URL}/ap/instance`, P1 post-relay signer) is provisioned at start-up with the same password: it creates the identity and its key only when neither exists and refuses to start on a different `PUBLIC_BASE_URL` (it never regenerates a key it cannot decrypt). See `docs/instance-identity.md`.
 
 ## Architecture
 

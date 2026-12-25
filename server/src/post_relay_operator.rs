@@ -1,12 +1,7 @@
 //! Operator surface dispatched before logging, Snowflake initialization or AppModule.
 use crate::{error::StackTrace, post_relay_worker::PostRelayModule};
-use application::{
-    instance_identity::InstanceKeyCache, service::post_relay::delivery::RelayDelivery,
-};
-use driver::{
-    crypto::FilePasswordProvider, home_origin::HomeOriginAllowlist,
-    post_relay_delivery::HttpPostRelayTransport,
-};
+use application::service::post_relay::delivery::RelayDelivery;
+use driver::{home_origin::HomeOriginAllowlist, post_relay_delivery::HttpPostRelayTransport};
 use error_stack::Report;
 use kernel::interfaces::{
     config::PublicBaseUrl,
@@ -193,8 +188,10 @@ async fn execute(c: Command, url: &str, phase: &mut &'static str) -> Result<(), 
         Some(PostRelayModule {
             db: db.clone(),
             encryptor: driver::crypto::Argon2Encryptor::default(),
-            cache: Arc::new(InstanceKeyCache::default()),
-            password: FilePasswordProvider::new(),
+            key_runtime: application::key_ops::runtime::KeyRuntime::new(
+                Arc::new(driver::crypto::PasswordRing::from_default_files()),
+                application::key_ops::pool::KeyOpsPools::at_startup(),
+            ),
             origin: PublicBaseUrl::new(dotenvy::var("PUBLIC_BASE_URL").map_err(|_| invalid())?),
             transport: operator_transport()?,
         })
@@ -204,12 +201,26 @@ async fn execute(c: Command, url: &str, phase: &mut &'static str) -> Result<(), 
     *phase = "signing-key";
     if let Some(module) = &module {
         use application::instance_identity::UnlockInstanceSigningKeyUseCase;
+        // This process registers its own observation before it may unlock (it never initialises).
+        application::key_ops::observer::observe_once(module)
+            .await
+            .map_err(|_| invalid())?;
         module
             .unlock_instance_signing_key()
             .await
             .inspect_err(|e| {
                 use application::instance_identity::InstanceIdentityProblem as P;
+                use application::key_ops::signing::{unavailable, SigningUnavailable as U};
                 // Fixed labels only; never expose a key, password, SQL detail or path.
+                *phase = match unavailable(e) {
+                    Some(U::Undecryptable) => "signing-key-password-or-ciphertext",
+                    Some(U::Degraded | U::VersionUnavailable) => "signing-key-version-unavailable",
+                    Some(_) => "signing-key-unavailable",
+                    None => "",
+                };
+                if !phase.is_empty() {
+                    return;
+                }
                 *phase = e.frames().find_map(|f| f.downcast_ref::<P>()).map_or(
                     "signing-key-unavailable",
                     |p| match p {

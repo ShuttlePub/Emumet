@@ -54,7 +54,7 @@ pub(super) fn verify_cavage_signature(
     }
 
     if algorithm == "rsa-sha256" || algorithm == "hs2019" {
-        match crate::crypto::Rsa2048Verifier.verify(signing_string, signature, public_key_pem) {
+        match crate::crypto::RsaVerifier.verify(signing_string, signature, public_key_pem) {
             Ok(valid) => return Ok(valid),
             Err(rsa_error) if algorithm == "hs2019" => {
                 return crate::crypto::Ed25519Verifier

@@ -1,6 +1,6 @@
 //! Explicit opt-in release baseline: Q1 DB ports plus a real plain-HTTP control sender.
 use super::*;
-use crate::crypto::{Rsa2048PreparedSignerFactory, Rsa2048RawGenerator};
+use crate::crypto::{RsaPreparedSignerFactory, RsaRawGenerator};
 use kernel::interfaces::crypto::{PreparedSignerFactory, RawKeyGenerator, SigningAlgorithm};
 use std::sync::Arc;
 use std::time::Instant;
@@ -28,9 +28,9 @@ async fn s1_baseline_real_http() {
         .respond_with(ResponseTemplate::new(204))
         .mount(&peer)
         .await;
-    let raw = Rsa2048RawGenerator.generate_raw().unwrap();
-    let signer: Arc<dyn kernel::interfaces::crypto::PreparedSigner> = Rsa2048PreparedSignerFactory
-        .prepare(&raw.private_key_pem, SigningAlgorithm::Rsa2048)
+    let raw = RsaRawGenerator.generate_raw().unwrap();
+    let signer: Arc<dyn kernel::interfaces::crypto::PreparedSigner> = RsaPreparedSignerFactory
+        .prepare(&raw.private_key_pem, SigningAlgorithm::Rsa3072)
         .unwrap()
         .into();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();

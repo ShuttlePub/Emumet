@@ -206,7 +206,7 @@ JSON Schema cannot express these; a receiver MUST perform them:
 ## 5. Outer signature
 
 * Scheme: Cavage (draft-cavage-http-signatures), `algorithm="rsa-sha256"`: RSASSA-PKCS1-v1_5 with SHA-256,
-  RSA-2048 keys. RFC 9421 is not used for the outer request in P1.
+  RSA-2048 keys (see the amendment note of 2026-11-29 (key-lifecycle) at the end of this file: the instance key is RSA-3072). RFC 9421 is not used for the outer request in P1.
 * Signed components, exactly and in this order: `(request-target) host date digest`. A signature that
   covers fewer or other components is not accepted.
 * `Signature: keyId="{key id}",algorithm="rsa-sha256",headers="(request-target) host date digest",signature="{base64}"`
@@ -473,3 +473,35 @@ with the host repository, the host commit, the contract version and revision, an
 copied file written next to it. Snapshots are not edited independently. A change to this contract produces a
 new host commit (and a new revision, or a new version when the change is incompatible) and then new
 snapshots.
+
+### Amendment note (2026-11-29)
+
+Section 12 above is overridden in one respect by host decision D78
+(`intents/shuttlepub/decisions/2026-11-29-emumet-signing-api.md`, grill session `signing-api`, question `P1-prerelease`):
+until the production release of the whole service (declared by the operator, decision D79), the rule "version 1 is
+immutable and an incompatible change produces a new version" does not apply. An incompatible change may be made in
+place, in which case the host copy and both implementations are changed together. Versioning starts at the
+production-release declaration. The initial Emumet release (CalVer tag, GHCR) is a development artifact and is not the
+start of compatibility maintenance. No field, route or rule of revision 3 is changed by this note.
+
+Not decided (kept pending by `P1-prerelease`): the procedure that records the host commit and the SHA-256 of every file in a snapshot.
+The text of section 12 about writing them next to a snapshot stays as written until that decision.
+
+### Amendment note (2026-11-29, key-lifecycle)
+
+Two points are added by host decisions D100 and D96
+(`intents/shuttlepub/decisions/2026-11-29-emumet-key-lifecycle.md`, grill session `key-lifecycle`, questions `Q13` and `Q16`).
+The text above is not rewritten (section 5 gets only a reference to this note and a short summary of it).
+
+* **Key length (D100, Q13).** The instance key is RSA-3072. "RSA-2048 keys" in section 5 is to be read as RSA-3072 for the instance key.
+  As in the amendment note above, compatibility is not considered before the production release.
+* **Unknown keyId (D96, Q16).** When the receiver gets a `keyId` that it does not know, it fetches the instance actor document again.
+  This applies to the key selection in section 5 (`keyId` selection from the `publicKey` array) and step 2 of section 7.
+  The detailed rule (how many times, at what interval) is not decided by this note.
+  This note does not change the existing failure response (401 `unknown_key`, section 7).
+  The ShuttlePub side implements the re-fetch.
+* The rotation of the instance key (publish the new key first, wait for the receiver cache, then switch the signing key) is decided in D96 and does not need a new contract field.
+  The instance actor document keeps `publicKey` as an array.
+
+Not touched by this note: the snapshots and checksums kept in the Emumet repository, and the procedure that records them (kept pending by
+`P1-prerelease`). Whether the fixtures and signature vectors need a new key length is not checked here.

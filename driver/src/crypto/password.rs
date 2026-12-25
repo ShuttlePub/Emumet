@@ -59,6 +59,19 @@ impl FilePasswordProvider {
         }
     }
 
+    /// The configured paths: the secrets path and the fallback path.
+    pub fn paths(&self) -> (&str, &str) {
+        (&self.secrets_path, &self.fallback_path)
+    }
+
+    /// The provider of the `next` slot: the same two names plus `.next`.
+    pub fn next_slot(&self) -> Self {
+        Self {
+            secrets_path: format!("{}.next", self.secrets_path),
+            fallback_path: format!("{}.next", self.fallback_path),
+        }
+    }
+
     /// Create a provider with custom paths (useful for testing)
     pub fn with_paths<P1: AsRef<Path>, P2: AsRef<Path>>(
         secrets_path: P1,

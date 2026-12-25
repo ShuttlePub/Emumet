@@ -29,6 +29,20 @@ set -euo pipefail
 # ── Constants ────────────────────────────────────────────────────────────────
 SERVICE_TIMEOUT=120  # Max seconds to wait per service readiness
 
+# EMUMET_E2E_SUITE selects what runs against the started infrastructure:
+#   all           (default) the basic flow, the mock AP tests, Iceshrimp and Mastodon federation
+#   key-rotation  only the key lifecycle tests of E1 (K2-09): `key_rotation_mastodon` and
+#                 `key_rotation_iceshrimp`, each alone (`--exact`) and without `--nocapture`. With
+#                 KEY_ROTATION_RAW_DIR=<an existing private directory> the output and the exit
+#                 status of each go to `<dir>/<index>.log` and `<dir>/<index>.exit` and nothing
+#                 of it is printed (the `key-rotation-e2e` job publishes only what
+#                 e2e/key-evidence-summary.sh rebuilds from them).
+SUITE="${EMUMET_E2E_SUITE:-all}"
+case "$SUITE" in
+    all|key-rotation) ;;
+    *) echo "EMUMET_E2E_SUITE must be 'all' or 'key-rotation'" >&2; exit 2 ;;
+esac
+
 # ── Colors ──────────────────────────────────────────────────────────────────
 GREEN='\033[0;32m'; RED='\033[0;31m'; YELLOW='\033[0;33m'; NC='\033[0m'
 info()  { echo -e "${GREEN}[INFO]${NC} $1"; }
@@ -273,6 +287,7 @@ for i in $(seq 1 30); do
     sleep 2
 done
 
+if [ "$SUITE" = all ]; then
 # ── 10. Run basic flow E2E tests ─────────────────────────────────────────────
 # These test core CRUD operations through the external server.
 info "Running basic flow E2E tests (e2e_basic_flow)..."
@@ -312,6 +327,36 @@ else
     err "Mastodon federation test failed"
     kill $SERVER_PID 2>/dev/null
     exit 1
+fi
+
+fi
+
+# ── 13b. Key lifecycle tests (K2-09), only for EMUMET_E2E_SUITE=key-rotation ─────────────
+if [ "$SUITE" = key-rotation ]; then
+    key_rotation_failed=0
+    key_rotation_index=0
+    for key_rotation_test in key_rotation_mastodon key_rotation_iceshrimp; do
+        info "Running $key_rotation_test..."
+        set +e
+        if [ -n "${KEY_ROTATION_RAW_DIR:-}" ]; then
+            cargo test -p server --test e2e_ap_key_rotation -- --ignored --exact "$key_rotation_test" --test-threads=1 \
+                >"$KEY_ROTATION_RAW_DIR/$key_rotation_index.log" 2>&1
+        else
+            cargo test -p server --test e2e_ap_key_rotation -- --ignored --exact "$key_rotation_test" --test-threads=1
+        fi
+        key_rotation_status=$?
+        set -e
+        if [ -n "${KEY_ROTATION_RAW_DIR:-}" ]; then
+            echo "$key_rotation_status" >"$KEY_ROTATION_RAW_DIR/$key_rotation_index.exit"
+        fi
+        [ "$key_rotation_status" -eq 0 ] || key_rotation_failed=1
+        key_rotation_index=$((key_rotation_index + 1))
+    done
+    if [ "$key_rotation_failed" -ne 0 ]; then
+        err "Key lifecycle tests failed"
+        kill $SERVER_PID 2>/dev/null
+        exit 1
+    fi
 fi
 
 # ── 14. Cleanup ─────────────────────────────────────────────────────────────

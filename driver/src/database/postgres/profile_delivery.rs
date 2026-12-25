@@ -6,7 +6,7 @@ use kernel::interfaces::repository::{
     ProfileDeliveryJobRepository,
 };
 use kernel::prelude::entity::{
-    CancelledProfileDeliveryJob, ClaimedProfileDeliveryJob, DeliveryActivityType,
+    CancelledProfileDeliveryJob, ClaimedKeyUpdate, ClaimedProfileDeliveryJob, DeliveryActivityType,
     DeliveryAttemptOutcome, DeliveryClaimPolicy, DeliveryFailureReason, DeliveryResultClass,
     EnqueueOutcome, GraphActivityId, GraphInboxUrl, NewProfileDeliveryJob, ProfileDeliveryAttempt,
     ProfileDeliveryJob, ProfileDeliveryJobId, ProfileDeliveryJobState, ProfileFollowId, ProfileId,
@@ -20,7 +20,8 @@ const COLUMNS: &str = "id, sender_profile_id, activity_type, activity_id, target
                        follow_id, state, attempt_count, next_attempt_at, last_attempt_at, \
                        last_result, last_http_status, failure_reason, lease_owner, lease_token, \
                        lease_expires_at, delivered_at, cancelled_at, cancel_reason, created_at, \
-                       updated_at";
+                       updated_at, unauthorized_count, key_operation_id, key_unit_id, signing_key_id, \
+                       signing_key_revision, owner_gen";
 
 #[derive(sqlx::FromRow)]
 struct JobRow {
@@ -46,6 +47,12 @@ struct JobRow {
     cancel_reason: Option<String>,
     created_at: OffsetDateTime,
     updated_at: OffsetDateTime,
+    unauthorized_count: i32,
+    key_operation_id: Option<i64>,
+    key_unit_id: Option<i64>,
+    signing_key_id: Option<String>,
+    signing_key_revision: Option<i64>,
+    owner_gen: Option<i64>,
 }
 
 impl TryFrom<JobRow> for ProfileDeliveryJob {
@@ -269,6 +276,14 @@ impl ProfileDeliveryJobRepository for PostgresProfileDeliveryRepository {
                     AND (a.suspended_at IS NULL
                          OR (a.suspend_expires_at IS NOT NULL AND a.suspend_expires_at <= now()))
               )
+              -- CL1 (E1-R): an owner whose keys are locked for a rotation sends only the Update of that
+              -- rotation; everything else waits (it is not claimed and no attempt is consumed).
+              AND NOT EXISTS (
+                  SELECT 1 FROM key_owner_state s
+                  WHERE s.owner_kind = 'profile' AND s.owner_id = profile_delivery_jobs.sender_profile_id
+                    AND s.lock_op_id IS NOT NULL
+                    AND profile_delivery_jobs.key_operation_id IS DISTINCT FROM s.lock_op_id
+              )
             ORDER BY next_attempt_at ASC, id ASC
             LIMIT $2
             FOR UPDATE SKIP LOCKED
@@ -337,6 +352,29 @@ impl ProfileDeliveryJobRepository for PostgresProfileDeliveryRepository {
             .await
             .convert_error()?;
             let attempt_no = row.attempt_count;
+            let unauthorized_count = row.unauthorized_count;
+            let key_update = match (
+                row.key_operation_id,
+                row.key_unit_id,
+                row.signing_key_id.clone(),
+                row.signing_key_revision,
+                row.owner_gen,
+            ) {
+                (
+                    Some(operation_id),
+                    Some(unit_id),
+                    Some(signing_key_id),
+                    Some(signing_key_revision),
+                    Some(owner_gen),
+                ) => Some(ClaimedKeyUpdate {
+                    operation_id,
+                    unit_id,
+                    signing_key_id,
+                    signing_key_revision,
+                    owner_gen,
+                }),
+                _ => None,
+            };
             let lease_token = row.lease_token.clone().ok_or_else(|| {
                 Report::new(KernelError::Internal)
                     .attach_printable("claimed job has no lease token")
@@ -355,6 +393,8 @@ impl ProfileDeliveryJobRepository for PostgresProfileDeliveryRepository {
                 lease_owner: worker_id.to_owned(),
                 lease_token,
                 lease_expires_at,
+                unauthorized_count,
+                key_update,
             });
         }
         tx.commit().await.convert_error()?;
@@ -420,6 +460,37 @@ impl ProfileDeliveryJobRepository for PostgresProfileDeliveryRepository {
         };
         tx.commit().await.convert_error()?;
         Ok(result)
+    }
+
+    async fn defer_uncounted(
+        &self,
+        executor: &mut Self::Connection,
+        claim: &ClaimedProfileDeliveryJob,
+        now: OffsetDateTime,
+        delay: time::Duration,
+    ) -> error_stack::Result<bool, KernelError> {
+        let con: &mut PgConnection = executor;
+        let result = sqlx::query(
+            //language=postgresql
+            r#"
+            UPDATE profile_delivery_jobs
+            SET state = CASE WHEN attempt_count - 1 <= 0 THEN 'pending' ELSE 'retrying' END,
+                attempt_count = attempt_count - 1,
+                lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
+                next_attempt_at = $3 + make_interval(secs => $4),
+                updated_at = $3
+            WHERE id = $1 AND lease_token = $2 AND state = 'in_flight' AND attempt_count = $5
+            "#,
+        )
+        .bind(claim.id.as_ref())
+        .bind(&claim.lease_token)
+        .bind(now)
+        .bind(delay.as_seconds_f64())
+        .bind(claim.attempt_no)
+        .execute(con)
+        .await
+        .convert_error()?;
+        Ok(result.rows_affected() > 0)
     }
 
     async fn renew_lease(
@@ -810,6 +881,7 @@ async fn apply_outcome(
             r#"
             UPDATE profile_delivery_jobs SET
                 state = 'retrying', next_attempt_at = $5, last_result = $3, last_http_status = $4,
+                unauthorized_count = unauthorized_count + CASE WHEN $3 = 'http_unauthorized' THEN 1 ELSE 0 END,
                 lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL, updated_at = $2
             WHERE id = $1
             "#,

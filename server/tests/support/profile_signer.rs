@@ -40,7 +40,7 @@ pub async fn sign_as_profile(
         .decrypt(&encrypted, &password)
         .expect("decrypt the Profile key");
     HttpSignerImpl
-        .sign(request, &private_key, &key_id, &SigningAlgorithm::Rsa2048)
+        .sign(request, &private_key, &key_id, &SigningAlgorithm::Rsa3072)
         .await
         .expect("sign as Profile")
         .cavage_headers

@@ -177,6 +177,15 @@ impl Emumet {
                 .await
                 .is_ok_and(|r| r.status().is_success())
             {
+                // The JWKS cache warms up once after the listener is bound; the first request waits
+                // for that to end (the first test of the suite got a 401 "no JWKS key found" for a
+                // fresh token when its request raced the warm-up).
+                let warm = Instant::now();
+                while warm.elapsed() < Duration::from_secs(20)
+                    && !server.logs().contains("JWKS refresh")
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
                 return server;
             }
             assert!(
@@ -264,7 +273,20 @@ impl Emumet {
         let (status, body) = self
             .api("POST", "/api/v1/accounts", jwt, Some(json!({"name": format!("T1 {username}"), "is_bot": false, "profile_username": username})))
             .await;
-        assert_eq!(status, 201, "account creation: {body}");
+        // The warnings of the authentication middleware say why a request was refused (no token, key
+        // or claim is in them), so a 401 is explained without the whole server log.
+        let refused = self
+            .logs()
+            .lines()
+            .filter(|line| {
+                line.contains("auth_middleware")
+                    || line.contains("JWKS")
+                    || line.contains("Independent HTTP")
+            })
+            .take(12)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(status, 201, "account creation: {body}\n{refused}");
         (
             body["id"].as_str().unwrap().into(),
             body["profile_id"].as_str().unwrap().into(),
@@ -332,9 +354,9 @@ impl<'a> Inbound<'a> {
 
 impl RemotePeer {
     pub async fn start() -> Self {
-        use driver::crypto::Rsa2048RawGenerator;
+        use driver::crypto::RsaRawGenerator;
         use kernel::interfaces::crypto::RawKeyGenerator;
-        let keys = Rsa2048RawGenerator.generate_raw().unwrap();
+        let keys = RsaRawGenerator.generate_raw().unwrap();
         let server = MockServer::start().await;
         let actor = format!("{}/actor", server.uri());
         let key_id = format!("{actor}#key");
@@ -409,7 +431,7 @@ impl RemotePeer {
                     },
                     &self.private_pem,
                     &self.key_id,
-                    &SigningAlgorithm::Rsa2048,
+                    &SigningAlgorithm::Rsa3072,
                 )
                 .await
                 .unwrap()

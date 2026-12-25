@@ -13,12 +13,16 @@
 //!
 //! Every URL is derived from the configured public origin, never from a request `Host`.
 
+use crate::key_ops::observer::KeyObserving;
+use crate::key_ops::signing::{
+    select_from_view, unavailable, KeySigning, KeyTarget, KeyView, SigningUnavailable,
+};
+use crate::key_ops::write::{ensure_eligible, retry_key_write};
 use error_stack::Report;
 use kernel::activitypub::InstanceActor;
 use kernel::interfaces::config::DependOnPublicBaseUrl;
 use kernel::interfaces::crypto::{
-    DependOnKeyEncryptor, DependOnPasswordProvider, DependOnPreparedSignerFactory,
-    DependOnSignatureVerifier, DependOnSigningKeyGenerator, KeyEncryptor, PasswordProvider,
+    DependOnPreparedSignerFactory, DependOnSignatureVerifier, DependOnSigningKeyGenerator,
     PreparedSigner, PreparedSignerFactory, SignatureVerifier, SigningAlgorithm,
     SigningKeyGenerator,
 };
@@ -26,16 +30,16 @@ use kernel::interfaces::database::{
     DatabaseConnection, DependOnTransactionManager, TransactionManager,
 };
 use kernel::interfaces::repository::{
-    DependOnInstanceIdentityRepository, InstanceIdentityRepository,
+    is_version_unavailable, DependOnInstanceIdentityRepository, InstanceIdentityRepository,
+    MasterKeyRepository,
 };
 use kernel::prelude::entity::{
-    InstanceIdentity, InstanceOrigin, InstanceSigningKey, InstanceSigningKeyId,
+    InstanceIdentity, InstanceOrigin, InstanceSigningKey, InstanceSigningKeyId, KeyLifecycle,
 };
 use kernel::KernelError;
 use std::fmt::{Debug, Display, Formatter};
 use std::future::Future;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 /// Why the stored instance identity was refused. Attached to the error so that callers and tests
 /// can tell the cases apart; none of them is repaired automatically.
@@ -71,7 +75,7 @@ impl Display for InstanceIdentityProblem {
             Self::NoActiveKey => "the instance identity has no active signing key",
             Self::MultipleActiveKeys => "the instance identity has more than one active key",
             Self::KeyIdUriMismatch => "a stored instance key id differs from the one derived from the origin",
-            Self::UnsupportedAlgorithm => "the instance signing key does not use RSA-2048",
+            Self::UnsupportedAlgorithm => "the instance signing key does not use RSA-3072",
             Self::UndecryptableKey => {
                 "the instance private key cannot be decrypted with the configured master key password"
             }
@@ -108,34 +112,28 @@ pub fn select_active_key<'a>(
     if active.next().is_some() {
         return Err(refuse(InstanceIdentityProblem::MultipleActiveKeys));
     }
-    if *key.algorithm() != SigningAlgorithm::Rsa2048 {
+    if *key.algorithm() != SigningAlgorithm::Rsa3072 {
         return Err(refuse(InstanceIdentityProblem::UnsupportedAlgorithm));
     }
     Ok(key)
 }
 
 // ---------------------------------------------------------------------------
-// In-process cache of the unlocked key (plan 7.2)
+// The unlocked key
 // ---------------------------------------------------------------------------
 
-/// Default cap of the cache: the active key and, during a later rotation, the previous one.
-pub const INSTANCE_KEY_CACHE_MAX_ENTRIES: usize = 2;
-/// Default lifetime of a cached entry.
-pub const INSTANCE_KEY_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
-
 /// The unlocked instance signing key: the private key is decrypted **and parsed once** into a
-/// [`PreparedSigner`], so signing with it neither runs the KDF nor parses the PEM again. The PEM
-/// is not kept; the parsed key lives in memory only (it zeroizes itself on drop) and `Debug`
-/// never prints it.
+/// [`PreparedSigner`], so signing with it neither runs the KDF nor parses the PEM again. The parsed
+/// key lives in memory only (it zeroizes itself on drop) and `Debug` never prints it.
 ///
-/// This is the handle boundary of K2: a revoked or retired key is replaced by loading another
+/// This is the handle boundary of K2: a revoked or retired key is replaced by selecting another
 /// handle under a different key id / revision, and nothing else holds key material.
 pub struct UnlockedInstanceSigningKey {
     key_id: InstanceSigningKeyId,
     revision: i64,
     key_id_uri: String,
     algorithm: SigningAlgorithm,
-    signer: Box<dyn PreparedSigner>,
+    signer: Arc<dyn PreparedSigner>,
 }
 
 impl UnlockedInstanceSigningKey {
@@ -173,109 +171,6 @@ impl Debug for UnlockedInstanceSigningKey {
     }
 }
 
-struct CacheEntry {
-    key_id: InstanceSigningKeyId,
-    revision: i64,
-    loaded_at: Instant,
-    key: Arc<UnlockedInstanceSigningKey>,
-}
-
-/// Bounded in-process cache of unlocked instance keys.
-///
-/// * at most `max_entries` entries, keyed by key id **and** revision, so a changed key state is a
-///   different entry (the oldest entry is evicted when the cap is exceeded);
-/// * an entry lives at most `ttl`; afterwards the key is unlocked again from the database and a
-///   failure then is an error, an expired entry is never used;
-/// * a miss is single-flight: the cache lock is held while loading, so concurrent callers wait for
-///   one load (one KDF run) and see the entry it produced.
-///
-/// The TTL bounds how long a key revoked in the database can still be used by a process that has
-/// it cached. It is not an emergency revocation mechanism: revocation, with its notification and
-/// invalidation, is K2 (the revision in the cache key is the hook for it).
-pub struct InstanceKeyCache {
-    max_entries: usize,
-    ttl: Duration,
-    entries: tokio::sync::Mutex<Vec<CacheEntry>>,
-}
-
-impl Default for InstanceKeyCache {
-    fn default() -> Self {
-        Self::new(INSTANCE_KEY_CACHE_MAX_ENTRIES, INSTANCE_KEY_CACHE_TTL)
-    }
-}
-
-impl InstanceKeyCache {
-    pub fn new(max_entries: usize, ttl: Duration) -> Self {
-        Self {
-            max_entries: max_entries.max(1),
-            ttl,
-            entries: tokio::sync::Mutex::new(Vec::new()),
-        }
-    }
-
-    pub async fn get_or_try_load<F, Fut>(
-        &self,
-        key_id: &InstanceSigningKeyId,
-        revision: i64,
-        load: F,
-    ) -> error_stack::Result<Arc<UnlockedInstanceSigningKey>, KernelError>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = error_stack::Result<UnlockedInstanceSigningKey, KernelError>>,
-    {
-        self.get_or_try_load_at(Instant::now(), key_id, revision, load)
-            .await
-    }
-
-    pub(crate) async fn get_or_try_load_at<F, Fut>(
-        &self,
-        now: Instant,
-        key_id: &InstanceSigningKeyId,
-        revision: i64,
-        load: F,
-    ) -> error_stack::Result<Arc<UnlockedInstanceSigningKey>, KernelError>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = error_stack::Result<UnlockedInstanceSigningKey, KernelError>>,
-    {
-        let mut entries = self.entries.lock().await;
-        let ttl = self.ttl;
-        entries.retain(|entry| now.saturating_duration_since(entry.loaded_at) < ttl);
-        if let Some(entry) = entries
-            .iter()
-            .find(|entry| &entry.key_id == key_id && entry.revision == revision)
-        {
-            return Ok(entry.key.clone());
-        }
-        let key = Arc::new(load().await?);
-        entries.push(CacheEntry {
-            key_id: key_id.clone(),
-            revision,
-            loaded_at: now,
-            key: key.clone(),
-        });
-        while entries.len() > self.max_entries {
-            let oldest = entries
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, entry)| entry.loaded_at)
-                .map(|(index, _)| index)
-                .expect("a non-empty cache has an oldest entry");
-            entries.remove(oldest);
-        }
-        Ok(key)
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn len(&self) -> usize {
-        self.entries.lock().await.len()
-    }
-}
-
-pub trait DependOnInstanceKeyCache: Sync + Send {
-    fn instance_key_cache(&self) -> &InstanceKeyCache;
-}
-
 // ---------------------------------------------------------------------------
 // Unlock
 // ---------------------------------------------------------------------------
@@ -283,19 +178,12 @@ pub trait DependOnInstanceKeyCache: Sync + Send {
 const SELF_CHECK_PAYLOAD: &[u8] = b"emumet instance key self check";
 
 pub trait UnlockInstanceSigningKeyUseCase:
-    'static
-    + Sync
-    + Send
-    + DependOnInstanceIdentityRepository
-    + DependOnKeyEncryptor
-    + DependOnPreparedSignerFactory
-    + DependOnSignatureVerifier
-    + DependOnPasswordProvider
-    + DependOnPublicBaseUrl
-    + DependOnInstanceKeyCache
+    KeySigning + DependOnPreparedSignerFactory + DependOnSignatureVerifier + DependOnPublicBaseUrl
 {
-    /// The unlocked active key. The KDF runs only on a cache miss (first use or after the TTL);
-    /// a decryption failure is an error and never triggers a new key.
+    /// The unlocked active key. The KDF runs only on a cache miss (first use or after the TTL), on
+    /// the decrypt pool, under the master key password version the key is written under. A key that
+    /// cannot sign right now fails with a [`SigningUnavailable`] reason (see
+    /// [`unavailable`]): no key is ever generated to replace it.
     fn unlock_instance_signing_key(
         &self,
     ) -> impl Future<Output = error_stack::Result<Arc<UnlockedInstanceSigningKey>, KernelError>> + Send
@@ -312,22 +200,31 @@ pub trait UnlockInstanceSigningKeyUseCase:
                         .attach_printable("the instance identity has not been provisioned")
                 })?;
             let keys = repository.find_signing_keys(&mut executor).await?;
-            drop(executor);
             let key = select_active_key(&origin, &identity, &keys)?;
-            self.instance_key_cache()
-                .get_or_try_load(key.id(), *key.revision(), || async {
-                    let password = self.password_provider().get_password()?;
-                    let private_key_pem = self
-                        .key_encryptor()
-                        .decrypt(key.encrypted_private_key(), &password)
-                        .map_err(|e| e.attach_printable(InstanceIdentityProblem::UndecryptableKey))
-                        .map_err(|e| e.change_context(KernelError::Internal))?;
-                    // Parsed once here; the PEM is dropped (and zeroized) at the end of this block.
-                    let signer = self
-                        .prepared_signer_factory()
-                        .prepare(&private_key_pem, *key.algorithm())
-                        .map_err(|e| e.attach_printable(InstanceIdentityProblem::UnparsableKey))?;
-                    drop(private_key_pem);
+            let view = KeyView {
+                owner: crate::key_ops::signing::SigningOwner::Instance,
+                target: KeyTarget::Instance(key.id().clone()),
+                revision: *key.revision(),
+                key_id_uri: key.key_id_uri.clone(),
+                algorithm: *key.algorithm(),
+                pw_version: key.lifecycle.pw_version,
+                encrypted: key.encrypted_private_key().clone(),
+                marked: key.lifecycle.is_marked(),
+            };
+            let selection = select_from_view(self, &mut executor, Some(view)).await?;
+            drop(executor);
+
+            let signer = match selection.material.prepared() {
+                Some(signer) => signer.clone(),
+                None => {
+                    // Parsed once here; the PEM stays in the cache entry (zeroized on drop).
+                    let signer: Arc<dyn PreparedSigner> = Arc::from(
+                        self.prepared_signer_factory()
+                            .prepare(selection.material.pem(), *key.algorithm())
+                            .map_err(|e| {
+                                e.attach_printable(InstanceIdentityProblem::UnparsableKey)
+                            })?,
+                    );
                     let signature = signer.sign(SELF_CHECK_PAYLOAD).map_err(|e| {
                         e.attach_printable(InstanceIdentityProblem::KeyPairMismatch)
                     })?;
@@ -342,30 +239,25 @@ pub trait UnlockInstanceSigningKeyUseCase:
                     if !matches {
                         return Err(refuse(InstanceIdentityProblem::KeyPairMismatch));
                     }
-                    Ok(UnlockedInstanceSigningKey {
-                        key_id: key.id().clone(),
-                        revision: *key.revision(),
-                        key_id_uri: key.key_id_uri.clone(),
-                        algorithm: *key.algorithm(),
-                        signer,
-                    })
-                })
-                .await
+                    selection.material.attach_prepared(signer).clone()
+                }
+            };
+            Ok(Arc::new(UnlockedInstanceSigningKey {
+                key_id: key.id().clone(),
+                revision: *key.revision(),
+                key_id_uri: key.key_id_uri.clone(),
+                algorithm: *key.algorithm(),
+                signer,
+            }))
         }
     }
 }
 
 impl<T> UnlockInstanceSigningKeyUseCase for T where
-    T: 'static
-        + Sync
-        + Send
-        + DependOnInstanceIdentityRepository
-        + DependOnKeyEncryptor
+    T: KeySigning
         + DependOnPreparedSignerFactory
         + DependOnSignatureVerifier
-        + DependOnPasswordProvider
         + DependOnPublicBaseUrl
-        + DependOnInstanceKeyCache
 {
 }
 
@@ -380,6 +272,13 @@ pub struct InstanceIdentityReport {
     pub created: bool,
     /// The `keyId` of the active key.
     pub key_id_uri: String,
+    /// Why the key could not be unlocked at start-up, when it could not (the process keeps
+    /// running; instance signing fails with this reason until it can).
+    pub unavailable: Option<SigningUnavailable>,
+    /// The identity does not exist yet and could not be created because the write version is not
+    /// visible to this process while versioned key ciphertext exists (E1-P IN6): the start-up goes
+    /// on and the caller repeats the call once a version is visible. `key_id_uri` is empty.
+    pub deferred: bool,
 }
 
 pub trait EnsureInstanceIdentityUseCase:
@@ -387,10 +286,10 @@ pub trait EnsureInstanceIdentityUseCase:
     + Clone
     + Sync
     + Send
+    + KeyObserving
     + DependOnTransactionManager
     + DependOnInstanceIdentityRepository
     + DependOnSigningKeyGenerator
-    + DependOnPasswordProvider
     + DependOnPublicBaseUrl
     + UnlockInstanceSigningKeyUseCase
 {
@@ -398,46 +297,138 @@ pub trait EnsureInstanceIdentityUseCase:
     /// stored state is usable: the origin matches, exactly one active key, its private part is
     /// decryptable and belongs to the public key. The unlocked key is left in the cache.
     ///
-    /// Any inconsistency is an error. In particular an undecryptable or damaged key is **not** a
-    /// missing key: no new key is generated and the existing rows are left untouched.
+    /// Any structural inconsistency is an error. An undecryptable key or a master key password
+    /// version this process cannot see is **not** a missing key: nothing is regenerated, the existing
+    /// rows are left untouched and the report carries the reason (E1-P IN7).
     fn ensure_instance_identity(
         &self,
     ) -> impl Future<Output = error_stack::Result<InstanceIdentityReport, KernelError>> + Send + '_
     {
         async move {
             let origin = InstanceOrigin::parse(self.public_base_url().as_str())?;
-            let deps = self.clone();
-            let created = self
-                .transaction_manager()
-                .transaction(move |executor| {
-                    Box::pin(async move {
-                        let repository = deps.instance_identity_repository();
-                        repository.lock_provisioning(executor).await?;
-                        let identity = repository.find_identity(executor).await?;
-                        let keys = repository.find_signing_keys(executor).await?;
-                        match identity {
-                            Some(identity) => {
-                                select_active_key(&origin, &identity, &keys)?;
-                                Ok(false)
+            let created = {
+                let mut executor = self.database_connection().connection().await?;
+                let repository = self.instance_identity_repository();
+                let identity = repository.find_identity(&mut executor).await?;
+                let keys = repository.find_signing_keys(&mut executor).await?;
+                drop(executor);
+                match identity {
+                    Some(identity) => {
+                        select_active_key(&origin, &identity, &keys)?;
+                        false
+                    }
+                    None if !keys.is_empty() => {
+                        return Err(refuse(InstanceIdentityProblem::KeysWithoutIdentity));
+                    }
+                    None => match self.create_instance_identity(&origin).await {
+                        Ok(created) => created,
+                        Err(report) if is_version_unavailable(&report) => {
+                            let versioned = {
+                                let mut executor = self.database_connection().connection().await?;
+                                !self
+                                    .master_key_repository()
+                                    .active_key_versions(&mut executor)
+                                    .await?
+                                    .is_empty()
+                            };
+                            if !versioned {
+                                return Err(report);
                             }
-                            None if !keys.is_empty() => {
-                                Err(refuse(InstanceIdentityProblem::KeysWithoutIdentity))
-                            }
-                            None => {
-                                let password = deps.password_provider().get_password()?;
-                                let key_pair = deps.signing_key_generator().generate(&password)?;
+                            tracing::warn!(
+                                "the instance identity is not created yet: no master key version this \
+                                 process can write is visible; it is retried when one is"
+                            );
+                            return Ok(InstanceIdentityReport {
+                                created: false,
+                                key_id_uri: String::new(),
+                                unavailable: Some(SigningUnavailable::NoActiveKey),
+                                deferred: true,
+                            });
+                        }
+                        Err(report) => return Err(report),
+                    },
+                }
+            };
+            let key_id_uri = {
+                let mut executor = self.database_connection().connection().await?;
+                let repository = self.instance_identity_repository();
+                let identity = repository
+                    .find_identity(&mut executor)
+                    .await?
+                    .ok_or_else(|| refuse(InstanceIdentityProblem::KeysWithoutIdentity))?;
+                let keys = repository.find_signing_keys(&mut executor).await?;
+                select_active_key(&origin, &identity, &keys)?
+                    .key_id_uri
+                    .clone()
+            };
+            match self.unlock_instance_signing_key().await {
+                Ok(_) => Ok(InstanceIdentityReport {
+                    created,
+                    key_id_uri,
+                    unavailable: None,
+                    deferred: false,
+                }),
+                Err(report) => match unavailable(&report) {
+                    Some(reason) => {
+                        tracing::warn!(%reason, "the instance signing key cannot be unlocked");
+                        Ok(InstanceIdentityReport {
+                            created,
+                            key_id_uri,
+                            unavailable: Some(reason),
+                            deferred: false,
+                        })
+                    }
+                    None => Err(report),
+                },
+            }
+        }
+    }
+
+    /// W4: the identity and its first key in one transaction, the key prepared before it under the
+    /// write version. Returns whether this call created them (another process may have won).
+    fn create_instance_identity<'a>(
+        &'a self,
+        origin: &'a InstanceOrigin,
+    ) -> impl Future<Output = error_stack::Result<bool, KernelError>> + Send + 'a {
+        async move {
+            retry_key_write(self, |ticket| {
+                let deps = self.clone();
+                let origin = origin.clone();
+                async move {
+                    let worker = deps.clone();
+                    let key_pair = deps
+                        .key_runtime()
+                        .pools()
+                        .run_key(move || worker.signing_key_generator().generate(&ticket.password))
+                        .await
+                        .map_err(|e| {
+                            Report::new(KernelError::Internal)
+                                .attach_printable(format!("key generation task failed: {e}"))
+                        })??;
+                    let version = ticket.version;
+                    let tx_deps = deps.clone();
+                    deps.transaction_manager()
+                        .transaction(move |executor| {
+                            let deps = tx_deps;
+                            Box::pin(async move {
+                                let repository = deps.instance_identity_repository();
+                                repository.lock_provisioning(executor).await?;
+                                if repository.find_identity(executor).await?.is_some() {
+                                    return Ok(false);
+                                }
                                 let now = time::OffsetDateTime::now_utc();
                                 let key_id = InstanceSigningKeyId::generate();
                                 let signing_key = InstanceSigningKey::new(
                                     key_id.clone(),
                                     1,
                                     deps.signing_key_generator().algorithm(),
-                                    key_pair.encrypted_private_key,
+                                    Some(key_pair.encrypted_private_key),
                                     key_pair.public_key_pem,
                                     origin.key_id_uri(&key_id),
                                     now,
                                     None,
                                     None,
+                                    KeyLifecycle::new_active(now, version),
                                 );
                                 repository
                                     .create_identity(
@@ -448,17 +439,14 @@ pub trait EnsureInstanceIdentityUseCase:
                                 repository
                                     .create_signing_key(executor, &signing_key)
                                     .await?;
+                                ensure_eligible(&deps, executor).await?;
                                 Ok(true)
-                            }
-                        }
-                    })
-                })
-                .await?;
-            let unlocked = self.unlock_instance_signing_key().await?;
-            Ok(InstanceIdentityReport {
-                created,
-                key_id_uri: unlocked.key_id_uri().to_string(),
+                            })
+                        })
+                        .await
+                }
             })
+            .await
         }
     }
 }
@@ -468,10 +456,10 @@ impl<T> EnsureInstanceIdentityUseCase for T where
         + Clone
         + Sync
         + Send
+        + KeyObserving
         + DependOnTransactionManager
         + DependOnInstanceIdentityRepository
         + DependOnSigningKeyGenerator
-        + DependOnPasswordProvider
         + DependOnPublicBaseUrl
         + UnlockInstanceSigningKeyUseCase
 {

@@ -139,7 +139,7 @@ async fn create_profile_key(
                     executor,
                     profile_id,
                     &nanoid,
-                    SigningAlgorithm::Rsa2048,
+                    SigningAlgorithm::Rsa3072,
                 )
                 .await
             })
@@ -422,11 +422,11 @@ async fn profile_key_signs_and_exposes_its_public_key() {
     let created = create_account(&env, Some(unique_username())).await.unwrap();
     let key = create_profile_key(&env, &created).await.unwrap();
 
-    let expected_key_id = format!(
-        "https://example.com/ap/profiles/{}#main-key",
+    let expected_prefix = format!(
+        "https://example.com/ap/profiles/{}#key-",
         created.profile_nanoid.as_ref()
     );
-    assert_eq!(key.key_id_uri, expected_key_id);
+    assert!(key.key_id_uri.starts_with(&expected_prefix), "{}", key.key_id_uri);
     assert_eq!(key.profile_id(), &created.profile_id);
 
     // A second active key for the same Profile is refused (no silent identity replacement).
@@ -530,7 +530,7 @@ async fn actor_document_and_webfinger_point_at_the_profile() {
     assert_eq!(actor.outbox, format!("{actor_id}/outbox"));
     assert_eq!(actor.followers, format!("{actor_id}/followers"));
     assert_eq!(actor.following, format!("{actor_id}/following"));
-    assert_eq!(actor.public_key.id, format!("{actor_id}#main-key"));
+    assert_eq!(actor.public_key.id, key.key_id_uri);
     assert_eq!(actor.public_key.owner, actor_id);
     assert_eq!(actor.public_key.public_key_pem, key.public_key_pem);
 

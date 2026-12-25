@@ -1,9 +1,12 @@
+use crate::key_ops::observer::start_key_engine;
+use crate::key_ops::pool::KeyOpsPools;
+use crate::key_ops::runtime::{DependOnKeyRuntime, KeyRuntime};
 use crate::profile_signing_key::CreateProfileSigningKeyUseCase;
 use crate::service::profile_relationship::{
     DeliverProfileActivitiesUseCase, ProfileDeliveryCycleReport, ProfileDeliveryEnv,
 };
 use crate::service::session_context::OrganizationContext;
-use driver::crypto::{Argon2Encryptor, FilePasswordProvider, Rsa2048RawGenerator};
+use driver::crypto::{Argon2Encryptor, PasswordRing, RsaRawGenerator};
 use driver::database::isolated_db::IsolatedDatabase;
 use driver::database::PostgresDatabase;
 use driver::http_signing::HttpSignerImpl;
@@ -11,9 +14,7 @@ use driver::profile_delivery::{
     HttpProfileDeliverySender, HttpRemoteActorResolver, ProfileDeliveryNetworkSettings,
 };
 use kernel::interfaces::config::{DependOnPublicBaseUrl, PublicBaseUrl};
-use kernel::interfaces::crypto::{
-    DependOnKeyEncryptor, DependOnPasswordProvider, DependOnRawKeyGenerator, SigningAlgorithm,
-};
+use kernel::interfaces::crypto::{DependOnKeyEncryptor, DependOnRawKeyGenerator, SigningAlgorithm};
 use kernel::interfaces::database::{
     DatabaseConnection, DependOnTransactionManager, TransactionManager,
 };
@@ -45,8 +46,8 @@ pub(super) const LOCAL_BASE: &str = "https://local.example";
 #[derive(Clone)]
 pub(super) struct TestModule {
     database: PostgresDatabase,
-    password_provider: Arc<FilePasswordProvider>,
-    raw_key_generator: Arc<Rsa2048RawGenerator>,
+    key_runtime: Arc<KeyRuntime>,
+    raw_key_generator: Arc<RsaRawGenerator>,
     key_encryptor: Arc<Argon2Encryptor>,
     http_signer: HttpSignerImpl,
     public_base_url: PublicBaseUrl,
@@ -56,15 +57,14 @@ pub(super) struct TestModule {
 
 kernel::impl_database_delegation!(TestModule, database, PostgresDatabase);
 
-impl DependOnPasswordProvider for TestModule {
-    type PasswordProvider = FilePasswordProvider;
-    fn password_provider(&self) -> &Self::PasswordProvider {
-        self.password_provider.as_ref()
+impl DependOnKeyRuntime for TestModule {
+    fn key_runtime(&self) -> &Arc<KeyRuntime> {
+        &self.key_runtime
     }
 }
 
 impl DependOnRawKeyGenerator for TestModule {
-    type RawKeyGenerator = Rsa2048RawGenerator;
+    type RawKeyGenerator = RsaRawGenerator;
     fn raw_key_generator(&self) -> &Self::RawKeyGenerator {
         self.raw_key_generator.as_ref()
     }
@@ -137,11 +137,14 @@ impl Env {
         std::fs::write(password.path(), b"profile-relationship-password").unwrap();
         let module = TestModule {
             database: iso.database.clone(),
-            password_provider: Arc::new(FilePasswordProvider::with_paths(
-                password.path(),
-                password.path(),
-            )),
-            raw_key_generator: Arc::new(Rsa2048RawGenerator),
+            key_runtime: KeyRuntime::new(
+                Arc::new(PasswordRing::with_paths(
+                    password.path().to_string_lossy(),
+                    password.path().to_string_lossy(),
+                )),
+                KeyOpsPools::new(2),
+            ),
+            raw_key_generator: Arc::new(RsaRawGenerator),
             key_encryptor: Arc::new(Argon2Encryptor::default()),
             http_signer: HttpSignerImpl,
             public_base_url: PublicBaseUrl::new(LOCAL_BASE.to_string()),
@@ -150,6 +153,9 @@ impl Env {
             ),
             resolver: Arc::new(HttpRemoteActorResolver::allowing_insecure_loopback()),
         };
+        start_key_engine(&module)
+            .await
+            .expect("the key engine starts");
         Self {
             iso,
             module,
@@ -386,7 +392,7 @@ impl Env {
                         executor,
                         profile_id,
                         &nanoid,
-                        SigningAlgorithm::Rsa2048,
+                        SigningAlgorithm::Rsa3072,
                     )
                     .await
                 })
@@ -394,6 +400,24 @@ impl Env {
             .await
             .unwrap();
         key.public_key_pem.clone()
+    }
+
+    /// The keyId the Profile's active key is published and signs under: the stored value
+    /// (`{actor}#key-{opaque}`), never a fixed string.
+    pub async fn stored_key_id(&self, nanoid: &str) -> String {
+        let key_id: String = sqlx::query_scalar(
+            "SELECT key_id_uri FROM profile_signing_keys WHERE key_id_uri LIKE $1 \
+             AND activated_at IS NOT NULL AND retired_at IS NULL AND revoked_at IS NULL",
+        )
+        .bind(format!("%/ap/profiles/{nanoid}#key-%"))
+        .fetch_one(&self.iso.pool)
+        .await
+        .unwrap();
+        assert!(
+            key_id.starts_with(&format!("{LOCAL_BASE}/ap/profiles/{nanoid}#key-")),
+            "{key_id}"
+        );
+        key_id
     }
 
     pub async fn job(&self, id: &ProfileDeliveryJobId) -> ProfileDeliveryJob {

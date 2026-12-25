@@ -304,6 +304,26 @@ where
         };
         let key = match key_result {
             Ok(k) => k,
+            Err(error)
+                if matches!(
+                    crate::key_ops::signing::unavailable(&error),
+                    Some(
+                        crate::key_ops::signing::SigningUnavailable::Degraded
+                            | crate::key_ops::signing::SigningUnavailable::VersionUnavailable
+                    )
+                ) =>
+            {
+                // The process cannot read the instance key (degraded, or its master key password
+                // version is not visible): nothing is sent and the attempt is not counted. The job
+                // is held and becomes due again (E1 DG3).
+                let _slot = self.db_slot().await;
+                let d = self.deps.clone();
+                return self
+                    .transaction(move |c| {
+                        Box::pin(async move { d.post_relay_store().hold(c, &lease).await })
+                    })
+                    .await;
+            }
             Err(_) => {
                 return self
                     .record(

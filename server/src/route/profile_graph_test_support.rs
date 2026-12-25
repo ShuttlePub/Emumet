@@ -344,7 +344,10 @@ impl GraphWorld {
         if !actor {
             // Creation always gives a Profile its username and key; tests that need a Profile
             // that is not an actor (a pre-cutover Profile) strip both.
-            sqlx::query("DELETE FROM profile_signing_keys WHERE profile_id = $1")
+            sqlx::query(
+                "UPDATE profile_signing_keys SET revoked_at = NOW(), encrypted_private_key = NULL, \
+                 erased_at = NOW(), revision = revision + 1 WHERE profile_id = $1",
+            )
                 .bind(profile.id.as_ref())
                 .execute(self.pool())
                 .await
@@ -435,6 +438,14 @@ pub(crate) fn peer_private_pem() -> &'static [u8] {
     &PEER_KEYS.private_pem
 }
 
+pub(crate) fn peer_public_pem() -> &'static str {
+    &PEER_KEYS.public_pem
+}
+
+pub(crate) fn stranger_public_pem() -> &'static str {
+    &STRANGER_KEYS.public_pem
+}
+
 impl RemotePeer {
     /// Registered peer: its key verifies, and its actor document (inbox) resolves.
     pub fn new() -> Self {
@@ -449,6 +460,16 @@ impl RemotePeer {
         let peer = Self::unresolved_at(actor_url);
         peer.register_actor_document();
         peer
+    }
+
+    /// Peer that is only served over HTTP at `actor_url` (K2-07): nothing is injected, so the
+    /// signing key and the inbox are found through the actor document the test serves.
+    pub fn over_http(actor_url: &str) -> Self {
+        Self {
+            key_id: format!("{actor_url}#main-key"),
+            inbox_url: format!("{actor_url}/inbox"),
+            actor_url: actor_url.to_string(),
+        }
     }
 
     /// Peer whose key verifies but whose actor document cannot be resolved (no inbox known).
@@ -656,7 +677,7 @@ impl RemotePeer {
                     },
                     private_pem,
                     key_id,
-                    &SigningAlgorithm::Rsa2048,
+                    &SigningAlgorithm::Rsa3072,
                 )
                 .await
                 .expect("signing failed");

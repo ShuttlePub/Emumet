@@ -1,7 +1,7 @@
 {
   "note": "Snapshot of the canonical contract. Do not edit these files in this repository: change the host copy, then re-snapshot. The C0 contract test recomputes every checksum.",
   "host_repo": "ShuttlePub/host",
-  "host_commit": "b068e1601b7a5f3f91276e53de5c3d697c7bee1e",
+  "host_commit": "e3654ab54dc4357806f6f2791717a03f5d671b3d",
   "contract": "emumet-post-relay",
   "version": "v1",
   "revision": 3,
@@ -9,7 +9,7 @@
     {
       "host_path": "intents/shuttlepub/contracts/emumet-post-relay/v1.md",
       "path": "post-relay-v1.md",
-      "sha256": "2bb845990b067b89621558e095f9337a40a10247e2eec27bd7077039c46c2a1c"
+      "sha256": "4fbb7a0b322aeb174fe4d70350017e59a81d5699eaa25db14f15f260da933a0a"
     },
     {
       "host_path": "intents/shuttlepub/contracts/emumet-post-relay/v1.schema.json",

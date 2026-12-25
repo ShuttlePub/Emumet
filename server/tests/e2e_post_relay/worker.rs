@@ -3,7 +3,11 @@
 //! sender is switched off, so the stop points are deterministic and the revokers are the real
 //! server API / projector.
 use super::stack::PUBLIC;
-use application::instance_identity::{DependOnInstanceKeyCache, InstanceKeyCache};
+use application::key_ops::{
+    observer::observe_once,
+    pool::KeyOpsPools,
+    runtime::{DependOnKeyRuntime, KeyRuntime},
+};
 use application::service::post_relay::delivery::{DeliveryPause, RelayDelivery};
 use driver::crypto::*;
 use driver::database::PostgresDatabase;
@@ -17,22 +21,19 @@ use kernel::interfaces::{
 };
 use kernel::prelude::entity::ProfileId;
 use std::sync::Arc;
-use std::time::Duration;
 
 #[derive(Clone)]
 pub struct TestModule {
     pub db: PostgresDatabase,
-    password: FilePasswordProvider,
-    cache: Arc<InstanceKeyCache>,
+    key_runtime: Arc<KeyRuntime>,
     encryptor: Argon2Encryptor,
     origin: PublicBaseUrl,
     transport: HttpPostRelayTransport,
 }
 kernel::impl_database_delegation!(TestModule, db, PostgresDatabase);
-impl DependOnPasswordProvider for TestModule {
-    type PasswordProvider = FilePasswordProvider;
-    fn password_provider(&self) -> &FilePasswordProvider {
-        &self.password
+impl DependOnKeyRuntime for TestModule {
+    fn key_runtime(&self) -> &Arc<KeyRuntime> {
+        &self.key_runtime
     }
 }
 impl DependOnKeyEncryptor for TestModule {
@@ -42,25 +43,20 @@ impl DependOnKeyEncryptor for TestModule {
     }
 }
 impl DependOnPreparedSignerFactory for TestModule {
-    type PreparedSignerFactory = Rsa2048PreparedSignerFactory;
-    fn prepared_signer_factory(&self) -> &Rsa2048PreparedSignerFactory {
-        &Rsa2048PreparedSignerFactory
+    type PreparedSignerFactory = RsaPreparedSignerFactory;
+    fn prepared_signer_factory(&self) -> &RsaPreparedSignerFactory {
+        &RsaPreparedSignerFactory
     }
 }
 impl DependOnSignatureVerifier for TestModule {
-    type SignatureVerifier = Rsa2048Verifier;
-    fn signature_verifier(&self) -> &Rsa2048Verifier {
-        &Rsa2048Verifier
+    type SignatureVerifier = RsaVerifier;
+    fn signature_verifier(&self) -> &RsaVerifier {
+        &RsaVerifier
     }
 }
 impl DependOnPublicBaseUrl for TestModule {
     fn public_base_url(&self) -> &PublicBaseUrl {
         &self.origin
-    }
-}
-impl DependOnInstanceKeyCache for TestModule {
-    fn instance_key_cache(&self) -> &InstanceKeyCache {
-        &self.cache
     }
 }
 impl DependOnPostRelayTransport for TestModule {
@@ -77,13 +73,22 @@ impl TestModule {
         std::env::set_current_dir(server_dir).unwrap();
         Self {
             db,
-            password: FilePasswordProvider::new(),
-            cache: Arc::new(InstanceKeyCache::new(2, Duration::from_secs(900))),
+            key_runtime: KeyRuntime::new(
+                Arc::new(PasswordRing::from_default_files()),
+                KeyOpsPools::new(2),
+            ),
             encryptor: Argon2Encryptor::default(),
             origin: PublicBaseUrl::new(PUBLIC.to_string()),
             transport: HttpPostRelayTransport::new(HomeOriginAllowlist::from_json("[]").unwrap())
                 .with_test_origins(vec![receiver_origin.to_string()]),
         }
+    }
+    /// Registers this worker's observation of the master key password versions (it never initialises
+    /// them; the spawned server did). Required before it may unlock the instance key.
+    pub async fn observe(&self) {
+        observe_once(self)
+            .await
+            .expect("the worker observes the master key versions");
     }
     pub fn worker(&self) -> Arc<RelayDelivery<TestModule>> {
         Arc::new(RelayDelivery::new(Arc::new(self.clone())))

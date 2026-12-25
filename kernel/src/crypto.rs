@@ -4,12 +4,13 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 /// Supported signing algorithms
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
-#[derive(Default)]
 pub enum SigningAlgorithm {
-    #[default]
     Rsa2048,
+    #[default]
+    Rsa3072,
+    Rsa4096,
     Ed25519,
 }
 
@@ -17,6 +18,8 @@ impl std::fmt::Display for SigningAlgorithm {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Rsa2048 => write!(f, "rsa2048"),
+            Self::Rsa3072 => write!(f, "rsa3072"),
+            Self::Rsa4096 => write!(f, "rsa4096"),
             Self::Ed25519 => write!(f, "ed25519"),
         }
     }
@@ -66,6 +69,60 @@ pub struct RawKeyPair {
 /// Trait for providing master password
 pub trait PasswordProvider: Send + Sync {
     fn get_password(&self) -> Result<Zeroizing<Vec<u8>>, KernelError>;
+}
+
+/// Attached to the error of a decryption whose ciphertext does not authenticate (a wrong password
+/// for the version it is written under, a damaged ciphertext, or a malformed envelope). Key
+/// derivation and resource failures do not carry it: they say nothing about the ciphertext.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AeadFailed;
+
+pub fn is_aead_failed(report: &error_stack::Report<KernelError>) -> bool {
+    report.downcast_ref::<AeadFailed>().is_some()
+}
+
+/// What a [`MasterKeyRing`] saw of the password files at one refresh (E1-P OB2).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RingObservation {
+    /// Registered versions whose password this process can now read.
+    pub visible: Vec<crate::entity::MasterKeyVersionId>,
+    /// Whether the `current` slot file was usable (present, permitted, non-empty).
+    pub current_usable: bool,
+    /// Whether the `next` slot file was usable.
+    pub next_usable: bool,
+}
+
+/// The master key passwords by version (E1-P F1/F2). A version is identified by a fingerprint of
+/// the password and the version's salt, never by the file it was read from. The ring is refreshed
+/// by the observer (O1); between refreshes it answers from what the last refresh verified.
+pub trait MasterKeyRing: Send + Sync {
+    /// The password of `version`, if this process can see it.
+    fn password_for(
+        &self,
+        version: crate::entity::MasterKeyVersionId,
+    ) -> Option<Zeroizing<Vec<u8>>>;
+
+    /// The versions this process can see (the last refresh).
+    fn visible_versions(&self) -> Vec<crate::entity::MasterKeyVersionId>;
+
+    /// The password of the `current` slot, for the first registration of a version (IN2).
+    fn current_password(&self) -> Result<Zeroizing<Vec<u8>>, KernelError>;
+
+    /// Compares `candidate` with the usable `next` slot in constant time. `None` when the slot is
+    /// absent or unusable (E1-P F3 (1)).
+    fn next_matches(&self, candidate: &[u8]) -> Option<bool>;
+
+    /// Compares two byte strings in constant time (a password and a registered fingerprint).
+    fn constant_time_eq(&self, a: &[u8], b: &[u8]) -> bool;
+
+    /// A fingerprint of `password` under `salt` (Argon2id, 32 bytes).
+    fn fingerprint(&self, password: &[u8], salt: &[u8]) -> Result<Vec<u8>, KernelError>;
+
+    /// Re-reads the password files and matches them against the registered `versions`.
+    fn refresh(
+        &self,
+        versions: &[crate::repository::MasterKeyVersion],
+    ) -> Result<RingObservation, KernelError>;
 }
 
 /// Trait for raw key pair generation (without encryption)

@@ -1,6 +1,6 @@
 use crate::crypto::{EncryptedPrivateKey, SigningAlgorithm};
 use crate::database::{Connection, DatabaseConnection, DependOnDatabaseConnection};
-use crate::entity::{ProfileId, SigningKeyId};
+use crate::entity::{KeyLifecycle, KeyState, ProfileId, SigningKeyId, UndecryptableReason};
 use crate::KernelError;
 use destructure::Destructure;
 use std::future::Future;
@@ -18,11 +18,21 @@ pub struct ProfileSigningKey {
     id: SigningKeyId,
     profile_id: ProfileId,
     algorithm: SigningAlgorithm,
-    encrypted_private_key: EncryptedPrivateKey,
+    encrypted_private_key: Option<EncryptedPrivateKey>,
     pub public_key_pem: String,
     pub key_id_uri: String,
     pub created_at: OffsetDateTime,
     pub revoked_at: Option<OffsetDateTime>,
+    pub retired_at: Option<OffsetDateTime>,
+    /// Cache coherence token: +1 on a state change, a mark or an erasure; not on re-encryption.
+    pub revision: i64,
+    pub lifecycle: KeyLifecycle,
+}
+
+impl ProfileSigningKey {
+    pub fn state(&self) -> KeyState {
+        self.lifecycle.state(self.retired_at, self.revoked_at)
+    }
 }
 
 pub trait ProfileSigningKeyRepository: Sync + Send + 'static {
@@ -58,6 +68,17 @@ pub trait ProfileSigningKeyRepository: Sync + Send + 'static {
         executor: &mut Self::Connection,
         id: &SigningKeyId,
     ) -> impl Future<Output = error_stack::Result<(), KernelError>> + Send;
+
+    /// Marks an active key as undecryptable (E1-P: `aead` after an authentication failure under the
+    /// version the ciphertext is written under, `version_lost` after a declaration). The row must
+    /// still be at `expected_revision`; revision +1. Returns whether a row was marked.
+    fn mark_undecryptable(
+        &self,
+        executor: &mut Self::Connection,
+        id: &SigningKeyId,
+        expected_revision: i64,
+        reason: UndecryptableReason,
+    ) -> impl Future<Output = error_stack::Result<bool, KernelError>> + Send;
 
     /// Serializes concurrent key provisioning (transaction-scoped advisory lock, released on
     /// commit / rollback). Call first inside the provisioning transaction.

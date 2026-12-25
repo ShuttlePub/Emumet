@@ -1,0 +1,242 @@
+# The tests the key lifecycle depends on (E1-V 4 and 6.1). Each line: <package> <target> <mode> <name>.
+# `key-ops-db` (.github/workflows/key-lifecycle.yml) runs every line alone with `--exact`, checks that
+# the name is in the target's `--list`, and publishes only the validated result (e2e/key-evidence-summary.sh).
+# A test that is added for a later stage is added here in that stage; a renamed or deleted test makes the job fail.
+#
+# S1 proofs (P-1, P-2, P-5) rerun on the CI database, and the barrier they rely on
+server test:key_ops_proof run isolation_level_is_recorded
+server test:key_ops_proof run p1a_save_before_start_commit_changes_digest
+server test:key_ops_proof run p1a_save_before_start_rollback_allows_start
+server test:key_ops_proof run p1b_stale_write_version_is_rejected_then_retried
+server test:key_ops_proof run p1c_completion_and_save_without_deadlock_complete_first
+server test:key_ops_proof run p1c_completion_and_save_without_deadlock_save_first
+server test:key_ops_proof run p1d_save_after_preview_is_state_changed
+server test:key_ops_proof run p2_verdicts_name_lease_and_degraded_reasons
+server test:key_ops_proof run p2a_immediate_switch_refuses_the_stale_signature
+server test:key_ops_proof run p2b_aead_mark_refuses_the_stale_signature
+server test:key_ops_proof run p2c_wait_inside_the_deadline_is_allowed
+server test:key_ops_proof run p2c_wait_past_the_deadline_is_refused_for_the_deadline_only
+server test:key_ops_proof run p2d_locked_owner_jobs_are_not_claimed_and_not_counted
+server test:key_ops_proof run p5_erased_ciphertext_is_dropped
+server test:key_ops_proof run p5_marked_row_waits_for_rebuild
+server test:key_ops_proof run p5_reencrypted_row_is_done
+server test:key_ops_proof run p5_revision_only_is_retried
+server test:key_ops_proof run p5_untouched_row_is_written_by_the_cas
+server test:key_ops_proof run barrier::tests::a_step_reached_before_the_wait_is_not_lost
+server test:key_ops_proof run barrier::tests::a_step_that_is_never_reached_times_out
+server test:key_ops_proof run barrier::tests::a_waiter_is_released_only_by_its_own_step
+
+# PL-a..c (the pools), the capacity decision and the cgroup reader
+application lib run key_ops::pool::tests::pl_a_running_never_exceeds_the_capacity
+application lib run key_ops::pool::tests::pl_b_dropping_callers_keeps_the_slot_until_the_work_ends
+application lib run key_ops::pool::tests::pl_c_the_pools_are_independent
+application lib run key_ops::capacity::tests::a_shortage_runs_with_one_and_says_so
+application lib run key_ops::capacity::tests::it_takes_the_smallest_of_configuration_cpu_and_memory
+application lib run key_ops::capacity::tests::the_default_is_min_u_4_and_out_of_range_rounds_to_u
+application lib run key_ops::capacity::tests::the_measured_constants_follow_the_m_a_rules
+application lib run key_ops::capacity::tests::the_source_of_the_memory_figure_is_kept
+application lib run key_ops::cgroup::tests::a_missing_cgroup_is_unreadable_and_falls_back_to_mem_available
+application lib run key_ops::cgroup::tests::no_limit_means_mem_available_and_is_not_unreadable
+application lib run key_ops::cgroup::tests::rss_and_mem_available_parse_kib_fields
+application lib run key_ops::cgroup::tests::v1_limit_is_read
+application lib run key_ops::cgroup::tests::v2_limit_is_read_from_the_own_cgroup_then_the_root
+
+# TI (the first version), Wa (the write gate), SEL (selection from the database), DG (degraded start), the signing cache
+application lib run key_ops::tests::startup::an_empty_database_gets_its_first_version_from_current
+application lib run key_ops::tests::startup::an_initialised_database_starts_without_current_and_a_missing_password_only_degrades
+application lib run key_ops::tests::startup::an_uninitialised_database_without_a_current_password_stops_and_writes_nothing
+application lib run key_ops::tests::startup::ciphertext_without_a_version_stops_the_initialisation_and_writes_nothing
+application lib run key_ops::tests::startup::simultaneous_starts_with_different_current_passwords_agree_on_one_first_version
+application lib run key_ops::tests::write::a_save_is_refused_until_the_versions_are_initialised_and_goes_through_after
+application lib run key_ops::tests::write::a_save_prepared_under_an_older_version_is_rejected_and_redone_as_a_whole
+application lib run key_ops::tests::write::an_instance_identity_stops_the_start_when_there_is_neither_key_nor_a_visible_version
+application lib run key_ops::tests::write::an_instance_identity_that_cannot_be_written_yet_is_deferred_when_key_ciphertext_exists
+application lib run key_ops::tests::write::no_transaction_is_held_while_a_key_is_generated
+application lib run key_ops::tests::write::the_gate_rejects_the_stale_row_itself_and_three_failed_attempts_leave_nothing_saved
+application lib run key_ops::tests::write::the_self_repair_saves_one_key_for_a_profile_without_one_and_nothing_else
+application lib run key_ops::tests::selection::a_ciphertext_that_does_not_authenticate_is_marked_once_and_never_regenerated
+application lib run key_ops::tests::selection::a_save_neither_waits_for_nor_deadlocks_with_a_holder_of_the_owner_row
+application lib run key_ops::tests::selection::the_choice_follows_the_database_even_when_the_key_is_warm_in_the_cache
+application lib run key_ops::tests::selection::the_owner_state_row_exists_with_its_initial_generation_and_no_lock_is_ever_reported
+application lib run key_ops::tests::degraded::a_key_in_the_warm_cache_of_a_process_that_lost_its_version_signs_until_no_usable_key_is_left
+application lib run key_ops::tests::degraded::a_process_that_misses_only_some_versions_signs_with_the_rest_and_notifies_once
+application lib run key_ops::tests::degraded::a_process_that_sees_no_version_of_an_active_key_is_degraded_and_changes_nothing
+application lib run key_ops::tests::degraded::a_version_that_only_next_holds_is_enough_to_start_and_sign
+application lib run key_ops::tests::degraded::no_key_at_all_is_not_a_degraded_state
+application lib run key_ops::signing::tests::an_expired_entry_is_reloaded_and_a_failure_then_is_an_error_not_a_stale_key
+application lib run key_ops::signing::tests::cache_hits_do_not_reload_and_misses_are_single_flight
+application lib run key_ops::signing::tests::cache_is_keyed_by_key_id_and_revision_and_bounded
+application lib run key_ops::signing::tests::key_material_debug_never_prints_the_private_key
+application lib run key_ops::signing::tests::unavailable_reasons_round_trip_through_the_report
+application lib run instance_identity::tests::a_corrupted_private_key_is_marked_undecryptable_and_never_regenerated
+application lib run instance_identity::tests::a_process_that_cannot_see_the_key_version_starts_degraded_and_regenerates_nothing
+
+# K7 (publicKey as an object or an array): the resolution, and the inbox path (#[ignore]: they set AP_TEST_ALLOWED_FETCH_HOSTS themselves)
+application lib run service::activitypub::remote_actor::tests::k7_a_key_without_owner_resolves_in_both_shapes
+application lib run service::activitypub::remote_actor::tests::k7_an_array_of_two_keys_resolves
+application lib run service::activitypub::remote_actor::tests::k7_an_object_public_key_resolves
+application lib run service::activitypub::remote_actor::tests::k7_other_shapes_and_missing_fields_are_rejected
+server bin:server ignored route::activitypub::profile_inbox::tests::k7_follow_is_accepted_when_the_public_key_is_one_object
+server bin:server ignored route::activitypub::profile_inbox::tests::k7_follow_is_accepted_when_the_signing_key_is_not_the_first_array_element
+
+# K8 (RSA-3072 through aws-lc-rs) and the master key ring and gate in the driver
+driver test:rsa3072_k8 run k8_algorithm_names_the_scheme_and_the_key_length
+driver test:rsa3072_k8 run k8_generated_key_is_rsa3072_with_a_spki_public_key_pem
+driver test:rsa3072_k8 run k8_openssl_command_line_interoperates_in_both_directions
+driver test:rsa3072_k8 run k8_pkcs8_round_trip_and_immediate_encryption
+driver lib run crypto::rsa::tests::pem_round_trip_and_rejection
+driver lib run crypto::rsa::tests::prepared_signer_signs_like_the_per_call_signer_and_checks_the_algorithm
+driver lib run crypto::rsa::tests::raw_generation_defaults_to_rsa3072
+driver lib run crypto::rsa::tests::sign_and_verify
+driver lib run crypto::ring::tests::a_lost_version_is_never_visible
+driver lib run crypto::ring::tests::a_version_is_visible_through_either_slot_by_fingerprint
+driver lib run crypto::ring::tests::an_unusable_slot_is_reported_and_does_not_hide_the_other
+driver lib run database::postgres::master_key::gate_tests::ciphertext_is_saved_only_under_the_current_write_version_in_both_key_tables
+driver lib run database::postgres::profile_signing_key::test::one_active_key_per_profile_and_revocation_allows_rotation
+driver lib run database::postgres::profile_signing_key::test::a_signature_made_with_the_stored_profile_key_verifies
+driver lib run link_consent_seal::tests::a_sealed_value_opens_only_for_its_purpose_and_key
+driver lib run link_consent_seal::tests::the_seal_follows_the_password_slots
+driver lib run http_signing::tests::test_cavage_signature_contains_key_id
+driver lib run http_signing::tests::test_dual_sign_produces_both_headers
+driver lib run http_signing::tests::test_rfc9421_signature_input_contains_components
+driver lib run http_signing::tests::test_valid_cavage_signature_passes
+driver lib run http_signing::tests::test_invalid_cavage_signature_fails
+driver lib run http_signing::tests::test_cavage_signer_key_sign_produces_bytes
+driver lib run http_signing::tests::test_rfc9421_signer_key_sign_produces_bytes
+kernel lib run entity::key_lifecycle::tests::only_an_active_key_signs_and_prepared_and_revoked_keys_are_not_published
+kernel lib run entity::key_lifecycle::tests::the_first_set_column_decides_the_state
+kernel lib run entity::key_lifecycle::tests::undecryptable_reasons_round_trip
+
+# PL-d (one runtime and one capacity for the module and the post-relay module), start-up order, MK (the stored keyId is the one the actor document and the signature carry)
+server bin:server run handler::key_runtime_tests::the_module_and_the_post_relay_module_share_one_key_runtime
+server bin:server run handler::key_runtime_tests::the_start_up_capacity_is_decided_and_carried_by_the_pools
+server bin:server run route::route_smoke_tests::main_provisions_profile_keys_before_workers_and_routes
+server bin:server run route::route_smoke_tests::main_provisions_the_instance_identity_before_workers_and_routes
+server bin:server run route::route_smoke_tests::main_starts_the_expected_workers
+server bin:server run cutover::tests::account_and_organization_profile_creation_generate_the_profile_key_only
+server bin:server run cutover::tests::migrated_profiles_are_actors_with_a_verifiable_key_and_deliver_a_signed_follow
+server bin:server run cutover::tests::dormant::older_precheck_can_be_added_to_an_already_cut_over_database_without_resetting_it
+server bin:server run route::activitypub::profile_actor::tests::actor_document_is_served_only_for_profiles_with_username_and_key
+
+# S3: the decision of a send (G1 to G9, OC1 to OC3), the Profile actor document (AD1, AD2), the repository
+# (one primary operation, reservations, key states, the write-back CAS: Ra, P5R), the 401 policy (RT1)
+application lib run key_ops::tests::decision::a_current_key_and_a_held_lease_are_permitted_and_the_signing_key_is_recorded_g9
+application lib run key_ops::tests::decision::a_lost_lease_writes_nothing_and_sends_nothing_g1
+application lib run key_ops::tests::decision::a_normal_job_signed_with_a_key_that_is_not_active_any_more_is_signed_again_g8
+application lib run key_ops::tests::decision::degraded_restricted_locked_and_unavailable_keys_give_the_job_back_without_counting_g3_to_g6
+application lib run key_ops::tests::decision::a_signing_result_that_counts_is_left_to_the_attempt_record_g7
+application lib run key_ops::tests::decision::the_update_of_the_locking_rotation_is_sent_while_the_owner_is_locked_and_ends_at_its_deadline_g2
+application lib run key_ops::tests::decision::a_marked_old_key_a_moved_generation_and_a_newer_key_end_a_fixed_update_g2
+application lib run key_ops::tests::decision::a_job_whose_sender_row_is_deleted_is_decided_as_deleted_once
+application lib run key_ops::tests::actor::the_document_follows_the_key_states_and_the_lock
+driver lib run database::postgres::key_ops_tests::one_unfinished_primary_operation_and_any_number_of_emergencies
+driver lib run database::postgres::key_ops_tests::a_target_has_one_unreleased_reservation_and_is_free_after_release
+driver lib run database::postgres::key_ops_tests::a_key_walks_prepared_published_active_retired_erased_and_the_cache_token_moves
+driver lib run database::postgres::key_ops_tests::the_write_back_cas_is_classified_after_a_concurrent_change
+kernel lib run entity::profile_graph::delivery_policy::unauthorized_tests::a_401_is_retried_the_configured_number_of_times_and_then_fails
+kernel lib run entity::profile_graph::delivery_policy::unauthorized_tests::the_total_attempt_limit_still_ends_a_401_that_is_within_its_own_count
+kernel lib run entity::profile_graph::delivery_policy::unauthorized_tests::other_client_errors_and_the_retryable_statuses_are_decided_as_before
+
+# S3: the single and emergency rotation of a Profile key and the instance key (ST1 to ST3, EN1, SW1 to SW3, UP1, FS1,
+# MK1, CM1, CT1, NO1, NO2, TX5, the lease), PL-e (every path in its pool, also when callers are cancelled)
+application lib run key_ops::tests::rotation::a_normal_rotation_locks_publishes_the_new_key_waits_and_switches
+application lib run key_ops::tests::rotation::an_update_that_is_still_open_at_the_deadline_is_cut_off
+application lib run key_ops::tests::rotation::an_immediate_rotation_switches_at_once_and_fixes_the_update_to_the_new_key
+application lib run key_ops::tests::rotation::the_instance_key_is_published_first_and_a_pre_publication_is_the_only_wait
+application lib run key_ops::tests::rotation::an_immediate_instance_rotation_has_no_wait
+application lib run key_ops::tests::rotation::a_start_whose_confirmation_is_stale_or_busy_is_refused
+application lib run key_ops::tests::rotation::an_emergency_rotation_needs_a_process_that_can_write
+application lib run key_ops::tests::rotation::a_key_marked_before_the_lock_is_skipped_and_the_new_key_is_discarded
+application lib run key_ops::tests::rotation::a_runner_that_lost_its_lease_is_shut_out_and_the_new_runner_continues
+application lib run key_ops::tests::rotation::a_process_that_cannot_see_the_version_does_not_run_the_operation
+application lib run key_ops::tests::rotation::a_retired_key_is_revoked_once_its_publication_time_has_passed
+application lib run key_ops::tests::rotation::ra_a_new_key_prepared_under_an_older_write_version_is_rejected_and_redone
+application lib run key_ops::tests::pools::each_path_runs_in_its_own_pool
+application lib run key_ops::tests::pools::together_and_cancelled_they_never_exceed_the_two_pools
+
+# MP-1: two server processes on one isolated database (I-3, test-mode build)
+server test:key_ops_multiprocess run+test-mode mp1_a_warm_process_follows_another_process_rotation_lock_and_mark
+
+# S4: the bulk rotation (BK1, CM1, EN1, OUT: T5, T21, T22, T27, T29, X13, X14, X18, X19, Ba) and the rebuild of marked keys (E1-P RB1 to RB4, EP7, T9, T31)
+application lib run key_ops::tests::bulk::t5_fifty_profiles_are_one_batch_and_fifty_one_are_two
+application lib run key_ops::tests::bulk::t5_the_instance_switches_while_the_first_profile_batch_still_waits
+application lib run key_ops::tests::bulk::t5_the_keys_of_a_batch_are_prepared_in_parallel_up_to_the_pool
+application lib run key_ops::tests::bulk::lock_and_switch_agree_on_units_generations_and_updates
+application lib run key_ops::tests::bulk::an_immediate_bulk_rotation_switches_batch_by_batch_and_keeps_delivering
+application lib run key_ops::tests::bulk::x13a_an_emergency_rotation_of_the_instance_is_busy_while_the_bulk_holds_it
+application lib run key_ops::tests::bulk::x13b_a_bulk_rotation_cannot_start_while_the_instance_is_reserved
+application lib run key_ops::tests::bulk::x13c_an_emergency_rotation_that_comes_first_makes_the_bulk_unit_superseded
+application lib run key_ops::tests::bulk::x5_an_emergency_rotation_of_the_instance_starts_once_its_switch_is_done
+application lib run key_ops::tests::bulk::x14_a_unit_released_by_the_bulk_rotation_is_asked_for_by_the_four_rows_of_en1
+application lib run key_ops::tests::bulk::x14_an_emergency_rotation_of_a_released_unit_starts_by_r7
+application lib run key_ops::tests::bulk::x18_a_profile_that_was_released_at_the_lock_signs_with_the_new_key_when_it_is_enabled_again
+application lib run key_ops::tests::bulk::x18_a_profile_that_is_enabled_before_its_lock_is_locked_like_the_others
+application lib run key_ops::tests::bulk::x19_a_profile_that_is_stopped_before_the_lock_switches_at_the_lock
+application lib run key_ops::tests::bulk::x19_a_profile_that_is_stopped_after_the_lock_stays_locked_and_the_switch_follows_the_schedule
+application lib run key_ops::tests::bulk::t27_marks_before_the_start_of_a_batch_skip_the_unit_and_create_nothing
+application lib run key_ops::tests::bulk::t27_a_mark_made_while_the_keys_of_a_batch_are_prepared_skips_the_unit_at_the_lock
+application lib run key_ops::tests::bulk::t27_a_mark_after_the_lock_cuts_the_update_of_that_unit_and_the_switch_stays_on_schedule
+application lib run key_ops::tests::bulk::a_bulk_rotation_without_any_work_ends_in_its_start_transaction
+application lib run key_ops::tests::bulk::only_the_instance_runs_when_there_is_no_profile_key_and_its_wait_is_the_estimate
+application lib run key_ops::tests::bulk::units_that_all_end_at_their_batch_start_finish_the_batches_and_the_operation_there
+application lib run key_ops::tests::bulk::units_that_all_end_in_the_lock_finish_the_operation_in_that_transaction
+application lib run key_ops::tests::bulk::the_screen_values_of_a_bulk_rotation_come_from_preview_and_progress
+application lib run key_ops::tests::bulk::a_bulk_start_with_a_stale_confirmation_is_refused
+application lib run key_ops::tests::bulk::ba_keys_prepared_under_an_older_write_version_are_redone_for_the_whole_batch
+application lib run key_ops::tests::bulk::a_runner_that_took_over_a_bulk_rotation_goes_on_where_it_stopped
+application lib run key_ops::tests::rebuild::marked_keys_are_replaced_in_one_go_without_an_update_or_a_notification
+application lib run key_ops::tests::rebuild::only_a_marked_active_key_that_is_listed_once_can_be_chosen
+application lib run key_ops::tests::rebuild::a_stale_digest_or_a_changed_plan_is_refused_without_a_trace
+application lib run key_ops::tests::rebuild::a_request_that_overlaps_a_reserved_key_is_busy_as_a_whole
+application lib run key_ops::tests::rebuild::a_profile_without_its_row_and_the_instance_are_rebuilt_and_the_row_less_one_is_counted_as_no_actor
+application lib run key_ops::tests::rebuild::fifty_one_keys_make_two_batches_and_a_taken_over_runner_does_not_make_a_second_key
+application lib run key_ops::tests::rebuild::the_list_shows_what_waits_for_a_rebuild_and_who_holds_it
+
+# S5: the re-encryption of C-21 and the resume of C-25 (E1-P F3, RE1 to RE5, T11 to T13, T17, Eb, Ec), the rebuild requests of R4 (T9),
+# the declaration of a lost version and what it ends (DC1 to DC3, DE1 to DE3, CT4, NO1, NO2: T24, X26, X31), and MP-2 (I-5)
+application lib run key_ops::tests::reencrypt::the_password_of_the_next_slot_is_checked_before_anything_is_written
+application lib run key_ops::tests::reencrypt::a_save_after_the_preview_makes_the_start_a_state_changed_and_changes_nothing
+application lib run key_ops::tests::reencrypt::every_key_is_converted_and_the_operation_is_done_only_after_every_process_saw_the_new_version
+application lib run key_ops::tests::reencrypt::a_second_primary_operation_is_busy_and_does_not_move_the_write_version
+application lib run key_ops::tests::reencrypt::nobody_who_sees_the_write_version_interrupts_it_as_next_missing_and_it_goes_on_by_itself
+application lib run key_ops::tests::reencrypt::rows_that_only_a_process_without_the_write_version_can_read_are_from_missing_until_c25
+application lib run key_ops::tests::reencrypt::c25_is_not_accepted_unless_the_operation_waits_for_an_old_version
+application lib run key_ops::tests::reencrypt::marked_rows_are_broken_until_a_rebuild_is_accepted_as_a_request_and_done
+application lib run key_ops::tests::reencrypt::a_rebuild_request_that_overlaps_a_reserved_key_is_busy_as_a_whole
+application lib run key_ops::tests::reencrypt::a_runner_that_stopped_in_the_middle_is_taken_over_without_a_second_conversion
+application lib run key_ops::tests::recovery::a_declaration_is_refused_while_a_live_process_still_sees_the_lost_version
+application lib run key_ops::tests::recovery::a_stale_digest_changes_nothing
+application lib run key_ops::tests::recovery::without_a_re_encryption_a_declaration_makes_one_that_rebuilds_every_key_and_ends
+application lib run key_ops::tests::recovery::a_running_re_encryption_carries_on_as_the_recovery_operation_under_its_own_id
+application lib run key_ops::tests::recovery::a_rotation_that_waits_for_its_updates_is_ended_with_the_counts_of_that_moment
+application lib run key_ops::tests::recovery::a_bulk_rotation_keeps_the_units_that_ended_and_ends_the_rest
+application lib run key_ops::tests::recovery::a_mark_before_the_declaration_decides_the_count_of_its_unit_but_not_of_the_others
+application lib run key_ops::tests::recovery::a_declaration_does_not_end_an_operation_that_has_nothing_to_do_with_rotation
+server test:key_ops_multiprocess run+test-mode mp2_the_re_encryption_is_not_done_while_a_live_process_cannot_see_the_new_password
+server test:key_ops_multiprocess run+test-mode mp2_a_runner_that_was_killed_is_replaced_and_the_restarted_process_does_not_write
+
+# S6: I-6, the test entrance of the bulk rotation (one server process on an isolated database)
+server test:key_ops_multiprocess run+test-mode i6_the_bulk_entrance_needs_the_token_and_runs_the_previewed_rotation
+server test:e2e_ap_key_rotation run helpers::a_public_key_is_the_same_in_spki_and_pkcs1_and_differs_from_another_key
+server test:e2e_ap_key_rotation run helpers::the_rows_of_a_peer_are_read_with_the_lines_of_the_key_restored
+server test:e2e_ap_key_rotation run helpers::only_a_well_formed_key_id_is_published
+server test:e2e_ap_key_rotation run helpers::the_evidence_of_a_failure_names_the_stage_and_an_enumerated_reason_only
+application lib run key_ops::tests::reencrypt::x6_an_emergency_rotation_that_comes_first_takes_the_profile_out_of_the_conversion
+
+# R1 (final review): the worker name shared by the rotation loop and C-25, a rebuild request that runs while rows wait for an
+# old version, the lease of a process that can run no stage and `version_missing`, and the ordered races X11, T6, X12, X15, X16
+application lib run key_ops::tests::reencrypt::c25_accepted_by_a_process_is_carried_to_the_end_by_its_own_rotation_loop
+application lib run key_ops::tests::reencrypt::a_rebuild_request_is_carried_out_while_rows_that_nobody_can_convert_wait
+application lib run key_ops::tests::reencrypt::t6_x15_a_runner_that_stopped_with_reserved_items_is_replaced_without_a_gap_and_is_shut_out
+application lib run key_ops::tests::rotation::x11_the_token_and_epoch_taken_before_a_takeover_cannot_write_after_it
+application lib run key_ops::tests::rotation::version_missing_is_recorded_when_no_process_sees_the_write_version_and_the_operation_resumes_when_it_is_back
+application lib run key_ops::tests::rotation::a_process_without_the_write_version_gives_up_its_lease_to_one_that_has_it
+application lib run key_ops::tests::recovery::x12_a_c25_resume_that_comes_first_wins_and_the_declaration_is_refused
+application lib run key_ops::tests::recovery::x12_a_declaration_that_comes_first_wins_and_the_c25_resume_is_refused
+application lib run key_ops::tests::recovery::x16_a_declaration_takes_no_owner_or_key_lock_after_it_holds_the_state_row
+application lib run key_ops::tests::reencrypt::a_confirmation_that_waits_for_an_answer_keeps_its_epoch_until_the_runner_is_replaced
+# PR #141 R2: a runner without the write version does not keep an operation for stages that only wait
+application lib run key_ops::rotation::runner::tests::a_stage_is_ready_only_when_neither_time_nor_key_material_holds_it_back
+application lib run key_ops::tests::bulk::a_bulk_runner_without_the_write_version_waiting_for_the_instance_hands_the_next_batch_over
+application lib run key_ops::tests::bulk::a_preparation_next_to_a_profile_switch_releases_the_lease_until_the_switch_is_due
+application lib run key_ops::tests::bulk::a_preparation_next_to_an_open_delivery_does_not_keep_the_lease

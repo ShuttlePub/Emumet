@@ -77,7 +77,8 @@ impl Harness {
         .with_password_provider(FilePasswordProvider::with_paths(
             password.path(),
             password.path(),
-        ));
+        ))
+        .await;
         let keys = generate_test_keys();
         let host_id = AuthHostId::default();
         let auth_host = AuthHostBuilder::new()
@@ -542,7 +543,7 @@ async fn the_delivery_worker_loop_delivers_and_stops_on_shutdown() {
                         executor,
                         profile_id,
                         &nanoid,
-                        SigningAlgorithm::Rsa2048,
+                        SigningAlgorithm::Rsa3072,
                     )
                     .await
                     .map(|_| ())
@@ -1067,4 +1068,148 @@ async fn a_partly_taken_body_does_not_start_the_fetch_until_it_is_dropped() {
     );
     drop(body);
     h.wait_for_actor_gets("/users/bob", 1).await;
+}
+
+/// E1-V P-3 (S1 measurement, base `8a3e4dd`): how long the product-default delivery worker takes to
+/// send 200 `Accept` jobs inserted by one transaction to a peer that answers 202. Defaults are the
+/// product's: poll interval 2 s (`PROFILE_DELIVERY_POLL_INTERVAL_MS` unset), 10 jobs per cycle
+/// (`ProfileDeliveryPolicy::default()`). Start = the database clock read right after the commit of
+/// the insert; end = the peer's receipt of the 200th request, cross-checked against the maximum
+/// `delivered_at`. Run explicitly: `cargo test -p server --lib p3_ -- --ignored --nocapture`.
+#[test_with::env(DATABASE_URL)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "E1-V P-3 measurement (about 40 s); run explicitly"]
+async fn p3_default_delivery_of_200_accept_jobs() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    const JOBS: usize = 200;
+    let h = Harness::new().await;
+    let account = h.seed_account(AccountKind::Personal).await;
+    let profile = h.seed_profile(&account).await;
+    {
+        let deps = h.module.clone();
+        let profile_id = profile.id().clone();
+        let nanoid = profile.nanoid().clone();
+        h.module
+            .transaction_manager()
+            .transaction(move |executor| {
+                Box::pin(async move {
+                    deps.create_profile_signing_key(
+                        executor,
+                        profile_id,
+                        &nanoid,
+                        SigningAlgorithm::Rsa3072,
+                    )
+                    .await
+                    .map(|_| ())
+                })
+            })
+            .await
+            .unwrap();
+    }
+
+    let received = Arc::new(AtomicUsize::new(0));
+    let first_at = Arc::new(Mutex::new(None::<SystemTime>));
+    let last_at = Arc::new(Mutex::new(None::<SystemTime>));
+    {
+        let (received, first_at, last_at) = (received.clone(), first_at.clone(), last_at.clone());
+        Mock::given(method("POST"))
+            .and(path("/inbox"))
+            .respond_with(move |_: &wiremock::Request| {
+                let now = SystemTime::now();
+                let n = received.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    *first_at.lock().unwrap() = Some(now);
+                }
+                if n == JOBS {
+                    *last_at.lock().unwrap() = Some(now);
+                }
+                ResponseTemplate::new(202)
+            })
+            .mount(&h.peer)
+            .await;
+    }
+
+    // The worker is already running (as in production) when the jobs are committed; one second
+    // into the 2 s cycle, so the first poll after the commit is not artificially aligned.
+    let (shutdown, handle) = spawn_profile_delivery_worker(
+        Arc::new(h.module.clone()),
+        ProfileDeliveryPolicy::default(),
+        Duration::from_millis(2000),
+    );
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+
+    let inbox = format!("{}/inbox", h.peer.uri());
+    let mut tx = h.iso.pool.begin().await.unwrap();
+    for i in 0..JOBS {
+        let activity_id = format!("https://emumet.test/activities/p3-{i}");
+        let payload = json!({
+            "@context": "https://www.w3.org/ns/activitystreams",
+            "id": activity_id,
+            "type": "Accept",
+            "actor": "https://emumet.test/users/p3",
+            "object": {"type": "Follow", "id": format!("https://remote.test/follows/{i}")},
+        })
+        .to_string();
+        sqlx::query(
+            "INSERT INTO profile_delivery_jobs (id, sender_profile_id, activity_type, activity_id, \
+             target_inbox, payload, state, next_attempt_at, created_at, updated_at) \
+             VALUES ($1, $2, 'Accept', $3, $4, $5, 'pending', now(), now(), now())",
+        )
+        .bind(kernel::generate_id())
+        .bind(*profile.id().as_ref())
+        .bind(activity_id)
+        .bind(&inbox)
+        .bind(payload)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    let started_epoch: f64 =
+        sqlx::query_scalar("SELECT extract(epoch FROM clock_timestamp())::float8")
+            .fetch_one(&h.iso.pool)
+            .await
+            .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+    while received.load(Ordering::SeqCst) < JOBS && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let delivered_epoch: Option<f64> = sqlx::query_scalar(
+        "SELECT extract(epoch FROM max(delivered_at))::float8 FROM profile_delivery_jobs",
+    )
+    .fetch_one(&h.iso.pool)
+    .await
+    .unwrap();
+    shutdown.trigger();
+    tokio::time::timeout(Duration::from_secs(10), handle)
+        .await
+        .expect("the worker stops after shutdown")
+        .unwrap();
+
+    let epoch = |t: SystemTime| t.duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+    let total = received.load(Ordering::SeqCst);
+    let delivered_rows = h
+        .count("SELECT count(*) FROM profile_delivery_jobs WHERE state = 'delivered'")
+        .await;
+    let first = first_at.lock().unwrap().map(epoch);
+    let last = last_at.lock().unwrap().map(epoch);
+    println!(
+        "PROOF P-3 jobs={JOBS} received={total} delivered_rows={delivered_rows} \
+         start_db_epoch={started_epoch:.3} first_rx_s={:.3} last_rx_s={:.3} \
+         max_delivered_at_s={:.3} jobs_per_s={:.3}",
+        first.map_or(f64::NAN, |t| t - started_epoch),
+        last.map_or(f64::NAN, |t| t - started_epoch),
+        delivered_epoch.map_or(f64::NAN, |t| t - started_epoch),
+        last.map_or(f64::NAN, |t| JOBS as f64 / (t - started_epoch)),
+    );
+    assert_eq!(total, JOBS, "every job reached the peer");
+    assert_eq!(delivered_rows, JOBS as i64);
+    let elapsed = last.expect("the 200th request was received") - started_epoch;
+    assert!(
+        elapsed <= 300.0,
+        "P-3 bound is 5 minutes, took {elapsed:.1}s"
+    );
 }

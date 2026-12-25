@@ -49,8 +49,8 @@ async fn retained_snapshot(pool: &Pool<Postgres>) -> Snapshot {
             continue;
         }
         let (count, digest): (i64, String) = sqlx::query_as(&format!(
-            "SELECT count(*)::bigint, coalesce(md5(string_agg(jsonb_strip_nulls(to_jsonb(t))::text, '|' \
-                                         ORDER BY jsonb_strip_nulls(to_jsonb(t))::text)), '') \
+            "SELECT count(*)::bigint, coalesce(md5(string_agg(jsonb_strip_nulls(to_jsonb(t) - 'unauthorized_count')::text, '|' \
+                                         ORDER BY jsonb_strip_nulls(to_jsonb(t) - 'unauthorized_count')::text)), '') \
              FROM \"{table}\" t"
         ))
         .fetch_one(pool)
@@ -328,6 +328,10 @@ async fn reset_clears_only_legacy_federation_data() {
         // Q1 seeds only fixed singleton/permit-slot state, never a body or receipt.
         let expected_rows = match table.as_str() {
             "post_relay_quota" | "post_relay_capacity" | "post_relay_counters" => 1,
+            // E1 S2: the single lock-point (5) row, created uninitialised (write_version NULL).
+            "master_key_state" => 1,
+            // E1 S3: the single control row (1) of the key operations.
+            "key_ops_control" => 1,
             "post_relay_slots" => 16,
             _ => 0,
         };

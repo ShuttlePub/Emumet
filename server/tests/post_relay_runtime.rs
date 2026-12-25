@@ -230,13 +230,13 @@ async fn signed_inbox(
     profile: &Profile,
     peer: &MockServer,
 ) -> (reqwest::Response, Vec<u8>) {
-    use driver::{crypto::Rsa2048RawGenerator, http_signing::HttpSignerImpl};
+    use driver::{crypto::RsaRawGenerator, http_signing::HttpSignerImpl};
     use kernel::interfaces::{
         crypto::{RawKeyGenerator, SigningAlgorithm},
         http_signing::{HttpSigner, HttpSigningRequest},
     };
     use sha2::Digest;
-    let keys = Rsa2048RawGenerator.generate_raw().unwrap();
+    let keys = RsaRawGenerator.generate_raw().unwrap();
     let actor = format!("{}/actor", peer.uri());
     let key = format!("{actor}#key");
     Mock::given(path("/actor")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -269,7 +269,7 @@ async fn signed_inbox(
             },
             &keys.private_key_pem,
             &key,
-            &SigningAlgorithm::Rsa2048,
+            &SigningAlgorithm::Rsa3072,
         )
         .await
         .unwrap();
