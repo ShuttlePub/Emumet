@@ -177,6 +177,15 @@ impl Emumet {
                 .await
                 .is_ok_and(|r| r.status().is_success())
             {
+                // The JWKS cache warms up once after the listener is bound; the first request waits
+                // for that to end (the first test of the suite got a 401 "no JWKS key found" for a
+                // fresh token when its request raced the warm-up).
+                let warm = Instant::now();
+                while warm.elapsed() < Duration::from_secs(20)
+                    && !server.logs().contains("JWKS refresh")
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
                 return server;
             }
             assert!(
@@ -269,9 +278,12 @@ impl Emumet {
         let refused = self
             .logs()
             .lines()
-            .filter(|line| line.contains("auth_middleware") || line.contains("JWKS"))
-            .rev()
-            .take(6)
+            .filter(|line| {
+                line.contains("auth_middleware")
+                    || line.contains("JWKS")
+                    || line.contains("Independent HTTP")
+            })
+            .take(12)
             .collect::<Vec<_>>()
             .join("\n");
         assert_eq!(status, 201, "account creation: {body}\n{refused}");
