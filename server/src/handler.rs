@@ -564,6 +564,14 @@ impl DependOnEmailTransport for AppModule {
     }
 }
 
+impl kernel::interfaces::repository::DependOnAuthMailTransport for AppModule {
+    type AuthMailTransport = SmtpEmailTransport;
+
+    fn auth_mail_transport(&self) -> &Self::AuthMailTransport {
+        &self.email_transport
+    }
+}
+
 impl DependOnRegistrationFlowDirectory for AppModule {
     type RegistrationFlowDirectory = KratosRegistrationFlowDirectory;
 

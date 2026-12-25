@@ -1,6 +1,7 @@
 mod aggregate;
 mod auth_account;
 mod auth_host;
+mod auth_mail;
 mod block;
 mod domain_control;
 mod follow;
@@ -25,6 +26,7 @@ mod webhook_delivery;
 pub use self::aggregate::*;
 pub use self::auth_account::*;
 pub use self::auth_host::*;
+pub use self::auth_mail::*;
 pub use self::block::*;
 pub use self::domain_control::*;
 pub use self::follow::*;

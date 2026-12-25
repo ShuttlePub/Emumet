@@ -6,6 +6,7 @@ mod account_report_repository;
 mod account_repository;
 mod auth_account;
 mod auth_host;
+mod auth_mail;
 mod block;
 mod domain_control;
 mod follow;
