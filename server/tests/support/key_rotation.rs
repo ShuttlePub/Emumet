@@ -417,6 +417,28 @@ async fn mark_peer_actor_stale(progress: &Progress, actor_url: &str) -> Result<(
     Ok(())
 }
 
+/// Mastodon only: waits (up to 60 s) until the peer holds an accepted follow of the actor.
+async fn wait_for_peer_follow(actor_url: &str) -> Result<(), Reason> {
+    let actor = sql_literal(actor_url);
+    let started = Instant::now();
+    loop {
+        let count = peer_psql(
+            &MASTODON_DB,
+            &format!(
+                "select count(*) from follows f join accounts t on t.id = f.target_account_id where t.uri = '{actor}'"
+            ),
+        )
+        .await?;
+        if count.trim() != "0" {
+            return Ok(());
+        }
+        if started.elapsed() > Duration::from_secs(60) {
+            return Err(Reason::NotObserved);
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
 /// Mastodon only: how long ago the peer stored the actor (`None` for Iceshrimp or when unreadable).
 async fn peer_actor_age_seconds(peer: &Peer, actor_url: &str) -> Option<i64> {
     if !matches!(peer, Peer::Mastodon(_)) {
@@ -1115,6 +1137,12 @@ pub async fn run(kind: PeerKind, progress: Arc<Progress>) -> Result<(), Failure>
         Reason::Unexpected,
     )?;
     if kind == PeerKind::Mastodon {
+        // The follow of the second Profile was accepted a moment ago. Mastodon may fetch the actor
+        // again while it handles that Accept; the mark below has to come after that, or the fetch
+        // refreshes the stored actor and the Update of the bulk rotation (signed with a key the peer
+        // has never seen) is no longer a reason to fetch it again.
+        wait_for_peer_follow(&p2.actor_url).await.map_err(at(7))?;
+        tokio::time::sleep(Duration::from_secs(10)).await;
         mark_peer_actor_stale(&progress, &p.actor_url)
             .await
             .map_err(at(7))?;
