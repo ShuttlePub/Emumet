@@ -7,6 +7,8 @@
 use super::degraded::{select, why};
 use super::support::{Env, TestModule};
 use crate::instance_identity::{EnsureInstanceIdentityUseCase, UnlockInstanceSigningKeyUseCase};
+use crate::key_ops::rotation::runner::{prepare_step, switch_step, Lease, Step};
+use crate::key_ops::rotation::switch::SwitchKind;
 use crate::key_ops::rotation::{
     drive_operation, new_planned_opaque, preview_rotation, rotation_result, rotation_status,
     start_rotation, sweep_revocations, DriveOutcome, RotationConfig, RotationRequest,
@@ -16,6 +18,7 @@ use crate::key_ops::signing::{SigningOwner, SigningUnavailable};
 use crate::profile_signing_key::EnsureProfileSigningKeysUseCase;
 use kernel::interfaces::database::{DatabaseConnection, DependOnDatabaseConnection};
 use kernel::interfaces::read_model::{DependOnProfileQuery, ProfileQuery};
+use kernel::interfaces::repository::{DependOnKeyOpsRepository, KeyOpsRepository};
 use kernel::prelude::entity::{Initiator, OperationMode, ProfileId};
 
 const A: &[u8] = b"password-a";
@@ -663,5 +666,202 @@ async fn ra_a_new_key_prepared_under_an_older_write_version_is_rejected_and_redo
             .await,
         1,
         "the active key was saved under the new write version"
+    );
+}
+
+/// X11: a runner that was replaced and goes on with the token and the epoch it took before the
+/// takeover is refused by every step that writes, and nothing it tried is left in the database.
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn x11_the_token_and_epoch_taken_before_a_takeover_cannot_write_after_it() {
+    let w = world().await;
+    let op = w.start(w.profile_target(), OperationMode::Normal).await;
+    assert!(matches!(w.drive(op).await, DriveOutcome::Waiting(Some(_))));
+    let (token, epoch): (String, i64) =
+        sqlx::query_as("SELECT lease_token, lease_epoch FROM key_operations WHERE id = $1")
+            .bind(op)
+            .fetch_one(&w.env.iso.pool)
+            .await
+            .unwrap();
+    let old = Lease {
+        operation_id: op,
+        token,
+        epoch,
+    };
+    let units = {
+        let mut conn = w.p.database_connection().connection().await.unwrap();
+        w.p.key_ops_repository().units(&mut conn, op).await.unwrap()
+    };
+    assert_eq!(units.len(), 1);
+    let unit = units[0].clone();
+    let keys_before = w.profile_keys().await;
+
+    // The lease runs out and a second process takes the operation over.
+    shift_clock(&w.env, 60).await;
+    let q = w.env.started(Some(A), None).await;
+    let outcome = drive_operation(&q, op, "w2", &w.config).await.unwrap();
+    assert!(matches!(outcome, DriveOutcome::Waiting(_)), "{outcome:?}");
+    let taken: i64 = w
+        .env
+        .count(&format!(
+            "SELECT lease_epoch FROM key_operations WHERE id = {op}"
+        ))
+        .await;
+    assert_eq!(taken, epoch + 1);
+
+    // The old runner's steps: the switch, and the record of a prepared key. Both are refused.
+    let switch = switch_step(
+        &w.p,
+        &old,
+        &[unit.id],
+        SwitchKind::SwitchLocked,
+        None,
+        &w.config,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(switch, Step::Lost), "the old switch is refused");
+    let prepare = prepare_step(&w.p, &old, &unit, &w.config).await.unwrap();
+    assert!(matches!(prepare, Step::Lost), "the old record is refused");
+    assert_eq!(w.profile_keys().await, keys_before, "no key row changed");
+    let stage_now = {
+        let mut conn = w.p.database_connection().connection().await.unwrap();
+        w.p.key_ops_repository()
+            .find_unit(&mut conn, unit.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .stage
+    };
+    assert_eq!(stage_now, unit.stage, "the unit did not move");
+
+    // The new runner ends the rotation; after that the old token is refused as well.
+    shift_clock(&w.env, 3 * 60).await;
+    assert_eq!(
+        drive_operation(&q, op, "w2", &w.config).await.unwrap(),
+        DriveOutcome::Finished
+    );
+    let late = switch_step(
+        &w.p,
+        &old,
+        &[unit.id],
+        SwitchKind::SwitchLocked,
+        None,
+        &w.config,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(late, Step::Lost));
+}
+
+/// E1-0 1.3, 5.4: a process that sees no write version runs no stage that needs one. When no live
+/// process sees it, the operation waits as `version_missing` and nothing is generated; when the
+/// version is back, the same operation goes on by itself.
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn version_missing_is_recorded_when_no_process_sees_the_write_version_and_the_operation_resumes_when_it_is_back(
+) {
+    let w = world().await;
+    let op = w.start(w.profile_target(), OperationMode::Normal).await;
+    let key_rows = || async {
+        w.env
+            .count(&format!(
+                "SELECT count(*) FROM profile_signing_keys WHERE profile_id = {}",
+                w.profile.as_ref()
+            ))
+            .await
+    };
+    assert_eq!(key_rows().await, 1);
+
+    // The only process loses the file of the write version.
+    w.p.ring.set_current(None);
+    w.p.observe().await;
+    assert_eq!(w.drive(op).await, DriveOutcome::Waiting(None));
+    let row: (String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT state, interrupt_reason, lease_owner FROM key_operations WHERE id = $1",
+    )
+    .bind(op)
+    .fetch_one(&w.env.iso.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        row,
+        (
+            "interrupted".to_string(),
+            Some("version_missing".to_string()),
+            None
+        ),
+        "no live process can run the stage: interrupted, and nobody holds the lease"
+    );
+    assert_eq!(key_rows().await, 1, "no key was generated");
+
+    // The file is back: the process takes the operation again without anyone asking.
+    w.p.ring.set_current(Some(A.to_vec()));
+    w.p.observe().await;
+    let outcome = w.drive(op).await;
+    assert!(
+        matches!(outcome, DriveOutcome::Waiting(Some(_))),
+        "{outcome:?}"
+    );
+    let row: (String, Option<String>) =
+        sqlx::query_as("SELECT state, interrupt_reason FROM key_operations WHERE id = $1")
+            .bind(op)
+            .fetch_one(&w.env.iso.pool)
+            .await
+            .unwrap();
+    assert_eq!(row, ("running".to_string(), None));
+    assert_eq!(key_rows().await, 2, "the new key was prepared");
+}
+
+/// 5.4: a runner that can no longer run any stage gives its lease up, and a process that sees the
+/// write version takes the operation at once, without waiting for the lease to run out. While such
+/// a process is alive the operation is not interrupted.
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn a_process_without_the_write_version_gives_up_its_lease_to_one_that_has_it() {
+    let w = world().await;
+    let op = w.start(w.profile_target(), OperationMode::Normal).await;
+    // P holds the lease of the operation (the first runner, before it lost the file).
+    sqlx::query(
+        "UPDATE key_operations SET lease_owner = 'w1', lease_token = 'held', \
+           lease_expires_at = now() + interval '30 seconds', lease_epoch = lease_epoch + 1 \
+         WHERE id = $1",
+    )
+    .bind(op)
+    .execute(&w.env.iso.pool)
+    .await
+    .unwrap();
+    let q = w.env.started(Some(A), None).await;
+    w.p.ring.set_current(None);
+    w.p.observe().await;
+
+    assert_eq!(w.drive(op).await, DriveOutcome::Waiting(None));
+    let row: (String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT state, interrupt_reason, lease_owner FROM key_operations WHERE id = $1",
+    )
+    .bind(op)
+    .fetch_one(&w.env.iso.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        row,
+        ("running".to_string(), None, None),
+        "the lease is given up and, with a live process that sees W, nothing is interrupted"
+    );
+
+    let outcome = drive_operation(&q, op, "w2", &w.config).await.unwrap();
+    assert!(
+        matches!(outcome, DriveOutcome::Waiting(Some(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        w.env
+            .count(&format!(
+                "SELECT count(*) FROM profile_signing_keys WHERE profile_id = {}",
+                w.profile.as_ref()
+            ))
+            .await,
+        2,
+        "the process that has the version generated the key"
     );
 }

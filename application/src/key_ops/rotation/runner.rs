@@ -7,7 +7,9 @@
 
 use super::switch::{finish_switch, switch_keys, SwitchKind};
 use super::{Conn, KeyRotating, RotationConfig};
-use crate::key_ops::write::{ensure_eligible, retry_key_write};
+use crate::key_ops::observer::ALIVE_SECS;
+use crate::key_ops::reencrypt::control::valid;
+use crate::key_ops::write::{can_write_in, ensure_eligible, retry_key_write};
 use kernel::interfaces::crypto::SigningKeyGenerator;
 use kernel::interfaces::database::{DatabaseConnection, TransactionManager};
 use kernel::interfaces::repository::{
@@ -92,6 +94,23 @@ async fn acquire_lease<D: KeyRotating>(
                 {
                     return Ok(Err(DriveOutcome::NotEligible));
                 }
+                if !has_runnable_stage(&deps, conn, &operation).await? {
+                    // E1-0 5.4: a process that can run no stage does not hold the operation. The
+                    // lease it still owns is given up so that a process that can run it takes it.
+                    if operation.lease_owner.as_deref() == Some(worker.as_str()) {
+                        if let Some(held) = &operation.lease_token {
+                            repository.release_lease(conn, operation_id, held).await?;
+                        }
+                    }
+                    note_version_missing(&deps, conn, &operation).await?;
+                    return Ok(Err(DriveOutcome::Waiting(None)));
+                }
+                if operation.interrupt_reason.as_deref() == Some(VERSION_MISSING) {
+                    let now = repository.now(conn).await?;
+                    repository
+                        .set_interruption(conn, operation_id, None, &serde_json::json!([]), now)
+                        .await?;
+                }
                 match repository
                     .take_lease(conn, operation_id, &worker, &token, lease_duration)
                     .await?
@@ -106,6 +125,77 @@ async fn acquire_lease<D: KeyRotating>(
             })
         })
         .await
+}
+
+const VERSION_MISSING: &str = "version_missing";
+
+/// Whether this process can run a stage of the operation now (E1-0 5.4). Preparing a key needs the
+/// write version W; every other stage (batch start, lock, switch, settle) needs no key material.
+/// An operation with nothing to prepare is runnable, so that it is still looked at and finished.
+async fn has_runnable_stage<D: KeyRotating>(
+    deps: &D,
+    conn: &mut Conn<D>,
+    operation: &Operation,
+) -> error_stack::Result<bool, KernelError> {
+    if can_write_in(deps, conn).await? {
+        return Ok(true);
+    }
+    let mut blocked = false;
+    for lane in [Lane::Profile, Lane::Instance] {
+        let Some((batch, units)) = lane_batch_in(deps, conn, operation.id, lane).await? else {
+            continue;
+        };
+        match choose_action(operation, &batch, &units) {
+            Some(Action::Prepare(_)) => blocked = true,
+            Some(_) => return Ok(true),
+            None => {}
+        }
+    }
+    Ok(!blocked)
+}
+
+/// E1-0 1.3 `version_missing`: no live process that took part in the current generation sees W, so
+/// the operation is interrupted. It runs again once a process that sees W takes its lease, or at
+/// once when such a process is alive (the next call of this function clears the interruption).
+async fn note_version_missing<D: KeyRotating>(
+    deps: &D,
+    conn: &mut Conn<D>,
+    operation: &Operation,
+) -> error_stack::Result<(), KernelError> {
+    let master = deps.master_key_repository();
+    let repository = deps.key_ops_repository();
+    let state = master.state(conn).await?;
+    let Some(write_version) = state.write_version else {
+        return Ok(());
+    };
+    let db_now = master.database_time(conn).await?;
+    let holder = master
+        .live_observations(conn, ALIVE_SECS)
+        .await?
+        .iter()
+        .any(|observation| {
+            valid(observation, db_now, state.gen)
+                .is_some_and(|result| result.versions.contains(&write_version))
+        });
+    let now = repository.now(conn).await?;
+    if holder {
+        if operation.interrupt_reason.as_deref() == Some(VERSION_MISSING) {
+            repository
+                .set_interruption(conn, operation.id, None, &serde_json::json!([]), now)
+                .await?;
+        }
+    } else {
+        repository
+            .set_interruption(
+                conn,
+                operation.id,
+                Some(VERSION_MISSING),
+                &serde_json::json!([]),
+                now,
+            )
+            .await?;
+    }
+    Ok(())
 }
 
 /// The start of every step: the lease is still this runner's, and this process may handle key
@@ -239,8 +329,17 @@ async fn lane_batch<D: KeyRotating>(
     lane: Lane,
 ) -> error_stack::Result<Option<(Batch, Vec<Unit>)>, KernelError> {
     let mut conn = deps.database_connection().connection().await?;
+    lane_batch_in(deps, &mut conn, operation_id, lane).await
+}
+
+async fn lane_batch_in<D: KeyRotating>(
+    deps: &D,
+    conn: &mut Conn<D>,
+    operation_id: i64,
+    lane: Lane,
+) -> error_stack::Result<Option<(Batch, Vec<Unit>)>, KernelError> {
     let repository = deps.key_ops_repository();
-    let batches = repository.batches(&mut conn, operation_id).await?;
+    let batches = repository.batches(conn, operation_id).await?;
     let candidate = match lane {
         Lane::Profile => batches
             .into_iter()
@@ -253,7 +352,7 @@ async fn lane_batch<D: KeyRotating>(
     let Some(batch) = candidate else {
         return Ok(None);
     };
-    let units = repository.batch_units(&mut conn, batch.id).await?;
+    let units = repository.batch_units(conn, batch.id).await?;
     if is_instance_batch(&units) != (lane == Lane::Instance) {
         return Ok(None);
     }

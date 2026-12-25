@@ -14,6 +14,7 @@ type HeldKey = (i64, i64, i64);
 
 pub struct KeyRuntime {
     boot_id: String,
+    worker_id: String,
     ring: Arc<dyn MasterKeyRing>,
     pools: Arc<KeyOpsPools>,
     cache: SigningKeyCache,
@@ -24,12 +25,14 @@ impl KeyRuntime {
     /// `boot_id` identifies this process start in the observation table (a fresh random value on
     /// every start, so a restarted process is a new participant).
     pub fn new(ring: Arc<dyn MasterKeyRing>, pools: Arc<KeyOpsPools>) -> Arc<Self> {
+        let boot_id = rand::distributions::DistString::sample_string(
+            &rand::distributions::Alphanumeric,
+            &mut rand::thread_rng(),
+            24,
+        );
         Arc::new(Self {
-            boot_id: rand::distributions::DistString::sample_string(
-                &rand::distributions::Alphanumeric,
-                &mut rand::thread_rng(),
-                24,
-            ),
+            worker_id: format!("worker-{boot_id}"),
+            boot_id,
             ring,
             pools,
             cache: SigningKeyCache::default(),
@@ -39,6 +42,13 @@ impl KeyRuntime {
 
     pub fn boot_id(&self) -> &str {
         &self.boot_id
+    }
+
+    /// The name of this process in the lease of an operation. The rotation loop and the C-25
+    /// resume both use it, so the lease that C-25 takes is one the loop of the same process runs
+    /// on (E1-0 1.3: the accepted value is bound to the process that takes the lease).
+    pub fn worker_id(&self) -> &str {
+        &self.worker_id
     }
 
     pub fn ring(&self) -> &Arc<dyn MasterKeyRing> {

@@ -75,7 +75,14 @@ pub async fn drive_reencrypt<D: KeyRotating>(
             Step::Lost => return Ok(DriveOutcome::Lost),
             Step::NotEligible => return Ok(DriveOutcome::NotEligible),
             Step::Waiting(at) => {
-                give_back(deps, &lease).await?;
+                // While the confirmation waits for the answers (nothing left to convert) the
+                // lease stays with this runner: giving it back would make the next cycle look
+                // like a takeover and raise `confirm_epoch` again (RE3), so the 60 seconds of
+                // OB8 would never run out. A runner that dies is still replaced when the lease
+                // expires, and that takeover raises the epoch.
+                if operation.stage != "confirming" {
+                    give_back(deps, &lease).await?;
+                }
                 return Ok(DriveOutcome::Waiting(at));
             }
         }
@@ -105,7 +112,7 @@ async fn give_back<D: KeyRotating>(
 
 /// Takes the lease when this process can do some of the work (E1-0 5.4). A confirmation stage that
 /// is taken over gets a new `confirm_epoch` (RE3).
-async fn acquire<D: KeyRotating>(
+pub(crate) async fn acquire<D: KeyRotating>(
     deps: &D,
     operation_id: i64,
     worker: &str,
@@ -262,7 +269,7 @@ enum Converted {
 /// locks, the decryption and the encryption happen in the key pool outside any transaction, and
 /// control transaction B writes all of the results at once (every key row (4) before the state row
 /// (5), which the write gate takes itself).
-async fn convert_round<D: KeyRotating>(
+pub(crate) async fn convert_round<D: KeyRotating>(
     deps: &D,
     lease: &Lease,
     operation: &Operation,

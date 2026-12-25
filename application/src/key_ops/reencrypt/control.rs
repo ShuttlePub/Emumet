@@ -39,7 +39,11 @@ pub enum Control {
     Interrupted(String),
 }
 
-fn valid(observation: &Observation, now: OffsetDateTime, gen: i64) -> Option<&ObservationResult> {
+pub(crate) fn valid(
+    observation: &Observation,
+    now: OffsetDateTime,
+    gen: i64,
+) -> Option<&ObservationResult> {
     observation
         .result
         .as_ref()
@@ -244,7 +248,10 @@ async fn control_in_transaction<D: KeyRotating>(
                     })
                 })
         });
-        if !convertible {
+        // An accepted rebuild request needs only W, which a live process sees (the check at the
+        // top), so it runs while the rows that nobody can convert wait. They are looked at again
+        // once no request is open.
+        if !convertible && open_requests == 0 {
             return interrupt(deps, conn, &operation, "from_missing", &[]).await;
         }
     } else if aead + lost > 0 && open_requests == 0 {

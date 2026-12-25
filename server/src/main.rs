@@ -155,10 +155,16 @@ async fn run_server(shutdown_deadline: &mut Option<std::time::Instant>) -> Resul
 
     // Runs the rotations whose lease this process can take and revokes retired keys that are due
     // (E1-R EP1, TX5). Which process runs an operation is decided by the lease in the database.
+    // The loop runs under the name of the process's key runtime, the one a C-25 resume takes its
+    // lease for.
+    let key_worker_name = {
+        use application::key_ops::runtime::DependOnKeyRuntime;
+        app.key_runtime().worker_id().to_string()
+    };
     let (key_rotation_shutdown, _key_rotation_handle) =
         application::key_ops::rotation::worker::spawn_rotation_worker(
             app.clone(),
-            format!("{}-{}", worker_id, uuid::Uuid::new_v4()),
+            key_worker_name,
             application::key_ops::rotation::RotationConfig::default(),
         );
 

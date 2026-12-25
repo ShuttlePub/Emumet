@@ -8,6 +8,7 @@
 use super::bulk::{world_on, BulkWorld, A};
 use super::support::{Env, TestModule};
 use crate::key_ops::reencrypt::health::key_health;
+use crate::key_ops::reencrypt::runner::{acquire, convert_round};
 use crate::key_ops::reencrypt::{
     preview_reencrypt, preview_resume, resume_with_password, start_reencrypt, ReencryptStart,
     ResumeOutcome, ResumeRequest, StartReencrypt,
@@ -15,9 +16,16 @@ use crate::key_ops::reencrypt::{
 use crate::key_ops::rotation::rebuild::{
     preview_rebuild, start_rebuild, RebuildItem, StartRebuildRequest,
 };
+use crate::key_ops::rotation::runner::Step;
+use crate::key_ops::rotation::worker::spawn_rotation_worker;
 use crate::key_ops::rotation::{drive_operation, DriveOutcome, RotationTarget, StartOutcome};
 use crate::profile_signing_key::EnsureProfileSigningKeysUseCase;
-use kernel::prelude::entity::{Initiator, KeyOwner, KeyRef, OperationMode, ProfileId};
+use kernel::interfaces::database::{DatabaseConnection, DependOnDatabaseConnection};
+use kernel::interfaces::repository::{DependOnKeyOpsRepository, KeyOpsRepository, LockMode};
+use kernel::prelude::entity::{Initiator, KeyOwner, KeyRef, Operation, OperationMode, ProfileId};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 pub(super) const B: &[u8] = b"password-b";
@@ -70,14 +78,16 @@ impl BulkWorld {
     }
 
     /// Drives until the operation ends. The observation of the process after each pass stands for
-    /// the periodic observation of the engine.
+    /// the periodic observation of the engine. Every process runs under its own worker name, the
+    /// one its rotation loop and its C-25 lease use.
     pub(super) async fn drive_to_end(&self, modules: &[&TestModule], op: i64) {
         for _ in 0..12 {
             for module in modules {
                 module.observe().await;
             }
             for module in modules {
-                if self.drive_on(module, op, "w1").await == DriveOutcome::Finished {
+                let worker = module.key_runtime.worker_id().to_string();
+                if self.drive_on(module, op, &worker).await == DriveOutcome::Finished {
                     return;
                 }
             }
@@ -387,7 +397,6 @@ async fn rows_that_only_a_process_without_the_write_version_can_read_are_from_mi
             operation_id: op,
             password: pw(C),
             expected_digest: preview.digest.clone(),
-            worker: "w1".to_string(),
             initiator: Initiator::Test,
         },
         &w.config,
@@ -401,7 +410,6 @@ async fn rows_that_only_a_process_without_the_write_version_can_read_are_from_mi
             operation_id: op,
             password: pw(A),
             expected_digest: preview.digest,
-            worker: "w1".to_string(),
             initiator: Initiator::Test,
         },
         &w.config,
@@ -451,7 +459,6 @@ async fn c25_is_not_accepted_unless_the_operation_waits_for_an_old_version() {
             operation_id: op,
             password: pw(A),
             expected_digest: preview.digest,
-            worker: "w1".to_string(),
             initiator: Initiator::Test,
         },
         &w.config,
@@ -655,5 +662,390 @@ async fn x6_an_emergency_rotation_that_comes_first_takes_the_profile_out_of_the_
         "the conversion did not touch the key of the emergency rotation"
     );
     assert_eq!(w.reservations().await, 0);
+    assert_eq!(w.operation_state(op).await, ("completed".to_string(), None));
+}
+
+async fn operation_of(module: &TestModule, op: i64) -> Operation {
+    let mut conn = module.database_connection().connection().await.unwrap();
+    module
+        .key_ops_repository()
+        .find_operation(&mut conn, op, LockMode::None)
+        .await
+        .unwrap()
+        .expect("the operation exists")
+}
+
+/// A process that sees only the new password, with the old one hidden from `p` for good: the rows
+/// under version 1 wait as `from_missing`. Returns that process and its worker name.
+async fn only_the_write_version_is_left(
+    w: &BulkWorld,
+    p: &TestModule,
+    op: i64,
+) -> (TestModule, String) {
+    let only_b = w.env.started(Some(B), None).await;
+    p.ring.set_current(None);
+    p.ring.set_next(None);
+    p.observe().await;
+    only_b.observe().await;
+    let worker = only_b.key_runtime.worker_id().to_string();
+    assert_eq!(
+        w.drive_on(&only_b, op, &worker).await,
+        DriveOutcome::Waiting(None)
+    );
+    assert_eq!(
+        w.operation_state(op).await,
+        ("interrupted".to_string(), Some("from_missing".to_string()))
+    );
+    (only_b, worker)
+}
+
+/// The password a C-25 resume accepted is used by the rotation loop of the process that accepted
+/// it, under the worker name both share (E1-P RE5): the lease C-25 takes is the lease the loop runs
+/// on, so the operation goes on to its end without anything else being done.
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn c25_accepted_by_a_process_is_carried_to_the_end_by_its_own_rotation_loop() {
+    let (w, p) = world(2).await;
+    let op = w.start_reencrypt_op(&p, B).await;
+    let (only_b, worker) = only_the_write_version_is_left(&w, &p, op).await;
+    w.forget(&p).await;
+    let preview = preview_resume(&only_b, op).await.unwrap().unwrap();
+    let accepted = resume_with_password(
+        &only_b,
+        &ResumeRequest {
+            operation_id: op,
+            password: pw(A),
+            expected_digest: preview.digest,
+            initiator: Initiator::Test,
+        },
+        &w.config,
+    )
+    .await
+    .unwrap();
+    let ResumeOutcome::Accepted { lease_epoch, .. } = accepted else {
+        panic!("not accepted: {accepted:?}");
+    };
+    let owner: Option<String> =
+        sqlx::query_scalar("SELECT lease_owner FROM key_operations WHERE id = $1")
+            .bind(op)
+            .fetch_one(&w.env.iso.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        owner.as_deref(),
+        Some(worker.as_str()),
+        "C-25 takes the lease for the name of the rotation loop of this process"
+    );
+
+    // Only the loop of the process runs from here on; the test only plays the periodic
+    // observation of the engine.
+    let (shutdown, handle) = spawn_rotation_worker(only_b.clone(), worker.clone(), w.config);
+    let finished = tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            only_b.observe().await;
+            if w.operation_state(op).await.0 == "completed" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await;
+    shutdown.trigger();
+    handle.await.unwrap();
+    assert!(
+        finished.is_ok(),
+        "the loop did not finish the operation: {:?}",
+        w.operation_state(op).await
+    );
+    assert_eq!(w.rows_under(1).await, 0);
+    assert_eq!(w.rows_under(2).await, 3);
+    assert!(
+        only_b
+            .key_runtime
+            .held_password(op, lease_epoch, 1)
+            .is_none(),
+        "the value does not outlive the operation"
+    );
+}
+
+/// A rebuild request that was accepted while rows wait for an old version (`from_missing`) is
+/// carried out by the process that sees W alone; the rows that nobody can convert are looked at
+/// again when the request is done (E1-0 1.3, 2.2 R4, 5.4).
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn a_rebuild_request_is_carried_out_while_rows_that_nobody_can_convert_wait() {
+    let (w, p) = world(3).await;
+    w.mark_profile_key(w.profiles[0]).await;
+    let old = w.active_uri(w.profiles[0]).await;
+    let op = w.start_reencrypt_op(&p, B).await;
+    let (only_b, worker) = only_the_write_version_is_left(&w, &p, op).await;
+    assert_eq!(
+        w.rows_under(1).await,
+        4,
+        "three unmarked rows wait for version 1, and the marked one still has its ciphertext"
+    );
+
+    let key = w.profile_key(w.profiles[0]).await;
+    let StartOutcome::Requested {
+        operation_id,
+        request_ids,
+    } = w.request_rebuild(&only_b, std::slice::from_ref(&key)).await
+    else {
+        panic!("the request was not accepted");
+    };
+    assert_eq!(operation_id, op);
+
+    // The process that sees W does not stop at the rows it cannot convert: the request runs.
+    assert_eq!(
+        w.drive_on(&only_b, op, &worker).await,
+        DriveOutcome::Waiting(None)
+    );
+    assert_ne!(w.active_uri(w.profiles[0]).await, old);
+    let (state, new_uri): (String, Option<String>) =
+        sqlx::query_as("SELECT state, new_key_id_uri FROM key_operation_requests WHERE id = $1")
+            .bind(request_ids[0])
+            .fetch_one(&w.env.iso.pool)
+            .await
+            .unwrap();
+    assert_eq!(state, "done");
+    assert_eq!(new_uri.unwrap(), w.active_uri(w.profiles[0]).await);
+    // With the request done the remaining rows are judged again: nobody can convert them.
+    assert_eq!(
+        w.operation_state(op).await,
+        ("interrupted".to_string(), Some("from_missing".to_string()))
+    );
+    assert_eq!(w.rows_under(1).await, 3);
+
+    // The old password comes back: the rest converts and the operation ends.
+    p.ring.set_current(Some(A.to_vec()));
+    p.ring.set_next(Some(B.to_vec()));
+    w.drive_to_end(&[&p, &only_b], op).await;
+    assert_eq!(w.rows_under(1).await, 0);
+    assert_eq!(w.reservations().await, 0);
+}
+
+/// Occupies every slot of the key pool of a process until it is released, so that a runner of that
+/// process stands between the two control transactions of a round (after it read its items, before
+/// it writes them back).
+struct PoolHold {
+    gate: Arc<AtomicBool>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl PoolHold {
+    async fn new(module: &TestModule) -> Self {
+        let gate = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(AtomicUsize::new(0));
+        let capacity = module.key_runtime.pools().key_capacity();
+        let mut tasks = Vec::new();
+        for _ in 0..capacity {
+            let (pools, gate, started) = (
+                module.key_runtime.pools().clone(),
+                gate.clone(),
+                started.clone(),
+            );
+            tasks.push(tokio::spawn(async move {
+                let _ = pools
+                    .run_key(move || {
+                        started.fetch_add(1, Ordering::SeqCst);
+                        while !gate.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    })
+                    .await;
+            }));
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while started.load(Ordering::SeqCst) < capacity {
+            assert!(Instant::now() < deadline, "the pool slots were not taken");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Self { gate, tasks }
+    }
+
+    async fn release(self) {
+        self.gate.store(true, Ordering::SeqCst);
+        for task in self.tasks {
+            task.await.unwrap();
+        }
+    }
+}
+
+/// T6 and X15: a runner stops between its two control transactions, its items stay reserved, a
+/// second process takes the operation over, and
+/// * while it does, an emergency rotation of a reserved owner is `Busy` (the reservation is not
+///   given up on a takeover),
+/// * the first runner, which goes on after the takeover with the token and epoch it took before,
+///   is refused when it writes back, and wrote nothing,
+/// * the new runner converts every item exactly once and the operation ends.
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn t6_x15_a_runner_that_stopped_with_reserved_items_is_replaced_without_a_gap_and_is_shut_out(
+) {
+    let (w, p) = world(3).await;
+    let op = w.start_reencrypt_op(&p, B).await;
+    let q = w.env.started(Some(A), Some(B)).await;
+    p.observe().await;
+    q.observe().await;
+    let (p_worker, q_worker) = (
+        p.key_runtime.worker_id().to_string(),
+        q.key_runtime.worker_id().to_string(),
+    );
+
+    // P takes the lease and starts a round; it stands still while it converts (pool slots held).
+    let lease = acquire(&p, op, &p_worker, &w.config)
+        .await
+        .unwrap()
+        .unwrap_or_else(|outcome| panic!("P did not get the lease: {outcome:?}"));
+    let operation = operation_of(&p, op).await;
+    let hold = PoolHold::new(&p).await;
+    let round = {
+        let (p, lease, config) = (p.clone(), lease.clone(), w.config);
+        tokio::spawn(async move { convert_round(&p, &lease, &operation, &config).await })
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let reserved: Vec<String> = loop {
+        let reserved: Vec<String> = sqlx::query_scalar(
+            "SELECT target FROM key_operation_targets \
+             WHERE operation_id = $1 AND kind = 'item' AND released_at IS NULL ORDER BY target",
+        )
+        .bind(op)
+        .fetch_all(&w.env.iso.pool)
+        .await
+        .unwrap();
+        if !reserved.is_empty() {
+            break reserved;
+        }
+        assert!(Instant::now() < deadline, "the runner reserved nothing");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(w.rows_under(1).await, 4, "nothing is written back yet");
+
+    // The lease of P runs out and Q takes the operation over: a new epoch, a new token.
+    super::bulk::shift_clock(&w.env, 120).await;
+    let taken = acquire(&q, op, &q_worker, &w.config)
+        .await
+        .unwrap()
+        .unwrap_or_else(|outcome| panic!("Q did not get the lease: {outcome:?}"));
+    assert_eq!(taken.epoch, lease.epoch + 1);
+    assert_ne!(taken.token, lease.token);
+
+    // X15: the reserved owner is still reserved, so an emergency rotation of it is refused.
+    let target = match reserved[0].strip_prefix("profile:") {
+        Some(id) => RotationTarget::Profile(ProfileId::new(id.parse::<i64>().unwrap())),
+        None => RotationTarget::Instance,
+    };
+    let emergency = w.single(&q, target, OperationMode::Immediate).await;
+    let StartOutcome::Busy(info) = emergency else {
+        panic!("an emergency rotation of a reserved item is Busy: {emergency:?}");
+    };
+    assert_eq!(
+        (info.holder, info.target.as_str()),
+        (op, reserved[0].as_str())
+    );
+    assert_eq!(
+        w.env
+            .count("SELECT count(*) FROM key_operations WHERE kind <> 'reencrypt'")
+            .await,
+        0
+    );
+
+    // T6: P goes on and writes back with the token and the epoch of before the takeover.
+    hold.release().await;
+    let step = round.await.unwrap().unwrap();
+    assert!(
+        matches!(step, Step::Lost),
+        "the write of the old runner is refused"
+    );
+    assert_eq!(w.rows_under(1).await, 4, "the old runner wrote nothing");
+    assert_eq!(
+        w.env
+            .count(&format!(
+                "SELECT count(*) FROM key_operation_targets \
+                 WHERE operation_id = {op} AND kind = 'item' AND released_at IS NULL"
+            ))
+            .await,
+        reserved.len() as i64,
+        "the items stayed reserved through the takeover"
+    );
+
+    // Q converts the items it took over, once each, and ends the operation.
+    let before: Vec<(i64, i64)> =
+        sqlx::query_as("SELECT id, revision FROM profile_signing_keys ORDER BY id")
+            .fetch_all(&w.env.iso.pool)
+            .await
+            .unwrap();
+    // P is alive again and answers the confirmation like every other live process.
+    w.drive_to_end(&[&q, &p], op).await;
+    assert_eq!(w.rows_under(1).await, 0);
+    assert_eq!(w.rows_under(2).await, 4);
+    let after: Vec<(i64, i64)> =
+        sqlx::query_as("SELECT id, revision FROM profile_signing_keys ORDER BY id")
+            .fetch_all(&w.env.iso.pool)
+            .await
+            .unwrap();
+    assert_eq!(before, after);
+    assert_eq!(w.reservations().await, 0);
+    assert_eq!(w.operation_state(op).await, ("completed".to_string(), None));
+}
+
+/// A confirmation that waits for the answer of another process keeps its epoch from one cycle of
+/// the runner to the next: the 60 seconds after which a silent process interrupts the operation
+/// (OB8) run from the start of that epoch. Only a runner that is replaced raises it (RE3).
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn a_confirmation_that_waits_for_an_answer_keeps_its_epoch_until_the_runner_is_replaced() {
+    let (w, p) = world(2).await;
+    let op = w.start_reencrypt_op(&p, B).await;
+    // Q is alive and reads both passwords, but it has not answered for the confirmation epoch.
+    let q = w.env.started(Some(A), Some(B)).await;
+    let worker = p.key_runtime.worker_id().to_string();
+    let stage_and_epoch = || async {
+        sqlx::query_as::<_, (String, i64)>(
+            "SELECT stage, confirm_epoch FROM key_operations WHERE id = $1",
+        )
+        .bind(op)
+        .fetch_one(&w.env.iso.pool)
+        .await
+        .unwrap()
+    };
+    for _ in 0..8 {
+        p.observe().await;
+        w.drive_on(&p, op, &worker).await;
+        if stage_and_epoch().await.0 == "confirming" {
+            break;
+        }
+    }
+    let (stage, epoch) = stage_and_epoch().await;
+    assert_eq!(stage, "confirming");
+    assert_eq!(w.rows_under(1).await, 0);
+    let lease_epoch = w
+        .env
+        .count(&format!(
+            "SELECT lease_epoch FROM key_operations WHERE id = {op}"
+        ))
+        .await;
+
+    for _ in 0..4 {
+        p.observe().await;
+        w.drive_on(&p, op, &worker).await;
+    }
+    assert_eq!(
+        stage_and_epoch().await,
+        ("confirming".to_string(), epoch),
+        "waiting for an answer is not a takeover"
+    );
+    assert_eq!(
+        w.env
+            .count(&format!(
+                "SELECT lease_epoch FROM key_operations WHERE id = {op}"
+            ))
+            .await,
+        lease_epoch
+    );
+    assert_eq!(w.operation_state(op).await, ("running".to_string(), None));
+
+    // Q answers for that epoch and the operation is complete.
+    w.drive_to_end(&[&p, &q], op).await;
     assert_eq!(w.operation_state(op).await, ("completed".to_string(), None));
 }

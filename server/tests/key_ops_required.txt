@@ -222,3 +222,16 @@ server test:e2e_ap_key_rotation run helpers::the_rows_of_a_peer_are_read_with_th
 server test:e2e_ap_key_rotation run helpers::only_a_well_formed_key_id_is_published
 server test:e2e_ap_key_rotation run helpers::the_evidence_of_a_failure_names_the_stage_and_an_enumerated_reason_only
 application lib run key_ops::tests::reencrypt::x6_an_emergency_rotation_that_comes_first_takes_the_profile_out_of_the_conversion
+
+# R1 (final review): the worker name shared by the rotation loop and C-25, a rebuild request that runs while rows wait for an
+# old version, the lease of a process that can run no stage and `version_missing`, and the ordered races X11, T6, X12, X15, X16
+application lib run key_ops::tests::reencrypt::c25_accepted_by_a_process_is_carried_to_the_end_by_its_own_rotation_loop
+application lib run key_ops::tests::reencrypt::a_rebuild_request_is_carried_out_while_rows_that_nobody_can_convert_wait
+application lib run key_ops::tests::reencrypt::t6_x15_a_runner_that_stopped_with_reserved_items_is_replaced_without_a_gap_and_is_shut_out
+application lib run key_ops::tests::rotation::x11_the_token_and_epoch_taken_before_a_takeover_cannot_write_after_it
+application lib run key_ops::tests::rotation::version_missing_is_recorded_when_no_process_sees_the_write_version_and_the_operation_resumes_when_it_is_back
+application lib run key_ops::tests::rotation::a_process_without_the_write_version_gives_up_its_lease_to_one_that_has_it
+application lib run key_ops::tests::recovery::x12_a_c25_resume_that_comes_first_wins_and_the_declaration_is_refused
+application lib run key_ops::tests::recovery::x12_a_declaration_that_comes_first_wins_and_the_c25_resume_is_refused
+application lib run key_ops::tests::recovery::x16_a_declaration_takes_no_owner_or_key_lock_after_it_holds_the_state_row
+application lib run key_ops::tests::reencrypt::a_confirmation_that_waits_for_an_answer_keeps_its_epoch_until_the_runner_is_replaced

@@ -581,7 +581,6 @@ pub struct ResumeRequest {
     pub operation_id: i64,
     pub password: Zeroizing<Vec<u8>>,
     pub expected_digest: String,
-    pub worker: String,
     pub initiator: Initiator,
 }
 
@@ -660,11 +659,15 @@ pub async fn resume_with_password<D: KeyRotating>(
         return Ok(ResumeOutcome::PasswordMismatch);
     };
     let expected_epoch = operation.lease_epoch;
+    // The lease is taken for the name the rotation loop of this process runs under, so the loop
+    // carries the operation on from here and the value kept below is usable by it.
+    let worker_name = runtime.worker_id().to_string();
     let (worker, request_copy, lease_duration) = (deps.clone(), request.clone(), config.lease);
     let accepted = deps
         .transaction_manager()
         .transaction(move |conn: &mut Conn<D>| {
-            let (deps, request) = (worker.clone(), request_copy.clone());
+            let (deps, request, worker_name) =
+                (worker.clone(), request_copy.clone(), worker_name.clone());
             Box::pin(async move {
                 let repository = deps.key_ops_repository();
                 repository.lock_control(conn).await?;
@@ -683,7 +686,7 @@ pub async fn resume_with_password<D: KeyRotating>(
                 let now = repository.now(conn).await?;
                 let token = super::rotation::runner::random_token();
                 let Some(leased) = repository
-                    .take_lease(conn, operation.id, &request.worker, &token, lease_duration)
+                    .take_lease(conn, operation.id, &worker_name, &token, lease_duration)
                     .await?
                 else {
                     return Ok(None);

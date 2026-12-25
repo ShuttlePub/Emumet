@@ -10,9 +10,15 @@ use super::support::{Env, TestModule};
 use crate::key_ops::recovery::{
     declare_lost, preview_declaration, DeclareConfig, DeclareOutcome, DeclareRequest,
 };
-use crate::key_ops::rotation::{drive_operation, DriveOutcome, RotationTarget, StartOutcome};
+use crate::key_ops::reencrypt::{
+    preview_resume, resume_with_password, ResumeOutcome, ResumeRequest,
+};
+use crate::key_ops::rotation::{
+    drive_operation, DriveOutcome, RotationConfig, RotationTarget, StartOutcome,
+};
 use kernel::prelude::entity::{Initiator, MasterKeyVersionId, OperationMode, ProfileId};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 fn config() -> DeclareConfig {
     DeclareConfig {
@@ -549,4 +555,288 @@ async fn a_declaration_does_not_end_an_operation_that_has_nothing_to_do_with_rot
         0,
         "only the recovery operation is left"
     );
+}
+
+/// A re-encryption that waits for version 1 (`from_missing`) with nobody left who reads it, and the
+/// process `only_b` that reads the write version B alone: both C-25 and the declaration of loss
+/// can be asked of it.
+async fn from_missing_world() -> (BulkWorld, TestModule, i64) {
+    let env = Env::new().await;
+    let p = env.started(Some(A), Some(B)).await;
+    let w = world_on(env, p.clone(), 2, 2, 2).await;
+    let op = w.start_reencrypt_op(&p, B).await;
+    let only_b = w.env.started(Some(B), None).await;
+    p.ring.set_current(None);
+    p.ring.set_next(None);
+    p.observe().await;
+    only_b.observe().await;
+    let worker = only_b.key_runtime.worker_id().to_string();
+    assert_eq!(
+        w.drive_on(&only_b, op, &worker).await,
+        DriveOutcome::Waiting(None)
+    );
+    assert_eq!(
+        w.operation_state(op).await,
+        ("interrupted".to_string(), Some("from_missing".to_string()))
+    );
+    w.forget(&p).await;
+    (w, only_b, op)
+}
+
+async fn resume_request(module: &TestModule, op: i64, digest: String) -> ResumeOutcome {
+    resume_with_password(
+        module,
+        &ResumeRequest {
+            operation_id: op,
+            password: Zeroizing::new(A.to_vec()),
+            expected_digest: digest,
+            initiator: Initiator::Test,
+        },
+        &RotationConfig::default(),
+    )
+    .await
+    .unwrap()
+}
+
+/// X12 (C-25 first): the resume that was accepted holds version 1 for its lease, so the
+/// declaration that comes after it is refused and nothing of the loss is written.
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn x12_a_c25_resume_that_comes_first_wins_and_the_declaration_is_refused() {
+    let (w, only_b, op) = from_missing_world().await;
+    let preview = preview_resume(&only_b, op).await.unwrap().unwrap();
+    let outcome = resume_request(&only_b, op, preview.digest).await;
+    assert!(
+        matches!(outcome, ResumeOutcome::Accepted { version: 1, .. }),
+        "{outcome:?}"
+    );
+
+    let declared = w.declare(&only_b).await;
+    assert_eq!(
+        declared,
+        DeclareOutcome::PreconditionFailed("held_by_lease".to_string())
+    );
+    assert_eq!(
+        w.env
+            .count("SELECT count(*) FROM master_key_versions WHERE state = 'lost'")
+            .await,
+        0
+    );
+    assert_eq!(w.marked_keys("version_lost").await, 0);
+    assert_eq!(
+        w.env
+            .count("SELECT count(*) FROM key_events WHERE kind = 'loss_declared'")
+            .await,
+        0
+    );
+    let (state, phase): (String, Option<String>) =
+        sqlx::query_as("SELECT state, phase FROM key_operations WHERE id = $1")
+            .bind(op)
+            .fetch_one(&w.env.iso.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (state.as_str(), phase.as_deref()),
+        ("running", Some("reencrypting"))
+    );
+    let held: serde_json::Value =
+        sqlx::query_scalar("SELECT held_versions FROM key_operations WHERE id = $1")
+            .bind(op)
+            .fetch_one(&w.env.iso.pool)
+            .await
+            .unwrap();
+    assert_eq!(held.as_array().map(Vec::len), Some(1));
+}
+
+/// X12 (declaration first): the declaration ends the wait for version 1 by taking the operation over
+/// as the recovery operation, so a C-25 resume that was asked for before is refused and holds
+/// nothing.
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn x12_a_declaration_that_comes_first_wins_and_the_c25_resume_is_refused() {
+    let (w, only_b, op) = from_missing_world().await;
+    let preview = preview_resume(&only_b, op).await.unwrap().unwrap();
+    assert_eq!(recovery_id(w.declare(&only_b).await), op);
+
+    let outcome = resume_request(&only_b, op, preview.digest).await;
+    assert!(
+        matches!(
+            outcome,
+            ResumeOutcome::StateChanged | ResumeOutcome::PreconditionFailed(_)
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        w.env
+            .count("SELECT count(*) FROM master_key_versions WHERE state = 'lost'")
+            .await,
+        1
+    );
+    let held: serde_json::Value =
+        sqlx::query_scalar("SELECT held_versions FROM key_operations WHERE id = $1")
+            .bind(op)
+            .fetch_one(&w.env.iso.pool)
+            .await
+            .unwrap();
+    assert_eq!(held.as_array().map(Vec::len), Some(0));
+    assert!(only_b
+        .key_runtime
+        .held_password(op, w_epoch(&w, op).await, 1)
+        .is_none());
+    let phase: Option<String> =
+        sqlx::query_scalar("SELECT phase FROM key_operations WHERE id = $1")
+            .bind(op)
+            .fetch_one(&w.env.iso.pool)
+            .await
+            .unwrap();
+    assert_eq!(phase.as_deref(), Some("recovery"));
+}
+
+async fn w_epoch(w: &BulkWorld, op: i64) -> i64 {
+    w.env
+        .count(&format!(
+            "SELECT lease_epoch FROM key_operations WHERE id = {op}"
+        ))
+        .await
+}
+
+/// The backend that waits for the lock of backend `blocker`.
+async fn waiting_for(pool: &sqlx::PgPool, blocker: i32) -> i32 {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let waiting: Option<i32> = sqlx::query_scalar(
+            "SELECT pid FROM pg_stat_activity \
+             WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)) LIMIT 1",
+        )
+        .bind(blocker)
+        .fetch_optional(pool)
+        .await
+        .unwrap();
+        if let Some(pid) = waiting {
+            return pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "nothing waits for backend {blocker}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// X16: once the declaration holds the state row (5) it takes no owner row (3) and no key row (4)
+/// that it did not take before. A concurrent transaction that holds the owner row and the key row
+/// of a Profile outside the declaration (its active key is under the version that is not lost) and
+/// then asks for the state row waits for the declaration, and both end: there is no lock cycle.
+///
+/// The order is fixed with real transactions: the declaration is stopped on the notification it
+/// writes last (another transaction holds the same row), after (5); only then the other transaction
+/// asks for (5).
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn x16_a_declaration_takes_no_owner_or_key_lock_after_it_holds_the_state_row() {
+    let env = Env::new().await;
+    let p = env.started(Some(A), Some(B)).await;
+    let w = world_on(env, p.clone(), 2, 2, 2).await;
+    let op = w.start_reencrypt_op(&p, B).await;
+    let q = w.env.started(Some(B), None).await;
+    p.ring.set_current(None);
+    p.ring.set_next(None);
+    p.observe().await;
+    q.observe().await;
+    // Profile 1 gets a key under B (an emergency rotation by the process that reads B).
+    let StartOutcome::Started {
+        operation_id: emergency,
+    } = w
+        .single(
+            &q,
+            RotationTarget::Profile(ProfileId::new(w.profiles[1])),
+            OperationMode::Immediate,
+        )
+        .await
+    else {
+        panic!("the emergency rotation did not start");
+    };
+    assert_eq!(
+        drive_operation(&q, emergency, q.key_runtime.worker_id(), &w.config)
+            .await
+            .unwrap(),
+        DriveOutcome::Finished
+    );
+    w.forget(&p).await;
+    q.observe().await;
+    let profile = w.profiles[1];
+    let key_id: i64 = sqlx::query_scalar(
+        "SELECT id FROM profile_signing_keys WHERE profile_id = $1 AND pw_version = 2 \
+           AND activated_at IS NOT NULL AND retired_at IS NULL AND revoked_at IS NULL",
+    )
+    .bind(profile)
+    .fetch_one(&w.env.iso.pool)
+    .await
+    .unwrap();
+
+    let pool = &w.env.iso.pool;
+    let preview = preview_declaration(&q, &lost_v1()).await.unwrap().unwrap();
+    let gen = w.env.count("SELECT gen FROM master_key_state").await;
+    // The row the declaration writes last: another transaction has it, so the declaration stops
+    // there, after it took (1) to (5).
+    let mut gate = pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO key_notifications (kind, target, reason) VALUES ('key_lost_declared', $1, 'gate')")
+        .bind(format!("{op}:{}", gen + 1))
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await
+        .unwrap();
+    // The other transaction holds (3) and (4) of Profile 1 and has not asked for (5).
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT 1 FROM key_owner_state WHERE owner_kind = 'profile' AND owner_id = $1 FOR UPDATE",
+    )
+    .bind(profile)
+    .execute(&mut *holder)
+    .await
+    .unwrap();
+    sqlx::query("SELECT 1 FROM profile_signing_keys WHERE id = $1 FOR UPDATE")
+        .bind(key_id)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+
+    let declaring = {
+        let q = q.clone();
+        let request = DeclareRequest {
+            lost: lost_v1(),
+            new_salt: preview.new_salt.clone(),
+            expected_digest: preview.digest.clone(),
+            initiator: Initiator::Test,
+            reason: "x16".to_string(),
+        };
+        tokio::spawn(async move { declare_lost(&q, &request, &config()).await })
+    };
+    let declaring_pid = waiting_for(pool, gate_pid).await;
+    // The declaration holds (5) now. The other transaction asks for it and waits for the
+    // declaration, not the other way round.
+    let holding = tokio::spawn(async move {
+        sqlx::query("SELECT 1 FROM master_key_state FOR SHARE")
+            .execute(&mut *holder)
+            .await?;
+        holder.commit().await
+    });
+    assert_eq!(waiting_for(pool, declaring_pid).await, holder_pid);
+
+    gate.rollback().await.unwrap();
+    let outcome = declaring.await.unwrap().unwrap();
+    assert_eq!(recovery_id(outcome), op);
+    holding
+        .await
+        .unwrap()
+        .expect("the other transaction was not a deadlock victim");
+    // Profile 0 and the instance carry the mark; the key of Profile 1 is under B and is not touched.
+    assert_eq!(w.marked_keys("version_lost").await, 2);
 }
