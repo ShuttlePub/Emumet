@@ -13,12 +13,15 @@ use driver::database::isolated_db::IsolatedDatabase;
 use driver::database::PostgresDatabase;
 use driver::registration_protection::EnvSource;
 use kernel::prelude::entity::SendLimit;
+use kernel::test_utils::LogCapture;
 use serde_json::{json, Value};
 use sqlx::postgres::PgPoolOptions;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 
 const COURIER_SECRET: &str = "courier-secret-0123456789abcdefghijklmnop";
 const PERMIT_SECRET: &str = "permit-secret-0123456789abcdefghijklmnopqr";
@@ -453,6 +456,8 @@ async fn auth_mail_requests_answer_503_five_seconds_after_they_were_received() {
 struct Stack {
     iso: IsolatedDatabase,
     addr: SocketAddr,
+    module: Arc<AppModule>,
+    smtp: SmtpFixture,
 }
 
 async fn module_for(database: PostgresDatabase) -> Arc<AppModule> {
@@ -470,12 +475,233 @@ async fn module_for(database: PostgresDatabase) -> Arc<AppModule> {
     )
 }
 
+// ---- 実の SMTP adapter に繋ぐ fixture --------------------------------------------------------
+
+const SMTP_USER: &str = "mailer";
+const SMTP_PASSWORD: &str = "smtp-password-0123456789";
+const SITE_HOST: &str = "emumet.example";
+
+/// fixture の SMTP 応答 (本文を含む行)。`{lease}` は、応答する時点で DB にある lease_token に置き換える。
+#[derive(Clone)]
+struct SmtpReplies {
+    auth: String,
+    mail: String,
+    rcpt: String,
+    data_end: String,
+    /// true なら STARTTLS を提示し、受けたら `220` の後に TLS ではない応答を返して切断する (TLS の失敗)。
+    broken_starttls: bool,
+}
+
+impl Default for SmtpReplies {
+    fn default() -> Self {
+        Self {
+            auth: "235 authenticated".to_string(),
+            mail: "250 sender ok".to_string(),
+            rcpt: "250 recipient ok".to_string(),
+            data_end: "250 queued".to_string(),
+            broken_starttls: false,
+        }
+    }
+}
+
+struct SmtpInner {
+    replies: Mutex<SmtpReplies>,
+    data_commands: AtomicUsize,
+    mails: AtomicUsize,
+    lease_pool: sqlx::PgPool,
+    leases: Mutex<Vec<String>>,
+}
+
+impl SmtpInner {
+    async fn render(&self, template: String) -> String {
+        if !template.contains("{lease}") {
+            return template;
+        }
+        let token = sqlx::query_scalar::<_, String>(
+            "SELECT lease_token FROM auth_mail_outbox \
+             WHERE status = 'sending' AND lease_token IS NOT NULL ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_optional(&self.lease_pool)
+        .await
+        .ok()
+        .flatten();
+        match token {
+            Some(token) => {
+                self.leases.lock().unwrap().push(token.clone());
+                template.replace("{lease}", &token)
+            }
+            None => template.replace("{lease}", "no-lease-found"),
+        }
+    }
+}
+
+/// 実際の TCP で話す小さな SMTP 模擬。DATA コマンドの回数を数える (fake の呼び出し回数とは別)。
+struct SmtpFixture {
+    port: u16,
+    inner: Arc<SmtpInner>,
+    task: JoinHandle<()>,
+}
+
+impl SmtpFixture {
+    async fn start(replies: SmtpReplies, lease_pool: sqlx::PgPool) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let inner = Arc::new(SmtpInner {
+            replies: Mutex::new(replies),
+            data_commands: AtomicUsize::new(0),
+            mails: AtomicUsize::new(0),
+            lease_pool,
+            leases: Mutex::new(Vec::new()),
+        });
+        let shared = inner.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                tokio::spawn(smtp_session(socket, shared.clone()));
+            }
+        });
+        Self { port, inner, task }
+    }
+
+    fn set_replies(&self, replies: SmtpReplies) {
+        *self.inner.replies.lock().unwrap() = replies;
+    }
+
+    fn data_commands(&self) -> usize {
+        self.inner.data_commands.load(Ordering::SeqCst)
+    }
+
+    fn mails(&self) -> usize {
+        self.inner.mails.load(Ordering::SeqCst)
+    }
+
+    fn leases(&self) -> Vec<String> {
+        self.inner.leases.lock().unwrap().clone()
+    }
+}
+
+impl Drop for SmtpFixture {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn smtp_session(socket: tokio::net::TcpStream, inner: Arc<SmtpInner>) {
+    let (read, mut write) = socket.into_split();
+    let mut lines = BufReader::new(read).lines();
+    if write.write_all(b"220 fixture ESMTP\r\n").await.is_err() {
+        return;
+    }
+    let mut body: Option<String> = None;
+    while let Ok(Some(line)) = lines.next_line().await {
+        let replies = inner.replies.lock().unwrap().clone();
+        let answer = if let Some(data) = body.as_mut() {
+            if line == "." {
+                body = None;
+                inner.mails.fetch_add(1, Ordering::SeqCst);
+                format!("{}\r\n", inner.render(replies.data_end).await)
+            } else {
+                data.push_str(&line);
+                continue;
+            }
+        } else if line.starts_with("EHLO") {
+            let starttls = if replies.broken_starttls {
+                "250-STARTTLS\r\n"
+            } else {
+                ""
+            };
+            format!("250-fixture\r\n{starttls}250-AUTH PLAIN\r\n250 8BITMIME\r\n")
+        } else if line == "STARTTLS" {
+            let _ = write
+                .write_all(b"220 ready to start TLS\r\nthis is not a TLS handshake\r\n")
+                .await;
+            break;
+        } else if line.starts_with("AUTH") {
+            format!("{}\r\n", inner.render(replies.auth).await)
+        } else if line.starts_with("MAIL FROM") {
+            format!("{}\r\n", inner.render(replies.mail).await)
+        } else if line.starts_with("RCPT TO") {
+            format!("{}\r\n", inner.render(replies.rcpt).await)
+        } else if line == "DATA" {
+            inner.data_commands.fetch_add(1, Ordering::SeqCst);
+            body = Some(String::new());
+            "354 send data\r\n".to_string()
+        } else if line == "QUIT" {
+            let _ = write.write_all(b"221 bye\r\n").await;
+            break;
+        } else {
+            "250 ok\r\n".to_string()
+        };
+        if write.write_all(answer.as_bytes()).await.is_err() {
+            break;
+        }
+    }
+}
+
+/// 実の `AppModule` に、fixture の SMTP と `AUTH_MAIL_SITE_HOST` を設定した実の adapter を繋ぐ。
+async fn module_with_smtp(database: PostgresDatabase, port: u16, tls: &str) -> Arc<AppModule> {
+    kernel::ensure_generator_initialized();
+    let source = EnvSource::new()
+        .with("REGISTRATION_SMTP_HOST", "127.0.0.1")
+        .with("REGISTRATION_SMTP_PORT", &port.to_string())
+        .with("REGISTRATION_SMTP_TLS", tls)
+        .with("REGISTRATION_SMTP_USERNAME", SMTP_USER)
+        .with("REGISTRATION_SMTP_PASSWORD", SMTP_PASSWORD)
+        .with("REGISTRATION_EMAIL_FROM", "Emumet <no-reply@example.com>")
+        .with("REGISTRATION_EMAIL_CANARY_ADDRESS", "canary@example.com")
+        .with("AUTH_MAIL_SITE_HOST", SITE_HOST);
+    Arc::new(
+        AppModule::new_for_test_database(
+            database,
+            "http://localhost:65535".to_string(),
+            "http://localhost:65535".to_string(),
+            "http://localhost:65535".to_string(),
+            "http://localhost:65535".to_string(),
+        )
+        .await
+        .expect("AppModule init failed")
+        .with_registration_fixture(&source, "http://localhost:65535"),
+    )
+}
+
 impl Stack {
     async fn start() -> Self {
+        Self::start_with(SmtpReplies::default(), "plaintext").await
+    }
+
+    /// 独立 DB・実の listener・実の SMTP adapter (fixture の SMTP に接続)。
+    async fn start_with(replies: SmtpReplies, tls: &str) -> Self {
         let iso = IsolatedDatabase::create().await;
-        let module = module_for(iso.database.clone()).await;
-        let addr = serve(AuthMailApi(module), config(loopback(), loopback())).await;
-        Self { iso, addr }
+        let smtp = SmtpFixture::start(replies, iso.pool.clone()).await;
+        let module = module_with_smtp(iso.database.clone(), smtp.port, tls).await;
+        let addr = serve(AuthMailApi(module.clone()), config(loopback(), loopback())).await;
+        Self {
+            iso,
+            addr,
+            module,
+            smtp,
+        }
+    }
+
+    /// worker と同じ `poll_once` を、`pending`・`sending` の行がなくなるまで回す。
+    async fn deliver_all(&self) {
+        let slots = Arc::new(Semaphore::new(super::worker::MAX_IN_FLIGHT));
+        let give_up = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            super::worker::poll_once(&self.module, &slots).await;
+            let open = self
+                .count(
+                    "SELECT count(*) FROM auth_mail_outbox WHERE status IN ('pending', 'sending')",
+                )
+                .await;
+            if open == 0 {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < give_up,
+                "delivery did not finish"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     async fn count(&self, sql: &str) -> i64 {
@@ -545,6 +771,16 @@ async fn auth_mail_permit_then_courier_stores_exactly_one_pending_row() {
             .await,
         1
     );
+    // 実際の adapter で worker を回しても、fixture が数えた SMTP の DATA は 1 回だけ。
+    stack.deliver_all().await;
+    assert_eq!(
+        stack
+            .count("SELECT count(*) FROM auth_mail_outbox WHERE status = 'sent'")
+            .await,
+        1
+    );
+    assert_eq!(stack.smtp.data_commands(), 1);
+    assert_eq!(stack.smtp.mails(), 1);
 }
 
 #[test_with::env(DATABASE_URL)]
@@ -777,4 +1013,413 @@ async fn auth_mail_response_lost_after_commit_is_absorbed_by_the_retry() {
             .await,
         1
     );
+    stack.deliver_all().await;
+    assert_eq!(stack.smtp.data_commands(), 1);
+    assert_eq!(stack.smtp.mails(), 1);
+}
+
+// ---- commit が受信から 5 秒より後に終わる (deferred trigger。E4-2) ------------------------------
+
+/// outbox の INSERT を commit まで遅らせる deferred trigger を仕掛ける。`committed` が真なら、
+/// 要求側の `statement_timeout` (残り時間) による取消しを関数の中で受け止めるので、commit は期限の後に成立する。
+/// 偽なら、遅延の後に必ず失敗させるので、commit は取り消される。
+async fn install_slow_commit(stack: &Stack, committed: bool) {
+    let tail = if committed {
+        ""
+    } else {
+        "RAISE EXCEPTION 'e4 deferred commit aborted';"
+    };
+    let function = format!(
+        "CREATE FUNCTION e4_slow_commit() RETURNS trigger LANGUAGE plpgsql AS $body$ \
+         BEGIN \
+           BEGIN PERFORM pg_sleep(8); EXCEPTION WHEN query_canceled THEN NULL; END; \
+           {tail} \
+           RETURN NULL; \
+         END $body$"
+    );
+    sqlx::query(&function)
+        .execute(&stack.iso.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE CONSTRAINT TRIGGER e4_slow_commit AFTER INSERT ON auth_mail_outbox \
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION e4_slow_commit()",
+    )
+    .execute(&stack.iso.pool)
+    .await
+    .unwrap();
+}
+
+/// trigger を無効にする。実行中の commit が持つ表の lock を待つので、その commit の終了を待つ barrier にもなる。
+async fn wait_for_slow_commit(stack: &Stack) {
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        sqlx::query("ALTER TABLE auth_mail_outbox DISABLE TRIGGER e4_slow_commit")
+            .execute(&stack.iso.pool),
+    )
+    .await
+    .expect("the deferred commit did not finish")
+    .unwrap();
+}
+
+async fn deferred_commit_case(committed: bool) {
+    let stack = Stack::start().await;
+    let (status, value) = stack.permit("login", "deferred@mail.example").await;
+    assert_eq!(status, 200);
+    let permit_id = value["permit_id"].as_str().unwrap().to_string();
+    install_slow_commit(&stack, committed).await;
+
+    let started = std::time::Instant::now();
+    assert_eq!(
+        stack
+            .courier("deferred@mail.example", Some(&permit_id))
+            .await,
+        503
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(4500) && elapsed <= Duration::from_millis(5500),
+        "{elapsed:?}"
+    );
+
+    wait_for_slow_commit(&stack).await;
+    let (rows, consumed) = if committed { (1, 1) } else { (0, 0) };
+    assert_eq!(
+        stack.count("SELECT count(*) FROM auth_mail_outbox").await,
+        rows
+    );
+    assert_eq!(
+        stack
+            .count("SELECT count(*) FROM auth_mail_permits WHERE consumed_at IS NOT NULL")
+            .await,
+        consumed
+    );
+
+    // 再到達は、commit が成立していたなら重複として、取り消されていたなら新規として、204 で 1 行・消費 1 に収束する。
+    assert_eq!(
+        stack
+            .courier("deferred@mail.example", Some(&permit_id))
+            .await,
+        204
+    );
+    assert_eq!(
+        stack
+            .count("SELECT count(*) FROM auth_mail_outbox WHERE status = 'pending'")
+            .await,
+        1
+    );
+    assert_eq!(
+        stack.count("SELECT count(*) FROM auth_mail_outbox").await,
+        1
+    );
+    assert_eq!(
+        stack
+            .count("SELECT count(*) FROM auth_mail_permits WHERE consumed_at IS NOT NULL")
+            .await,
+        1
+    );
+
+    // 実際の SMTP adapter と fixture で、DATA は 1 回だけ。
+    stack.deliver_all().await;
+    assert_eq!(
+        stack
+            .count("SELECT count(*) FROM auth_mail_outbox WHERE status = 'sent'")
+            .await,
+        1
+    );
+    assert_eq!(stack.smtp.data_commands(), 1);
+    assert_eq!(stack.smtp.mails(), 1);
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn auth_mail_commit_finishing_after_the_deadline_answers_503_and_converges_on_retry() {
+    deferred_commit_case(true).await;
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn auth_mail_commit_aborted_after_the_deadline_answers_503_and_converges_on_retry() {
+    deferred_commit_case(false).await;
+}
+
+// ---- 製品ログの非露出 (E4-6・E4-OBS) ---------------------------------------------------------
+
+const REPLY_MARKER: &str = "smtp-reply-marker-7c1d2e";
+const REQUEST_URL: &str =
+    "https://kratos.example/self-service/login?flow=leak-flow-id-5a9b&refresh=true";
+const WRONG_BEARER: &str = "wrong-bearer-token-0123456789abcdefghij";
+
+impl Stack {
+    async fn courier_with_url(&self, recipient: &str, permit_id: Option<&str>) -> u16 {
+        let mut body = courier_body(recipient, permit_id);
+        body["request_url"] = json!(REQUEST_URL);
+        post(self.addr, "/courier/messages", Some(COURIER_SECRET), &body).await
+    }
+
+    /// 用途が reauth の permit を取って、同じ宛先に届ける (`REQUEST_URL` の `refresh=true` は reauth になる)。
+    async fn arrive_with_permit(&self, recipient: &str) -> String {
+        let (status, value) = self.permit("reauth", recipient).await;
+        assert_eq!(status, 200);
+        let permit_id = value["permit_id"].as_str().unwrap().to_string();
+        assert_eq!(
+            self.courier_with_url(recipient, Some(&permit_id)).await,
+            204
+        );
+        permit_id
+    }
+}
+
+fn echoing(parts: &[&str]) -> String {
+    format!("{REPLY_MARKER} {}", parts.join(" "))
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn auth_mail_listener_and_real_adapter_never_log_values_codes_or_leases() {
+    let capture = LogCapture::start();
+    tracing::info!("capture self-check");
+    capture.assert_sees("capture self-check");
+
+    let stack = Stack::start().await;
+    let mut recipients: Vec<String> = Vec::new();
+    let mut permits: Vec<String> = Vec::new();
+
+    // 値を含む SMTP 応答 (宛先・コード・SMTP の password・実際の lease_token を echo する)。
+    let reply = |status: &str, recipient: &str| {
+        format!(
+            "{status} {}",
+            echoing(&[recipient, CODE, SMTP_PASSWORD, "{lease}", REQUEST_URL])
+        )
+    };
+
+    // 成功 (応答本文が値を echo しても出ない)。
+    stack.smtp.set_replies(SmtpReplies {
+        data_end: reply("250", "leak-ok@mail.example"),
+        ..SmtpReplies::default()
+    });
+    recipients.push("leak-ok@mail.example".to_string());
+    permits.push(stack.arrive_with_permit("leak-ok@mail.example").await);
+    stack.deliver_all().await;
+
+    // 本文の後の 5xx (permanent)、MAIL FROM への 451 (temporary)、AUTH への 535 (設定不正)、RCPT への 550。
+    let failures = [
+        (
+            "leak-permanent@mail.example",
+            SmtpReplies {
+                data_end: reply("554", "leak-permanent@mail.example"),
+                ..SmtpReplies::default()
+            },
+        ),
+        (
+            "leak-temporary@mail.example",
+            SmtpReplies {
+                mail: reply("451", "leak-temporary@mail.example"),
+                ..SmtpReplies::default()
+            },
+        ),
+        (
+            "leak-auth@mail.example",
+            SmtpReplies {
+                auth: reply("535", "leak-auth@mail.example"),
+                ..SmtpReplies::default()
+            },
+        ),
+        (
+            "leak-rcpt@mail.example",
+            SmtpReplies {
+                rcpt: reply("550", "leak-rcpt@mail.example"),
+                ..SmtpReplies::default()
+            },
+        ),
+    ];
+    for (recipient, replies) in failures {
+        stack.smtp.set_replies(replies);
+        recipients.push(recipient.to_string());
+        permits.push(stack.arrive_with_permit(recipient).await);
+        stack.deliver_all().await;
+    }
+
+    // 到着の抑止 (unknown template・permit なし・宛先違い)、境界の拒否 (認証・形式)。
+    let mut unknown_template = courier_body("leak-unknown@mail.example", None);
+    unknown_template["template_type"] = json!("verification_code_valid");
+    unknown_template["request_url"] = json!(REQUEST_URL);
+    assert_eq!(
+        post(
+            stack.addr,
+            "/courier/messages",
+            Some(COURIER_SECRET),
+            &unknown_template
+        )
+        .await,
+        204
+    );
+    assert_eq!(
+        stack
+            .courier_with_url("leak-missing@mail.example", None)
+            .await,
+        204
+    );
+    let (_, other) = stack.permit("login", "leak-owner@mail.example").await;
+    let other_permit = other["permit_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        stack
+            .courier_with_url("leak-mismatch@mail.example", Some(&other_permit))
+            .await,
+        204
+    );
+    let mut bad_code = courier_body("leak-badcode@mail.example", None);
+    bad_code["code"] = json!("12ab56");
+    bad_code["request_url"] = json!(REQUEST_URL);
+    assert_eq!(
+        post(
+            stack.addr,
+            "/courier/messages",
+            Some(COURIER_SECRET),
+            &bad_code
+        )
+        .await,
+        400
+    );
+    assert_eq!(
+        post(
+            stack.addr,
+            "/courier/messages",
+            Some(WRONG_BEARER),
+            &courier_body("leak-unauth@mail.example", None)
+        )
+        .await,
+        401
+    );
+    assert_eq!(
+        post(
+            stack.addr,
+            "/auth-mail/permits",
+            Some(WRONG_BEARER),
+            &json!({"purpose": "login", "recipient": "leak-unauth@mail.example"})
+        )
+        .await,
+        401
+    );
+    assert_eq!(
+        post(
+            stack.addr,
+            "/auth-mail/permits",
+            Some(COURIER_SECRET),
+            &json!({"purpose": "login", "recipient": "leak-unauth@mail.example"})
+        )
+        .await,
+        401
+    );
+    for recipient in [
+        "leak-unknown@mail.example",
+        "leak-missing@mail.example",
+        "leak-owner@mail.example",
+        "leak-mismatch@mail.example",
+        "leak-badcode@mail.example",
+        "leak-unauth@mail.example",
+    ] {
+        recipients.push(recipient.to_string());
+    }
+    permits.push(other_permit);
+
+    // 自己点検: 製品のログを実際に捕まえている (失敗した試行 4 件と抑止の warn)。
+    let logs = capture.text();
+    let failed_attempts = logs
+        .lines()
+        .filter(|line| line.contains("auth mail delivery attempt failed"))
+        .count();
+    assert_eq!(failed_attempts, 4, "{logs}");
+    capture.assert_sees("auth mail suppressed");
+    let leases = stack.smtp.leases();
+    assert!(
+        leases.len() >= 5 && leases.iter().all(|lease| !lease.is_empty()),
+        "{leases:?}"
+    );
+
+    let mut forbidden: Vec<(String, String)> = Vec::new();
+    for recipient in &recipients {
+        forbidden.push(("recipient".to_string(), recipient.clone()));
+        let local = recipient.split('@').next().unwrap().to_string();
+        forbidden.push(("local part".to_string(), local));
+        forbidden.push(("recipient hash".to_string(), hash_of(recipient)));
+    }
+    for permit in &permits {
+        forbidden.push(("permit_id".to_string(), permit.clone()));
+    }
+    for lease in &leases {
+        forbidden.push(("lease_token".to_string(), lease.clone()));
+    }
+    for (label, value) in [
+        ("domain", "mail.example"),
+        ("code", CODE),
+        ("request_url", REQUEST_URL),
+        ("request flow id", "leak-flow-id-5a9b"),
+        ("courier secret", COURIER_SECRET),
+        ("permit secret", PERMIT_SECRET),
+        ("wrong bearer", WRONG_BEARER),
+        ("smtp password", SMTP_PASSWORD),
+        ("smtp reply body", REPLY_MARKER),
+        ("site host", SITE_HOST),
+    ] {
+        forbidden.push((label.to_string(), value.to_string()));
+    }
+    let forbidden: Vec<(&str, &str)> = forbidden
+        .iter()
+        .map(|(label, value)| (label.as_str(), value.as_str()))
+        .collect();
+    capture.assert_absent(&forbidden);
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn auth_mail_starttls_handshake_failure_through_the_real_adapter_logs_only_id_reason_and_stage(
+) {
+    let capture = LogCapture::start();
+    tracing::info!("capture self-check");
+    capture.assert_sees("capture self-check");
+
+    // STARTTLS を受けた fixture が handshake をせずに切るので、実の adapter の TLS 段階で失敗する。
+    let replies = SmtpReplies {
+        broken_starttls: true,
+        ..SmtpReplies::default()
+    };
+    let stack = Stack::start_with(replies, "starttls").await;
+    let recipient = "leak-tls@mail.example";
+    let permit_id = stack.arrive_with_permit(recipient).await;
+    stack.deliver_all().await;
+    assert_eq!(stack.smtp.data_commands(), 0);
+    assert_eq!(
+        stack
+            .count("SELECT count(*) FROM auth_mail_outbox WHERE status = 'sent'")
+            .await,
+        0
+    );
+    let id: i64 = sqlx::query_scalar("SELECT id FROM auth_mail_outbox")
+        .fetch_one(&stack.iso.pool)
+        .await
+        .unwrap();
+    let logs = capture.text();
+    let lines: Vec<&str> = logs
+        .lines()
+        .filter(|line| line.contains("auth mail delivery attempt failed"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{logs}");
+    assert!(
+        lines[0].contains(&format!("outbox_id={id}")),
+        "{}",
+        lines[0]
+    );
+    // lettre は handshake の失敗を接続の失敗として返す (`is_tls` は証明書の検査などの経路だけ)。
+    assert!(lines[0].contains("reason=ConnectFailed"), "{}", lines[0]);
+    assert!(lines[0].contains("stage=StartTls"), "{}", lines[0]);
+    capture.assert_absent(&[
+        ("recipient", recipient),
+        ("local part", "leak-tls"),
+        ("code", CODE),
+        ("permit_id", permit_id.as_str()),
+        ("request_url", REQUEST_URL),
+        ("smtp password", SMTP_PASSWORD),
+        ("site host", SITE_HOST),
+    ]);
 }

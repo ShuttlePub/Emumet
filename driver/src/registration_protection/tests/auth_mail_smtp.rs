@@ -345,6 +345,8 @@ async fn auth_mail_site_host_is_required_and_validated() {
         "x.example/y",
         "emumet.例",
         "x y.example",
+        " emumet.example",
+        "emumet.example ",
         "",
     ] {
         assert!(!build(Some(bad)).usable(), "{bad}");

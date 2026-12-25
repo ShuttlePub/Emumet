@@ -144,7 +144,10 @@ impl SmtpSettings {
         let username = non_empty(source, ENV_USERNAME);
         let from_raw = non_empty(source, ENV_FROM);
         let canary_raw = non_empty(source, ENV_CANARY);
-        let site_host = non_empty(source, ENV_AUTH_MAIL_SITE_HOST)
+        // 前後の空白は不正な値として検査する (`non_empty` のように trim しない)。空白だけは未設定。
+        let site_host = source
+            .get(ENV_AUTH_MAIL_SITE_HOST)
+            .filter(|value| !value.trim().is_empty())
             .as_deref()
             .and_then(AuthMailSiteHost::parse);
         let explicit = explicit_enabled(source, ENV_ENABLED);

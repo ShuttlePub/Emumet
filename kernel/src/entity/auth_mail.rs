@@ -328,7 +328,7 @@ impl AuthMailSiteHost {
     /// DNS の label (`[a-z0-9-]`、先頭と末尾は `-` 以外) を `.` でつないだものか `localhost`。
     /// 後ろに `:1`〜`:65535` を付けてもよい。253 文字以内。
     pub fn parse(raw: &str) -> Option<Self> {
-        let value = raw.trim().to_ascii_lowercase();
+        let value = raw.to_ascii_lowercase();
         let (host, port) = match value.split_once(':') {
             Some((host, port)) => (host, Some(port)),
             None => (value.as_str(), None),
@@ -604,6 +604,9 @@ mod tests {
             "x.example:",
             "x.example:80a",
             "x y.example",
+            " x.example",
+            "x.example ",
+            "x.example\n",
             "日本.example",
             "-x.example",
             "x-.example",

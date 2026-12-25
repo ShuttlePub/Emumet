@@ -43,15 +43,16 @@ jobs:
         run: |
           # Required: at least one test ran, none failed, and no test binary that ran tests ignored
           # (skipped) any. Binaries without matching tests (doc-tests, other integration tests) are fine.
+          # `! grep` does not trip `set -e`, so a forbidden line is rejected with an explicit `if`.
           for log in auth-mail-kernel.log auth-mail-driver.log auth-mail-application.log auth-mail-server.log auth-mail-workers.log; do
             grep -E 'test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;' "$log"
-            ! grep -E 'test result: .* [1-9][0-9]* passed; .* [1-9][0-9]* ignored;' "$log"
-            ! grep -E 'test result: FAILED' "$log"
+            if grep -E 'test result: .* [1-9][0-9]* ignored;' "$log"; then exit 1; fi
+            if grep -E 'test result: FAILED' "$log"; then exit 1; fi
           done
           # Regression: nothing may fail. The existing external live tests may stay ignored.
           for log in auth-mail-regression-driver.log auth-mail-regression-application.log; do
             grep -E 'test result: ok\. [1-9][0-9]* passed; 0 failed;' "$log"
-            ! grep -E 'test result: FAILED' "$log"
+            if grep -E 'test result: FAILED' "$log"; then exit 1; fi
           done
       - name: Keep only the result lines
         if: always()
