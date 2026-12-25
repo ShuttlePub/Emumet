@@ -135,6 +135,8 @@ pub struct Evidence {
     stages: Vec<StageRecord>,
     peer_rows: Vec<PeerRow>,
     delete_observation: Option<DeleteObservation>,
+    /// What the test could see when a peer observation failed (fixed words and numbers; test-only data).
+    diagnosis: Vec<String>,
     failed_stage: Option<u8>,
     failed_reason: Option<Reason>,
 }
@@ -161,6 +163,7 @@ impl Progress {
                 stages: Vec::new(),
                 peer_rows: Vec::new(),
                 delete_observation: None,
+                diagnosis: Vec::new(),
                 peer_actor_marked_stale: false,
                 failed_stage: None,
                 failed_reason: None,
@@ -412,6 +415,24 @@ async fn mark_peer_actor_stale(progress: &Progress, actor_url: &str) -> Result<(
     }
     progress.evidence.lock().unwrap().peer_actor_marked_stale = true;
     Ok(())
+}
+
+/// Mastodon only: how long ago the peer stored the actor (`None` for Iceshrimp or when unreadable).
+async fn peer_actor_age_seconds(peer: &Peer, actor_url: &str) -> Option<i64> {
+    if !matches!(peer, Peer::Mastodon(_)) {
+        return None;
+    }
+    let actor = sql_literal(actor_url);
+    peer_psql(
+        &MASTODON_DB,
+        &format!(
+            "select extract(epoch from now() - last_webfingered_at)::bigint from accounts where uri = '{actor}'"
+        ),
+    )
+    .await
+    .ok()?
+    .parse()
+    .ok()
 }
 
 /// A URL that is safe to put between the single quotes of a SQL literal.
@@ -1146,10 +1167,32 @@ pub async fn run(kind: PeerKind, progress: Arc<Progress>) -> Result<(), Failure>
         .map_err(at(7))?;
     record_peer(&progress, 7, "new", &row, &k3_pem);
     let (p2_key, _encrypted, p2_pem) = db::active_profile_key(&p2.account.profile_id).await;
-    let row = user2
-        .wait_for_key(&p2.actor_url, &p2_key, &p2_pem)
-        .await
-        .map_err(at(7))?;
+    let row = match user2.wait_for_key(&p2.actor_url, &p2_key, &p2_pem).await {
+        Ok(row) => row,
+        Err(reason) => {
+            let second = format!(
+                "profile:{}",
+                db::profile_numeric_id(&p2.account.profile_id).await
+            );
+            let unit = unit_of(&result, &second).map(|unit| unit.to_string());
+            let rows = user2.key_rows(&p2.actor_url).await.map_or_else(
+                |_| "unreadable".to_string(),
+                |rows| {
+                    rows.iter()
+                        .map(|row| format!("{}|{:?}", row.key_id, row.revoked))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                },
+            );
+            let age = peer_actor_age_seconds(&user2, &p2.actor_url).await;
+            let mut evidence = progress.evidence.lock().unwrap();
+            evidence
+                .diagnosis
+                .push(format!("second profile: unit={unit:?}"));
+            evidence.diagnosis.push(format!("second profile: expected={p2_key} peer_rows=[{rows}] peer_actor_fetched_seconds_ago={age:?}"));
+            return Err(at(7)(reason));
+        }
+    };
     record_peer(&progress, 7, "second_profile", &row, &p2_pem);
 
     // The instance part: `result(op_id)` and the array of `/ap/instance`.

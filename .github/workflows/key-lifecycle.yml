@@ -127,6 +127,11 @@ jobs:
           echo "post-relay script exit status: $status"
           if [ -f "$private/t1/result.log" ]; then cp "$private/t1/result.log" "$private/raw/0.log"; else : >"$private/raw/0.log"; fi
           echo "$status" >"$private/raw/0.exit"
+          # The values of the E2E stack are test-only: the end of the log is shown when the case fails.
+          if [ "$status" -ne 0 ] && [ -f "$private/t1/result.log" ]; then
+            echo "--- end of the case log ---"
+            tail -n 40 "$private/t1/result.log" | cut -c1-600
+          fi
           summary=0
           bash e2e/key-evidence-summary.sh summarize "$private/raw" e2e/key-relay-required.txt \
             "$RUNNER_TEMP/public/key-relay-conformance.json" || summary=$?
