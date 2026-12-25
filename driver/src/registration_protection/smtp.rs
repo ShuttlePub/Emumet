@@ -10,14 +10,17 @@ use super::config::{
     derive_generation, explicit_enabled, load_secret, non_empty, secret_fingerprint, Secret,
     SecretError, ValueSource,
 };
-use kernel::interfaces::repository::{EmailTransport, SendPurpose};
+use kernel::interfaces::repository::{
+    AuthMailClass, AuthMailDelivery, AuthMailFailureDiagnostic, AuthMailTransport, EmailTransport,
+    NotAttempted, RenderedMail, SendPurpose,
+};
 use kernel::prelude::entity::{
-    CheckStage, NormalizedEmail, Protection, ProtectionConfigSnapshot, ProtectionProvider,
-    ProviderOutcome, ProviderResult, ReasonCode, TransportClass,
+    AuthMailSiteHost, CheckStage, NormalizedEmail, Protection, ProtectionConfigSnapshot,
+    ProtectionProvider, ProviderOutcome, ProviderResult, ReasonCode, TransportClass,
 };
 use lettre::address::Envelope;
 use lettre::message::header::ContentType;
-use lettre::message::Mailbox;
+use lettre::message::{Mailbox, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::transport::smtp::authentication::Mechanism;
 use lettre::transport::smtp::client::{AsyncSmtpConnection, TlsParameters};
@@ -26,7 +29,7 @@ use lettre::transport::smtp::extension::ClientId;
 use lettre::Address;
 use lettre::Message;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 use time::OffsetDateTime;
 
@@ -39,6 +42,8 @@ pub const ENV_PASSWORD: &str = "REGISTRATION_SMTP_PASSWORD";
 pub const ENV_PASSWORD_FILE: &str = "REGISTRATION_SMTP_PASSWORD_FILE";
 pub const ENV_FROM: &str = "REGISTRATION_EMAIL_FROM";
 pub const ENV_CANARY: &str = "REGISTRATION_EMAIL_CANARY_ADDRESS";
+/// 利用者がコードを入力する画面の `host[:port]` (認証メールの警告文に入れる。E4)。
+pub const ENV_AUTH_MAIL_SITE_HOST: &str = "AUTH_MAIL_SITE_HOST";
 
 const SMTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// QUIT の応答待ち。確定済みの結果 (DATA 受理など) を QUIT の無応答で覆さないため、全体期限とは別に短く掛ける。
@@ -81,6 +86,9 @@ pub struct SmtpSettings {
     session: Option<SmtpSession>,
     from: Option<Mailbox>,
     canary: Option<NormalizedEmail>,
+    /// 認証メール (E4) の警告文に入れるコード入力画面の host。未設定・不正なら `None` で、認証メールは送らない。
+    /// readiness の generation には含めない (既存の generation を変えない)。
+    site_host: Option<AuthMailSiteHost>,
     /// 1 回の送信・probe 全体の期限。lettre の timeout は応答待ちに効かない場面があるため、
     /// 無応答の SMTP サーバーで公開 API が固まらないよう全体にも期限を掛ける。
     deadline: Duration,
@@ -136,6 +144,9 @@ impl SmtpSettings {
         let username = non_empty(source, ENV_USERNAME);
         let from_raw = non_empty(source, ENV_FROM);
         let canary_raw = non_empty(source, ENV_CANARY);
+        let site_host = non_empty(source, ENV_AUTH_MAIL_SITE_HOST)
+            .as_deref()
+            .and_then(AuthMailSiteHost::parse);
         let explicit = explicit_enabled(source, ENV_ENABLED);
         let password = load_secret(source, ENV_PASSWORD, ENV_PASSWORD_FILE);
 
@@ -249,6 +260,7 @@ impl SmtpSettings {
             session,
             from,
             canary,
+            site_host,
             deadline: timeout,
         }
     }
@@ -465,9 +477,53 @@ fn at_stage<T>(
     result.map_err(|error| failure_of(&error, stage))
 }
 
+/// 接続を始める直前の開始期限の検査 (E4) を含む `open` の失敗。
+enum OpenError {
+    Failure(SmtpFailure),
+    /// `start_before` を過ぎていたので、接続を始めなかった。
+    Expired,
+}
+
+/// E4 の送信の失敗。`body_sent` は DATA への 354 の後に本文を送り始めたか。
+enum AuthSendError {
+    Expired,
+    Failed {
+        failure: SmtpFailure,
+        body_sent: bool,
+        /// 本文の後の応答が 3xx で、受理も拒否も確定しない。
+        undecided_reply: bool,
+    },
+}
+
 impl SmtpSession {
     /// 接続 → (STARTTLS) → 認証。ここまでが「接続・認証 probe」。
     async fn open(&self, progress: &AtomicU8) -> StageResult<AsyncSmtpConnection> {
+        match self.open_before(progress, None).await {
+            Ok(connection) => Ok(connection),
+            Err(OpenError::Failure(failure)) => Err(failure),
+            // `start_before` を渡さない経路では起きない。
+            Err(OpenError::Expired) => Err(SmtpFailure::default()),
+        }
+    }
+
+    /// `open` の本体。`start_before` があれば、接続を始める直前 (`connect_tokio1` の直前) に
+    /// Tokio の単調時計で期限を検査し、過ぎていれば接続せずに `Expired` を返す。
+    async fn open_before(
+        &self,
+        progress: &AtomicU8,
+        start_before: Option<std::time::Instant>,
+    ) -> Result<AsyncSmtpConnection, OpenError> {
+        if let Some(start_before) = start_before {
+            if tokio::time::Instant::now() >= tokio::time::Instant::from_std(start_before) {
+                return Err(OpenError::Expired);
+            }
+        }
+        self.open_connection(progress)
+            .await
+            .map_err(OpenError::Failure)
+    }
+
+    async fn open_connection(&self, progress: &AtomicU8) -> StageResult<AsyncSmtpConnection> {
         progress.store(SmtpStage::Connect.as_u8(), Ordering::SeqCst);
         let hello = ClientId::default();
         let wrapper = match self.mode {
@@ -569,6 +625,117 @@ impl SmtpSession {
         Ok(OffsetDateTime::now_utc())
     }
 
+    /// E4 の送信。`start_before` を接続を始める直前に検査し、DATA への 354 を確かめてから本文を送り、
+    /// 本文の後の最終応答が 2xx のときだけ成功にする (lettre は 3xx も `Ok` で返すため)。
+    /// `send` と `deliver` (`send_code`・`probe_connection` が通る経路) は変えない。
+    async fn send_auth(
+        &self,
+        envelope: &Envelope,
+        body: &[u8],
+        deadline: Duration,
+        start_before: std::time::Instant,
+    ) -> Result<(), AuthSendError> {
+        let progress = AtomicU8::new(SmtpStage::Connect.as_u8());
+        let body_started = AtomicBool::new(false);
+        let work = async {
+            let mut connection = match self.open_before(&progress, Some(start_before)).await {
+                Ok(connection) => connection,
+                Err(OpenError::Expired) => return Err(AuthSendError::Expired),
+                Err(OpenError::Failure(failure)) => {
+                    return Err(AuthSendError::Failed {
+                        failure,
+                        body_sent: false,
+                        undecided_reply: false,
+                    })
+                }
+            };
+            let result =
+                Self::deliver_auth(&mut connection, envelope, body, &progress, &body_started).await;
+            Ok::<_, AuthSendError>((result, connection))
+        };
+        match tokio::time::timeout(deadline, work).await {
+            Err(_) => Err(AuthSendError::Failed {
+                failure: SmtpFailure {
+                    stage: SmtpStage::from_u8(progress.load(Ordering::SeqCst)),
+                    timeout: true,
+                    ..SmtpFailure::default()
+                },
+                body_sent: body_started.load(Ordering::SeqCst),
+                undecided_reply: false,
+            }),
+            Ok(Err(error)) => Err(error),
+            Ok(Ok((result, mut connection))) => {
+                let _ = tokio::time::timeout(QUIT_TIMEOUT, connection.quit()).await;
+                result
+            }
+        }
+    }
+
+    async fn deliver_auth(
+        connection: &mut AsyncSmtpConnection,
+        envelope: &Envelope,
+        body: &[u8],
+        progress: &AtomicU8,
+        body_started: &AtomicBool,
+    ) -> Result<(), AuthSendError> {
+        let failed = |failure: SmtpFailure, body_sent: bool| AuthSendError::Failed {
+            failure,
+            body_sent,
+            undecided_reply: false,
+        };
+        progress.store(SmtpStage::MailFrom.as_u8(), Ordering::SeqCst);
+        at_stage(
+            connection
+                .command(Mail::new(envelope.from().cloned(), vec![]))
+                .await,
+            SmtpStage::MailFrom,
+        )
+        .map_err(|f| failed(f, false))?;
+        progress.store(SmtpStage::Rcpt.as_u8(), Ordering::SeqCst);
+        for recipient in envelope.to() {
+            at_stage(
+                connection
+                    .command(Rcpt::new(recipient.clone(), vec![]))
+                    .await,
+                SmtpStage::Rcpt,
+            )
+            .map_err(|f| failed(f, false))?;
+        }
+        progress.store(SmtpStage::Data.as_u8(), Ordering::SeqCst);
+        let reply = at_stage(connection.command(Data).await, SmtpStage::Data)
+            .map_err(|f| failed(f, false))?;
+        if !reply.has_code(354) {
+            // 354 以外 (lettre は 2xx・3xx も `Ok` で返す。4xx・5xx は上の `at_stage` で失敗になる) なら
+            // 本文を送らない。DATA の意味が確定しない応答なので、readiness には記録しない。
+            return Err(AuthSendError::Failed {
+                failure: SmtpFailure {
+                    stage: SmtpStage::Data,
+                    code: Some(u16::from(reply.code())),
+                    ..SmtpFailure::default()
+                },
+                body_sent: false,
+                undecided_reply: true,
+            });
+        }
+        body_started.store(true, Ordering::SeqCst);
+        let reply = at_stage(connection.message(body).await, SmtpStage::Data)
+            .map_err(|f| failed(f, true))?;
+        let code = u16::from(reply.code());
+        if (200..300).contains(&code) {
+            Ok(())
+        } else {
+            Err(AuthSendError::Failed {
+                failure: SmtpFailure {
+                    stage: SmtpStage::Data,
+                    code: Some(code),
+                    ..SmtpFailure::default()
+                },
+                body_sent: true,
+                undecided_reply: true,
+            })
+        }
+    }
+
     /// 接続 → (STARTTLS) → 認証 → MAIL FROM (宛先は提示しない) → RSET。成功は **MAIL FROM を受理された時刻** を
     /// 返す。MAIL FROM までの段階の障害を覆えるが、RCPT・DATA の障害は覆えない。
     async fn probe(&self, from: Address, deadline: Duration) -> StageResult<OffsetDateTime> {
@@ -637,6 +804,122 @@ impl SmtpEmailTransport {
             snapshot.issue.unwrap_or(ReasonCode::NotConfigured),
             TransportClass::None,
         ))
+    }
+}
+
+/// E4 の送信の失敗を、再送の判断に使う分類へ写す (純粋関数)。
+/// - 5xx は段を問わず `Permanent`、4xx は `Temporary`。
+/// - 本文を送り始めた後で、応答がない (時間切れ・切断) か、受理も拒否も確定しない応答 (3xx) のものは
+///   `Unknown` (相手が受理した可能性を否定できない)。
+/// - それ以外 (本文の前の失敗・接続・TLS・client の誤り) は `Temporary`。
+pub fn classify_auth_mail_failure(failure: SmtpFailure, body_sent: bool) -> AuthMailClass {
+    match failure.code {
+        Some(500..=599) => AuthMailClass::Permanent,
+        Some(400..=499) => AuthMailClass::Temporary,
+        Some(_) | None if body_sent => AuthMailClass::Unknown,
+        _ => AuthMailClass::Temporary,
+    }
+}
+
+impl SmtpEmailTransport {
+    fn auth_mail_failure(
+        failure: SmtpFailure,
+        body_sent: bool,
+        undecided_reply: bool,
+    ) -> AuthMailDelivery {
+        let class = classify_auth_mail_failure(failure, body_sent);
+        let classified = classify_smtp_failure(failure, SendPurpose::Registration);
+        AuthMailDelivery {
+            class,
+            // 本文の後の 3xx は readiness に記録しない。
+            readiness: (!undecided_reply).then(|| classified.observed(now_utc())),
+            diagnostic: Some(AuthMailFailureDiagnostic {
+                reason: classified.reason,
+                stage: failure.stage.into(),
+            }),
+        }
+    }
+}
+
+fn now_utc() -> OffsetDateTime {
+    OffsetDateTime::now_utc()
+}
+
+impl AuthMailTransport for SmtpEmailTransport {
+    fn usable(&self) -> bool {
+        self.unusable().is_none()
+            && self.settings.from.is_some()
+            && self.settings.site_host.is_some()
+    }
+
+    fn site_host(&self) -> Option<String> {
+        self.settings
+            .site_host
+            .as_ref()
+            .map(|host| host.as_str().to_string())
+    }
+
+    fn send_deadline(&self) -> Duration {
+        self.settings.deadline
+    }
+
+    async fn send_auth_mail(
+        &self,
+        to: &str,
+        mail: &RenderedMail,
+        start_before: std::time::Instant,
+    ) -> AuthMailDelivery {
+        if !self.usable() {
+            return AuthMailDelivery::without_readiness(AuthMailClass::NotAttempted(
+                NotAttempted::Unusable,
+            ));
+        }
+        let (Some(session), Some(from)) = (&self.settings.session, &self.settings.from) else {
+            return AuthMailDelivery::without_readiness(AuthMailClass::NotAttempted(
+                NotAttempted::Unusable,
+            ));
+        };
+        // 宛先の解析・メッセージの構築・MIME の整形はすべて、接続を始める前に済ませる。
+        // ここでの失敗は SMTP との対話がないので、readiness には記録しない。
+        let local_failure = || AuthMailDelivery::without_readiness(AuthMailClass::Permanent);
+        let Some(recipient) = NormalizedEmail::parse(to)
+            .ok()
+            .and_then(|email| Mailbox::from_str(email.as_str()).ok())
+        else {
+            return local_failure();
+        };
+        let Ok(message) = Message::builder()
+            .from(from.clone())
+            .to(recipient)
+            .subject(mail.subject.clone())
+            .multipart(
+                MultiPart::alternative()
+                    .singlepart(SinglePart::plain(mail.text.clone()))
+                    .singlepart(SinglePart::html(mail.html.clone())),
+            )
+        else {
+            return local_failure();
+        };
+        let body = message.formatted();
+        match session
+            .send_auth(
+                message.envelope(),
+                &body,
+                self.settings.deadline,
+                start_before,
+            )
+            .await
+        {
+            Ok(()) => AuthMailDelivery::without_readiness(AuthMailClass::Accepted),
+            Err(AuthSendError::Expired) => AuthMailDelivery::without_readiness(
+                AuthMailClass::NotAttempted(NotAttempted::Expired),
+            ),
+            Err(AuthSendError::Failed {
+                failure,
+                body_sent,
+                undecided_reply,
+            }) => Self::auth_mail_failure(failure, body_sent, undecided_reply),
+        }
     }
 }
 
