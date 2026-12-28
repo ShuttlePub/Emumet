@@ -1,4 +1,3 @@
-use crate::kratos::KratosRegistrationFlowDirectory;
 use application::key_ops::pool::KeyOpsPools;
 use application::key_ops::runtime::{DependOnKeyRuntime, KeyRuntime};
 use driver::crypto::{
@@ -32,11 +31,11 @@ use kernel::interfaces::login_consent::{
 };
 use kernel::interfaces::permission::{DependOnPermissionChecker, DependOnPermissionWriter};
 use kernel::interfaces::repository::{
-    DependOnEmailTransport, DependOnProfileDeliverySender, DependOnRegistrationFlowDirectory,
-    DependOnRegistrationProtectionPolicy, DependOnRemoteActorResolver, DependOnTurnstileVerifier,
-    DependOnWebhookSecretCipher, DependOnWebhookSender,
+    DependOnEmailTransport, DependOnProfileDeliverySender, DependOnRegistrationProtectionPolicy,
+    DependOnRemoteActorResolver, DependOnTurnstileVerifier, DependOnWebhookSecretCipher,
+    DependOnWebhookSender,
 };
-use kernel::prelude::entity::{EmailChallengePolicy, ReadinessPolicy};
+use kernel::prelude::entity::ReadinessPolicy;
 use kernel::KernelError;
 use std::sync::Arc;
 
@@ -71,9 +70,7 @@ pub struct AppModule {
     webhook_secret_cipher: AeadWebhookSecretCipher,
     turnstile_verifier: HttpTurnstileVerifier,
     email_transport: SmtpEmailTransport,
-    registration_flow_directory: KratosRegistrationFlowDirectory,
     readiness_policy: ReadinessPolicy,
-    email_challenge_policy: EmailChallengePolicy,
     profile_delivery_sender: HttpProfileDeliverySender,
     remote_actor_resolver: HttpRemoteActorResolver,
     enforcement_probe: driver::registration_enforcement_probe::HttpKratosEnforcementProbe,
@@ -108,9 +105,8 @@ fn positive_secs_from_env(key: &str) -> Option<i64> {
         .filter(|value| *value > 0)
 }
 
-/// 鮮度・TTL・rate limit のうち運用で調整する値だけ環境変数で上書きできる (既定値と根拠は
-/// docs/registration-protection-readiness.md)。
-fn registration_protection_policies_from_env() -> (ReadinessPolicy, EmailChallengePolicy) {
+/// 鮮度の値だけ環境変数で上書きできる (既定値と根拠は docs/registration-protection-readiness.md)。
+fn readiness_policy_from_env() -> ReadinessPolicy {
     let mut readiness = ReadinessPolicy::default();
     if let Some(secs) = positive_secs_from_env("REGISTRATION_PROTECTION_SUCCESS_TTL_SECS") {
         readiness.success_ttl = time::Duration::seconds(secs);
@@ -118,14 +114,7 @@ fn registration_protection_policies_from_env() -> (ReadinessPolicy, EmailChallen
     if let Some(secs) = positive_secs_from_env("REGISTRATION_PROTECTION_PROBE_MAX_AGE_SECS") {
         readiness.probe_max_age = time::Duration::seconds(secs);
     }
-    let mut email = EmailChallengePolicy::default();
-    if let Some(secs) = positive_secs_from_env("REGISTRATION_PROOF_REUSE_WINDOW_SECS") {
-        email.proof_reuse_window = time::Duration::seconds(secs);
-    }
-    if let Some(limit) = positive_secs_from_env("REGISTRATION_EMAIL_MAX_PER_SOURCE_HOUR") {
-        email.limits.source_per_hour = limit;
-    }
-    (readiness, email)
+    readiness
 }
 
 /// The public authorization endpoint a link consent can be continued at (D121): `HYDRA_ISSUER_URL`,
@@ -215,9 +204,7 @@ impl AppModule {
             KeyOpsPools::at_startup(),
         );
         let image_storage = S3ImageStorage::from_env().await?;
-        let (readiness_policy, email_challenge_policy) =
-            registration_protection_policies_from_env();
-        let registration_flow_directory = KratosRegistrationFlowDirectory::new(&kratos_public_url);
+        let readiness_policy = readiness_policy_from_env();
 
         Ok(Self {
             home_origin_policy: driver::home_origin::HomeOriginAllowlist::from_env()?,
@@ -245,9 +232,7 @@ impl AppModule {
             webhook_secret_cipher: AeadWebhookSecretCipher::from_env(),
             turnstile_verifier: HttpTurnstileVerifier::from_env(),
             email_transport: SmtpEmailTransport::from_env(),
-            registration_flow_directory,
             readiness_policy,
-            email_challenge_policy,
             profile_delivery_sender: profile_delivery_sender(),
             remote_actor_resolver: remote_actor_resolver(),
             enforcement_probe:
@@ -310,7 +295,6 @@ impl AppModule {
         let image_storage = S3ImageStorage::from_env().await?;
         let public_base_url =
             dotenvy::var("PUBLIC_BASE_URL").unwrap_or_else(|_| "http://localhost:8080".to_string());
-        let registration_flow_directory = KratosRegistrationFlowDirectory::new(&kratos_public_url);
         let module = Self {
             home_origin_policy: driver::home_origin::HomeOriginAllowlist::from_env()?,
             post_relay_inbox_database: pgpool.inbox_intake_pool(),
@@ -343,9 +327,7 @@ impl AppModule {
             email_transport: SmtpEmailTransport::new(SmtpSettings::from_source(
                 &driver::registration_protection::EnvSource::new(),
             )),
-            registration_flow_directory,
             readiness_policy: ReadinessPolicy::default(),
-            email_challenge_policy: EmailChallengePolicy::default(),
             profile_delivery_sender: HttpProfileDeliverySender::new(),
             remote_actor_resolver: HttpRemoteActorResolver::new(),
             enforcement_probe:
@@ -648,21 +630,9 @@ impl kernel::interfaces::repository::DependOnAuthMailTransport for AppModule {
     }
 }
 
-impl DependOnRegistrationFlowDirectory for AppModule {
-    type RegistrationFlowDirectory = KratosRegistrationFlowDirectory;
-
-    fn registration_flow_directory(&self) -> &Self::RegistrationFlowDirectory {
-        &self.registration_flow_directory
-    }
-}
-
 impl DependOnRegistrationProtectionPolicy for AppModule {
     fn readiness_policy(&self) -> ReadinessPolicy {
         self.readiness_policy
-    }
-
-    fn email_challenge_policy(&self) -> EmailChallengePolicy {
-        self.email_challenge_policy
     }
 }
 

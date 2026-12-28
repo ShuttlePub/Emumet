@@ -1,6 +1,6 @@
 //! 登録保護の HTTP 契約テスト (実 DB: DATABASE_URL)。provider が未設定の本番構成 (外部へ接続しない) で、
-//! 認証・認可・入力検証・応答の秘匿・内部 use case を公開しないことを固定する。provider 経路の
-//! 振る舞い (実検証・分類・proof) は driver / application の実 DB テストが担う。
+//! 認証・認可・入力検証・応答の秘匿・廃止した登録者向け endpoint がないことを固定する。provider 経路の
+//! 振る舞い (実検証・分類) は driver / application の実 DB テストが担う。
 
 use crate::route::registration_gate::test_support::{request, response_json, GateTestApp};
 use axum::http::{Method, StatusCode};
@@ -16,18 +16,15 @@ async fn app(keto: &MockServer) -> GateTestApp {
         .connection()
         .await
         .expect("database executor");
-    sqlx::query(
-        "TRUNCATE registration_protection_readiness, registration_email_challenges, \
-         registration_email_send_log",
-    )
-    .execute(&mut *executor)
-    .await
-    .expect("reset registration protection");
+    sqlx::query("TRUNCATE registration_protection_readiness")
+        .execute(&mut *executor)
+        .await
+        .expect("reset registration protection");
     app
 }
 
 const LIST: &str = "/api/v1/admin/registration-gate/protections";
-const ISSUE: &str = "/api/v1/registration/email-challenges";
+const RETIRED: &str = "/api/v1/registration/email-challenges";
 
 #[test_with::env(DATABASE_URL)]
 #[tokio::test]
@@ -232,79 +229,31 @@ async fn verify_runs_a_real_check_records_both_business_result_and_transport_and
 
 #[test_with::env(DATABASE_URL)]
 #[tokio::test]
-async fn public_email_challenge_endpoints_are_unauthenticated_validated_and_do_not_send_when_unavailable(
-) {
+async fn the_email_challenge_endpoints_are_gone() {
     let _guard = crate::route::registration_gate::test_support::GATE_ROUTE_TEST_LOCK
         .lock()
         .await;
     let keto = MockServer::start().await;
     let app = app(&keto).await;
-
-    // 不正な email / flow / body は 400 (認証は要求されない = 401 ではない)。
-    for body in [
-        Some(serde_json::json!({"email": "not-an-email", "flow_id": "flow-1"})),
-        Some(serde_json::json!({"email": "a@example.com,b@example.com", "flow_id": "flow-1"})),
-        Some(serde_json::json!({"email": "a@example.com", "flow_id": "bad flow!"})),
-        Some(serde_json::json!({"email": "a@example.com"})),
-        Some(serde_json::json!({})),
-        None,
-    ] {
-        let response = app
-            .router
-            .clone()
-            .oneshot(request(None, Method::POST, ISSUE, body.clone()))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body:?}");
-    }
-
-    // 保護が operational でなければ、任意の宛先へ送らず 503 (宛先の情報を含まない)。
-    let response = app
-        .router
-        .clone()
-        .oneshot(request(
-            None,
-            Method::POST,
-            ISSUE,
-            Some(serde_json::json!({"email": "victim@example.com", "flow_id": "flow-1"})),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let body = axum::body::to_bytes(response.into_body(), 4096)
-        .await
-        .unwrap();
-    let text = String::from_utf8_lossy(&body);
-    assert!(
-        !text.contains("victim"),
-        "the response never echoes the recipient: {text}"
-    );
-
-    // 確認: 不明な challenge・不正な body は区別せず 400。
-    for (id, body) in [
+    for (uri, body) in [
         (
-            "0123456789abcdef0123456789abcdef",
-            Some(serde_json::json!({"code": "12345678"})),
+            RETIRED.to_string(),
+            serde_json::json!({"email": "a@example.com", "flow_id": "flow-1"}),
         ),
-        ("unknown", Some(serde_json::json!({"code": "12345678"}))),
         (
-            "0123456789abcdef0123456789abcdef",
-            Some(serde_json::json!({})),
+            format!("{RETIRED}/0123456789abcdef0123456789abcdef/confirm"),
+            serde_json::json!({"code": "12345678"}),
         ),
-        ("0123456789abcdef0123456789abcdef", None),
     ] {
-        let response = app
-            .router
-            .clone()
-            .oneshot(request(
-                None,
-                Method::POST,
-                &format!("{ISSUE}/{id}/confirm"),
-                body.clone(),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{id} {body:?}");
+        for token in [None, Some(&app.admin_a)] {
+            let response = app
+                .router
+                .clone()
+                .oneshot(request(token, Method::POST, &uri, Some(body.clone())))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+        }
     }
 }
 
@@ -352,16 +301,10 @@ async fn proof_verification_and_consumption_are_not_exposed_over_http() {
 }
 
 #[test]
-fn openapi_documents_public_and_admin_registration_protection_endpoints() {
+fn openapi_documents_the_admin_registration_protection_endpoints() {
     let spec: serde_json::Value =
         serde_json::from_str(&crate::openapi::generate_openapi_json()).unwrap();
     for (path, method, secured) in [
-        ("/api/v1/registration/email-challenges", "post", false),
-        (
-            "/api/v1/registration/email-challenges/{challenge_id}/confirm",
-            "post",
-            false,
-        ),
         ("/api/v1/admin/registration-gate/protections", "get", true),
         (
             "/api/v1/admin/registration-gate/protections/{protection}/verify",
@@ -379,16 +322,22 @@ fn openapi_documents_public_and_admin_registration_protection_endpoints() {
     }
     let paths = spec["paths"].as_object().unwrap();
     assert!(
-        !paths.keys().any(|p| p.contains("email-proof")),
-        "proof verification is an internal use case, not an HTTP endpoint"
+        !paths
+            .keys()
+            .any(|p| p.contains("email-proof") || p.contains("email-challenges")),
+        "registrants are verified by Kratos, not by an Emumet endpoint"
     );
     let schemas = spec["components"]["schemas"].as_object().unwrap();
+    for name in ["ProtectionReadinessResponse", "VerifyProtectionResponse"] {
+        assert!(schemas.contains_key(name), "{name}");
+    }
     for name in [
-        "ProtectionReadinessResponse",
-        "VerifyProtectionResponse",
+        "CreateEmailChallengeRequest",
+        "EmailChallengeResponse",
+        "ConfirmEmailChallengeRequest",
         "EmailProofResponse",
     ] {
-        assert!(schemas.contains_key(name), "{name}");
+        assert!(!schemas.contains_key(name), "{name}");
     }
     // 検証は入力なし (d15-q05): 要求の本文に token / challenge_id / code は存在しない。
     assert!(
@@ -418,129 +367,5 @@ fn openapi_documents_public_and_admin_registration_protection_endpoints() {
                 "{name} must not expose {forbidden}"
             );
         }
-    }
-}
-
-mod flow_directory {
-    use crate::kratos::KratosRegistrationFlowDirectory;
-    use kernel::interfaces::repository::{RegistrationFlowDirectory, RegistrationFlowStatus};
-    use time::format_description::well_known::Rfc3339;
-    use time::{Duration, OffsetDateTime};
-    use wiremock::matchers::{header, method, path, query_param};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    async fn kratos(response: ResponseTemplate) -> (MockServer, KratosRegistrationFlowDirectory) {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/self-service/registration/flows"))
-            .and(query_param("id", "flow-1"))
-            .respond_with(response)
-            .mount(&server)
-            .await;
-        let directory = KratosRegistrationFlowDirectory::new(&server.uri());
-        (server, directory)
-    }
-
-    fn flow_body(expires_in: Duration) -> (OffsetDateTime, serde_json::Value) {
-        let expires = OffsetDateTime::now_utc() + expires_in;
-        (
-            expires,
-            serde_json::json!({"id": "flow-1", "expires_at": expires.format(&Rfc3339).unwrap()}),
-        )
-    }
-
-    #[tokio::test]
-    async fn an_active_flow_returns_its_real_expiry() {
-        let (expires, body) = flow_body(Duration::minutes(30));
-        let (_server, directory) = kratos(ResponseTemplate::new(200).set_body_json(body)).await;
-        match directory.lookup("flow-1", None).await.unwrap() {
-            RegistrationFlowStatus::Active { expires_at } => {
-                assert!((expires_at - expires).abs() < Duration::seconds(1));
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn expired_missing_or_gone_flows_are_not_usable() {
-        let (_, body) = flow_body(Duration::minutes(-1));
-        let (_server, directory) = kratos(ResponseTemplate::new(200).set_body_json(body)).await;
-        assert_eq!(
-            directory.lookup("flow-1", None).await.unwrap(),
-            RegistrationFlowStatus::NotUsable
-        );
-        for status in [404, 410] {
-            let (_server, directory) = kratos(ResponseTemplate::new(status)).await;
-            assert_eq!(
-                directory.lookup("flow-1", None).await.unwrap(),
-                RegistrationFlowStatus::NotUsable,
-                "{status}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn a_browser_flow_is_checked_with_its_csrf_cookie_and_keeps_its_short_real_expiry() {
-        // 残存期間の短い browser flow: 合成した期限ではなく Kratos が返した実際の期限を使う。
-        let (expires, body) = flow_body(Duration::seconds(90));
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/self-service/registration/flows"))
-            .and(header("cookie", "csrf_token_abc=value1"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(body))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/self-service/registration/flows"))
-            .respond_with(ResponseTemplate::new(403))
-            .mount(&server)
-            .await;
-        let directory = KratosRegistrationFlowDirectory::new(&server.uri());
-        match directory
-            .lookup("flow-1", Some("csrf_token_abc=value1"))
-            .await
-            .unwrap()
-        {
-            RegistrationFlowStatus::Active { expires_at } => {
-                assert!((expires_at - expires).abs() < Duration::seconds(1));
-                assert!(expires_at - OffsetDateTime::now_utc() <= Duration::seconds(90));
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn a_browser_flow_that_cannot_be_inspected_is_rejected_not_guessed() {
-        // cookie なし・不一致の cookie はどちらも 403。期限を確認できない flow は使えない (fail-closed)。
-        let (_server, directory) = kratos(ResponseTemplate::new(403)).await;
-        assert_eq!(
-            directory.lookup("flow-1", None).await.unwrap(),
-            RegistrationFlowStatus::NotUsable
-        );
-        assert_eq!(
-            directory
-                .lookup("flow-1", Some("csrf_token_abc=wrong"))
-                .await
-                .unwrap(),
-            RegistrationFlowStatus::NotUsable
-        );
-    }
-
-    #[tokio::test]
-    async fn kratos_trouble_is_an_error_so_that_nothing_is_sent() {
-        for response in [
-            ResponseTemplate::new(500),
-            ResponseTemplate::new(200).set_body_string("not json"),
-            ResponseTemplate::new(200).set_body_json(serde_json::json!({})),
-            ResponseTemplate::new(200)
-                .set_body_json(serde_json::json!({"expires_at": "2999-01-01T00:00:00Z"}))
-                .set_delay(std::time::Duration::from_secs(5)),
-        ] {
-            let (_server, directory) = kratos(response).await;
-            assert!(directory.lookup("flow-1", None).await.is_err());
-        }
-        let unreachable = KratosRegistrationFlowDirectory::new("http://127.0.0.1:1");
-        assert!(unreachable.lookup("flow-1", None).await.is_err());
     }
 }

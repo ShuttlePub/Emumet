@@ -294,6 +294,9 @@ impl Rehearsal {
                 || table == "profile_signing_keys"
                 // The key engine's own bookkeeping (versions, state, observations, notices) is
                 // written by the start-up that `migrate` performs; it is not retained federation data.
+                // The pre-registration email challenge tables are dropped by a later migration
+                // (20261225000001), which `apply_reset` also applies.
+                || table.starts_with("registration_email_")
                 || table.starts_with("master_key_")
                 || table == "key_notifications"
             {

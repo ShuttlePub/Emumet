@@ -47,7 +47,7 @@ pub(crate) use organization::OrgAccountApi;
 pub(crate) use profile_transfer::ProfileTransferApi;
 pub(crate) use registration_gate::AdminRegistrationGateApi;
 pub(crate) use registration_gate_webhook::AdminRegistrationGateWebhookApi;
-pub(crate) use registration_protection::{AdminRegistrationProtectionApi, RegistrationEmailApi};
+pub(crate) use registration_protection::AdminRegistrationProtectionApi;
 pub(crate) use report::{AdminReportApi, ReportApi};
 
 pub(crate) async fn resolve_auth_account_id(

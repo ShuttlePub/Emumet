@@ -1,18 +1,17 @@
 //! Internal final-submit enforcement. No public observation/override input and no verdict cache.
 use super::registration_protection::{
-    BotTokenVerdict, RegistrationEmailChallengeUseCase, RegistrationProtectionDeps,
-    RegistrationProtectionReadinessUseCase,
+    BotTokenVerdict, RegistrationProtectionDeps, RegistrationProtectionReadinessUseCase,
 };
-use kernel::interfaces::repository::ProofVerification;
 use kernel::prelude::entity::{Protection, RegistrationDecision};
 use kernel::KernelError;
 use std::future::Future;
 
-/// Deliberately not Debug: tokens, proofs and email must not reach logs.
+/// Deliberately not Debug: tokens and email must not reach logs.
 pub struct RegistrationAttempt<'a> {
     pub flow_id: &'a str,
     pub email: &'a str,
-    pub email_proof: Option<&'a str>,
+    /// The identity provider confirmed the address (the one-time code of the registration flow).
+    pub email_verified: bool,
     pub bot_token: Option<&'a str>,
 }
 
@@ -74,18 +73,7 @@ pub trait EnforceRegistrationUseCase: RegistrationProtectionDeps {
             for protection in enforced {
                 match protection {
                     Protection::Email => {
-                        let Some(proof) = attempt.email_proof else {
-                            return Ok(RegistrationVerdict::Reject.into());
-                        };
-                        if !matches!(
-                            self.verify_registration_email_proof(
-                                attempt.flow_id,
-                                attempt.email,
-                                proof
-                            )
-                            .await?,
-                            ProofVerification::Verified { .. }
-                        ) {
+                        if !attempt.email_verified {
                             return Ok(RegistrationVerdict::Reject.into());
                         }
                         verified.push(protection);
