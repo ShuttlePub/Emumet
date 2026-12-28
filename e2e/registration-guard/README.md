@@ -1,5 +1,7 @@
 # Registration guard contract (E15b / #64)
 
+> password の時代の独立した観測で、E3 (`auth-renewal-kratos`) 以降の設定の証拠ではない。今の RC-D の受入は [registration-enforcement](../registration-enforcement/README.md) の CI と [RESULTS.md](../registration-enforcement/RESULTS.md)。
+
 Kratos **v1.3.1 の実バイナリ**と PostgreSQL を使う隔離実験。
 本番 compose / `ory/kratos` / Emumet router は使用・変更しない。
 スタブは保護 adapter ではなく故障注入・context 観測用である。
