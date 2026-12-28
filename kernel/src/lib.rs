@@ -1,4 +1,5 @@
 pub mod activitypub;
+mod auth_assurance;
 mod config;
 mod crypto;
 mod database;
@@ -35,6 +36,9 @@ pub mod prelude {
 
 #[cfg(feature = "interfaces")]
 pub mod interfaces {
+    pub mod auth_assurance {
+        pub use crate::auth_assurance::*;
+    }
     pub mod post_relay {
         pub use crate::post_relay::*;
     }
