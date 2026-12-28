@@ -59,6 +59,29 @@ fn op() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
+/// Moves an RFC 3339 instant back by `by` and writes it the way the server does, so the text keeps
+/// its length inside the envelope (`logical_bytes` counts the envelope octets).
+fn aged_rfc3339(s: &str, by: time::Duration) -> String {
+    let rfc3339 = &time::format_description::well_known::Rfc3339;
+    (time::OffsetDateTime::parse(s, rfc3339).unwrap() - by)
+        .format(rfc3339)
+        .unwrap()
+}
+
+#[test]
+fn aged_rfc3339_keeps_the_text_length() {
+    let by = time::Duration::days(32) + time::Duration::hours(23);
+    for (from, to) in [
+        ("2026-12-25T10:00:02.47503Z", "2026-11-22T11:00:02.47503Z"),
+        ("2026-12-25T10:00:02.475031Z", "2026-11-22T11:00:02.475031Z"),
+        ("2026-12-25T10:00:02Z", "2026-11-22T11:00:02Z"),
+    ] {
+        let aged = aged_rfc3339(from, by);
+        assert_eq!(aged.len(), from.len(), "{from} -> {aged}");
+        assert_eq!(aged, to);
+    }
+}
+
 async fn preview(w: &World, profile_id: i64, action: &str, operation: &str) -> Value {
     let pid = profile_id.to_string();
     let o = run_cli(
@@ -271,12 +294,24 @@ async fn case28_redelivery_near_the_retention_limit_has_a_fresh_signature_keeps_
         .await;
     // The immutable envelope bytes carry the same instant: age them too (trigger disabled); the CLI
     // under test must then resend exactly these old bytes.
-    let old_text: String = sqlx::query_scalar(
-        "SELECT to_char((received_at - interval '32 days 23 hours') AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') FROM post_relay_bodies",
-    )
-    .fetch_one(&db.iso.pool)
-    .await
-    .unwrap();
+    let original: Vec<u8> = sqlx::query_scalar("SELECT envelope FROM post_relay_bodies")
+        .fetch_one(&db.iso.pool)
+        .await
+        .unwrap();
+    let original_received_at = serde_json::from_slice::<serde_json::Value>(&original).unwrap()
+        ["received_at"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let old_text = aged_rfc3339(
+        &original_received_at,
+        time::Duration::days(32) + time::Duration::hours(23),
+    );
+    assert_eq!(
+        old_text.len(),
+        original_received_at.len(),
+        "aging keeps the envelope length ({original_received_at} -> {old_text})"
+    );
     db.exec(&format!(
         "UPDATE post_relay_bodies SET envelope = convert_to(regexp_replace(convert_from(envelope, 'UTF8'), '\"received_at\":\"[^\"]+\"', '\"received_at\":\"{old_text}\"'), 'UTF8')"
     ))
