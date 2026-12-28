@@ -6,7 +6,7 @@ mod courier;
 mod permit;
 #[cfg(test)]
 mod tests;
-mod worker;
+pub(crate) mod worker;
 
 use application::service::auth_mail::{AuthMailUseCase, CourierMessage, PermitOutcome};
 use axum::{

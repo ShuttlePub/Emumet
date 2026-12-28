@@ -16,6 +16,9 @@ config = renderer.render(json.loads(renderer.TEMPLATE.read_text()),
                          "http://127.0.0.1:19482/courier/messages")
 config["serve"]["public"].update({"base_url": "http://127.0.0.1:19433/", "host": "127.0.0.1", "port": 19433})
 config["serve"]["admin"].update({"base_url": "http://127.0.0.1:19434/", "host": "127.0.0.1", "port": 19434})
+# Without a fixed secret every Kratos start makes its own, and codes sent before a restart of a
+# test would be refused as invalid instead of reaching the guard.
+config["secrets"] = {"default": ["fixture-only-kratos-secret-at-least-32-bytes"]}
 
 # Login and registration flows that expire during a test (R0 3).
 flow1m = copy.deepcopy(config)

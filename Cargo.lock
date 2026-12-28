@@ -3875,6 +3875,7 @@ dependencies = [
  "rand 0.8.5",
  "reqwest",
  "rikka-mq",
+ "ring",
  "rsa",
  "serde",
  "serde_json",
