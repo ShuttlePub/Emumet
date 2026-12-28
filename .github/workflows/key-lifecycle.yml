@@ -127,15 +127,10 @@ jobs:
           echo "post-relay script exit status: $status"
           if [ -f "$private/t1/result.log" ]; then cp "$private/t1/result.log" "$private/raw/0.log"; else : >"$private/raw/0.log"; fi
           echo "$status" >"$private/raw/0.exit"
-          # The values of the E2E stack are test-only: the end of the log is shown when the case fails.
-          if [ "$status" -ne 0 ] && [ -f "$private/t1/result.log" ]; then
-            echo "--- end of the case log ---"
-            tail -n 40 "$private/t1/result.log" | cut -c1-600
-          fi
           summary=0
           bash e2e/key-evidence-summary.sh summarize "$private/raw" e2e/key-relay-required.txt \
             "$RUNNER_TEMP/public/key-relay-conformance.json" || summary=$?
-          # Only fixed words of the test code (the name of the first check that failed) are published.
+          # Raw test logs stay private; only the checked aggregate and fixed evidence fields are public.
           evidence="$private/evidence/key-conformance.json"
           if [ -f "$evidence" ] && jq -e '.version == 1 and (.ok | type == "boolean") and (.failed_check == null or (.failed_check | test("^[a-z0-9_]+$")))' "$evidence" >/dev/null; then
             cp "$evidence" "$RUNNER_TEMP/public/"
