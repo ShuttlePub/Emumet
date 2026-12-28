@@ -368,6 +368,19 @@ if [ "$SUITE" = key-rotation ]; then
     fi
 fi
 
+# ── 13c. Canary isolation ───────────────────────────────────────────────────
+# The server ran without a canary target: it wrote no canary and the development Kratos, which
+# these suites use for real logins, holds no reserved identity.
+canaries="$($COMPOSE_CMD -f compose.yml -f compose.ap-e2e.yml exec -T postgres \
+    psql "$DATABASE_URL" -tAc 'SELECT count(*) FROM registration_enforcement_canaries' </dev/null)"
+identities="$(curl -sf --max-time 30 'http://localhost:4434/admin/identities?page_size=500')"
+if [ "$canaries" != 0 ] || [[ "$identities" == *registration-canary.invalid* ]]; then
+    err "Canary isolation failed: canary rows=$canaries (or a reserved identity exists)"
+    kill $SERVER_PID 2>/dev/null
+    exit 1
+fi
+info "Canary isolation: canary rows=0, no reserved identity"
+
 # ── 14. Cleanup ─────────────────────────────────────────────────────────────
 info "Stopping Emumet server..."
 kill $SERVER_PID 2>/dev/null || true
