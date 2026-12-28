@@ -1,4 +1,6 @@
 """The E2E suite runner against a fake cargo and fake libtest executables."""
+import contextlib
+import email.message
 import importlib.util
 import io
 import json
@@ -6,11 +8,16 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
+from urllib.error import HTTPError
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("suite_runner", ROOT / "e2e/suite_runner.py")
 runner = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(runner)
+STACK_SPEC = importlib.util.spec_from_file_location("stack_check", ROOT / "e2e/stack_check.py")
+stack_check = importlib.util.module_from_spec(STACK_SPEC)
+STACK_SPEC.loader.exec_module(stack_check)
 
 OK = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out"
 NONE = "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out"
@@ -172,6 +179,67 @@ class SuiteRunnerTests(unittest.TestCase):
         self.assertEqual([line.split()[1] for line in self.runs()], ["p::a"])
         status, out = self.run_suite(raw=raw, listed=["p::a"])
         self.assertIn("test-missing: p::b", out)
+
+
+class IdentityListingTests(unittest.TestCase):
+    """`stack_check.py --identities` against a fake Kratos admin API."""
+
+    ORDINARY = {"traits": {"email": "user@example.com"}}
+    RESERVED = {"traits": {"email": "Probe@Registration-Canary.invalid"}}
+    BOTH = ([], ["--partial"])
+
+    def check(self, flags, *pages):
+        """Runs the command; `pages` are bodies (or an exception), each linking to the next."""
+        urls = []
+
+        def urlopen(url, timeout):
+            urls.append(url)
+            body = pages[len(urls) - 1]
+            if isinstance(body, Exception):
+                raise body
+            response = io.BytesIO(body if isinstance(body, bytes) else json.dumps(body).encode())
+            response.headers = email.message.Message()
+            if len(urls) < len(pages):
+                response.headers["Link"] = (
+                    f'</admin/identities?page_token=t{len(urls)}>; rel="next"')
+            return response
+
+        out = io.StringIO()
+        with mock.patch.object(stack_check, "urlopen", urlopen), contextlib.redirect_stdout(out):
+            stack_check.main(["--identities", *flags])
+        self.assertEqual(len(urls), len(pages))
+        return out.getvalue()
+
+    def test_only_a_partial_run_may_list_no_identity(self):
+        with self.assertRaisesRegex(SystemExit, "no identity listed"):
+            self.check([], [])
+        self.assertIn("listed=0 reserved=0", self.check(["--partial"], []))
+        for flags in self.BOTH:
+            self.assertIn("listed=2 reserved=0",
+                          self.check(flags, [self.ORDINARY], [self.ORDINARY]))
+
+    def test_a_reserved_identity_on_a_later_page_fails(self):
+        for flags in self.BOTH:
+            with self.assertRaisesRegex(SystemExit, "reserved canary identities=1"):
+                self.check(flags, [self.ORDINARY], [self.RESERVED])
+
+    def test_a_failed_or_malformed_listing_fails(self):
+        failures = (
+            ({}, SystemExit),
+            ("", SystemExit),
+            ({"error": {"code": 500}}, SystemExit),
+            (None, SystemExit),
+            (b"not json", ValueError),
+            ([{}], KeyError),
+            (HTTPError("url", 503, "unavailable", None, None), HTTPError),
+        )
+        for flags in self.BOTH:
+            for body, error in failures:
+                with self.subTest(flags=flags, body=body):
+                    with self.assertRaises(error):
+                        self.check(flags, body)
+                    with self.assertRaises(error):
+                        self.check(flags, [self.ORDINARY], body)
 
 
 class ExpectedListTests(unittest.TestCase):

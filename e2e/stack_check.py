@@ -4,7 +4,7 @@
     stack_check.py --static [--project NAME ...]   `docker compose config` only; starts nothing
     stack_check.py --running --project NAME        after `up`: what the started containers are
     stack_check.py --sentinel -- COMMAND ...       runs COMMAND while 127.0.0.1:4433/4434 are held
-    stack_check.py --identities                    after the suite: what the stack's Kratos holds
+    stack_check.py --identities [--partial]        after the suite: what the stack's Kratos holds
 
 The sentinel stands where a default Kratos would be. The server under test must have no canary
 target there, so any connection fails the step.
@@ -162,6 +162,7 @@ def identity_emails(admin=KRATOS_ADMIN, page_size=500):
         with urlopen(url + (f"&page_token={token}" if token else ""), timeout=30) as response:
             page = json.load(response)
             links = ",".join(response.headers.get_all("Link") or [])
+        require(isinstance(page, list), "identity listing is not a list")
         emails += [identity["traits"]["email"].lower() for identity in page]
         following = re.search(r'<([^>]*)>;\s*rel="next"', links)
         token = None
@@ -170,9 +171,10 @@ def identity_emails(admin=KRATOS_ADMIN, page_size=500):
     return emails
 
 
-def identities(emails):
-    # The suite logs identities in: an empty list means the wrong place was asked.
-    require(emails, "no identity listed")
+def identities(emails, partial=False):
+    # The whole suite logs identities in: an empty list means the wrong place was asked. A part of
+    # it may consist of tests that create none.
+    require(partial or emails, "no identity listed")
     reserved = sum(email.endswith(RESERVED_DOMAIN) for email in emails)
     require(not reserved, f"reserved canary identities={reserved}")
     print(f"stack-check identities ok listed={len(emails)} reserved=0")
@@ -190,6 +192,8 @@ def main(argv):
     mode.add_argument("--sentinel", action="store_true")
     mode.add_argument("--identities", action="store_true")
     parser.add_argument("--project", action="append")
+    parser.add_argument("--partial", action="store_true",
+                        help="with --identities: only a part of the suite ran")
     args = parser.parse_args(argv)
     if args.sentinel:
         require(command, "--sentinel needs a command after --")
@@ -197,7 +201,7 @@ def main(argv):
     if args.static:
         static(args.project or [DEFAULT_PROJECT])
     elif args.identities:
-        identities(identity_emails())
+        identities(identity_emails(), args.partial)
     else:
         require(args.project and len(args.project) == 1, "--running needs one --project")
         running(args.project[0])
