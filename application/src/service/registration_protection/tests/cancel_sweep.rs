@@ -28,7 +28,7 @@ async fn make_due(f: &Fixture) {
 /// 運用可能な状態から、bot provider の probe だけが失敗する状況にする (中断で途中の状態が見えても、
 /// 通知が増えない単純な遷移: 防御低下 1 件)。
 async fn faulty_providers(f: &Fixture) {
-    f.ready_for_issuing().await;
+    f.ready_and_open().await;
     let at = now();
     *f.module.turnstile.probe.lock().unwrap() = timeout_fault(at);
     make_due(f).await;

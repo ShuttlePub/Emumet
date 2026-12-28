@@ -7,84 +7,211 @@ import sys
 import tempfile
 import unittest
 
-from render_registration_kratos import PLACEHOLDER, TEMPLATE, render, validate_contract
+from render_registration_kratos import (
+    COURIER_PLACEHOLDER, PLACEHOLDER, TEMPLATE, render, validate_contract)
+
+ROOT = TEMPLATE.parents[2]
+HOOK_URL = "http://127.0.0.1:8081/registration/pre-persist"
+COURIER_URL = "http://127.0.0.1:8082/courier/messages"
+KEY = "test-only-" * 6
+COURIER_KEY = "courier-test-only-" * 3
+
+
+def at(config, path):
+    for part in path[:-1]:
+        config = config[part]
+    return config, path[-1]
 
 
 class RegistrationKratosConfigTests(unittest.TestCase):
     def setUp(self):
         self.config = json.loads(TEMPLATE.read_text())
 
-    def test_integration_migrate_and_serve_use_the_same_verified_image_digest(self):
-        root = TEMPLATE.parents[2]
+    def rejected(self, path, value=None, delete=False):
+        config = copy.deepcopy(self.config)
+        parent, key = at(config, path)
+        if delete:
+            del parent[key]
+        else:
+            parent[key] = value
+        with self.subTest(path=path, value=value, delete=delete):
+            with self.assertRaises((ValueError, KeyError)):
+                validate_contract(config)
+
+    def test_integration_kratos_images_use_the_same_verified_digest(self):
         digest = "sha256:c47903ba278bbcb330b5af4ce43d33dc17adacc1d40456b8e2a235add8ababa5"
         expected = "docker.io/oryd/kratos:v1.3.1@" + digest
-        compose = (root / "e2e/registration-enforcement/compose.yml").read_text()
+        compose = (ROOT / "e2e/registration-enforcement/compose.yml").read_text()
         images = re.findall(r"^\s+image:\s*(\S+)", compose, re.MULTILINE)
-        self.assertEqual([ref for ref in images if "oryd/kratos" in ref], [expected, expected])
-        baseline = (root / "e2e/registration-guard/evidence/manifest.json").read_text()
+        self.assertEqual([ref for ref in images if "oryd/kratos" in ref], [expected] * 3)
+        baseline = (ROOT / "e2e/registration-guard/evidence/manifest.json").read_text()
         self.assertIn("docker.io/oryd/kratos@" + digest, baseline)
 
     def test_all_enabled_registration_methods_have_authenticated_pre_persist_coverage(self):
-        hook = validate_contract(self.config)
-        self.assertEqual(hook["auth"]["config"]["name"], "Authorization")
-        self.assertEqual(hook["response"], {"parse": True, "ignore": False})
+        hooks = validate_contract(self.config)
+        self.assertEqual(len(hooks), 2)
+        for hook in hooks:
+            self.assertEqual(hook["auth"]["config"]["name"], "Authorization")
+            self.assertEqual(hook["response"], {"parse": True, "ignore": False})
 
-    def test_adding_any_uncovered_registration_method_is_rejected(self):
-        for method in ["oidc", "passkey", "webauthn", "unknown"]:
-            with self.subTest(method=method):
-                config = copy.deepcopy(self.config)
-                config["selfservice"]["methods"][method] = {"enabled": True}
-                with self.assertRaises(ValueError):
-                    validate_contract(config)
-        self.config["selfservice"]["methods"]["code"]["passwordless_enabled"] = True
-        with self.assertRaises(ValueError):
-            validate_contract(self.config)
+    # 3.2 (a)
+    def test_only_code_and_passkey_register(self):
+        methods = ["selfservice", "methods"]
+        for name in ["password", "oidc", "webauthn", "link", "profile"]:
+            self.rejected(methods + [name], {"enabled": True})
+            self.rejected(methods + [name], delete=True)
+            self.rejected(methods + [name], {})
+        self.rejected(methods + ["unknown"], {"enabled": True})
+        self.rejected(methods + ["code", "passwordless_enabled"], False)
+        self.rejected(methods + ["code", "enabled"], False)
+        self.rejected(methods + ["passkey", "enabled"], False)
 
-    def test_parse_false_ignore_true_missing_or_global_only_hook_are_rejected(self):
-        for key in ["parse", "ignore"]:
-            config = copy.deepcopy(self.config)
-            response = config["selfservice"]["flows"]["registration"]["after"]["password"]["hooks"][0]["config"]["response"]
-            response[key] = not response[key]
+    # 3.2 (b)
+    def test_each_method_keeps_exactly_its_guard(self):
+        after = ["selfservice", "flows", "registration", "after"]
+        hooks = self.config["selfservice"]["flows"]["registration"]["after"]
+        guard, session = hooks["code"]["hooks"]
+        self.rejected(after + ["code", "hooks"], [session, guard])
+        self.rejected(after + ["code", "hooks"], [guard])
+        self.rejected(after + ["code", "hooks"], [session])
+        self.rejected(after + ["passkey", "hooks"], [])
+        self.rejected(after + ["passkey", "hooks"], hooks["passkey"]["hooks"] + [session])
+        self.rejected(after + ["passkey", "hooks"], [guard])
+        self.rejected(after + ["passkey"], delete=True)
+        self.rejected(after + ["password"], {"hooks": [guard]})
+        self.rejected(after + ["hooks"], [guard])
+        for method in ["code", "passkey"]:
+            config = after + [method, "hooks", 0, "config"]
+            self.rejected(config + ["method"], "PUT")
+            self.rejected(config + ["response", "parse"], False)
+            self.rejected(config + ["response", "ignore"], True)
+            self.rejected(config + ["auth", "config", "value"], "Bearer fixed")
+            self.rejected(config + ["body"], "file:///etc/config/kratos/other.jsonnet")
+
+    # 3.2 (c)-(e)
+    def test_disabled_flows_and_lifespans(self):
+        flows = ["selfservice", "flows"]
+        for name in ["recovery", "verification"]:
+            self.rejected(flows + [name, "enabled"], True)
+            self.rejected(flows + [name], delete=True)
+        for name in ["registration", "login"]:
+            for value in ["10m", "600s", "soon", 3600, None]:
+                self.rejected(flows + [name, "lifespan"], value)
+            self.rejected(flows + [name, "lifespan"], delete=True)
+        code = ["selfservice", "methods", "code", "config", "lifespan"]
+        for value in ["9m59s", "10m1s", "1h", None]:
+            self.rejected(code, value)
+        self.rejected(code, delete=True)
+
+    # 3.2 (f)-(g)
+    def test_courier_contract_and_log_redaction(self):
+        courier = ["courier"]
+        request = courier + ["http", "request_config"]
+        self.rejected(courier + ["delivery_strategy"], "smtp")
+        self.rejected(courier + ["message_retries"], delete=True)
+        self.rejected(courier + ["message_retries"], "5")
+        self.rejected(courier + ["message_retries"], True)
+        self.rejected(request + ["url"], delete=True)
+        for url in ["", "   ", "http://127.0.0.1:8083/courier/messages",
+                    "https://mail.internal/courier/messages"]:
+            self.rejected(request + ["url"], url)
+        self.rejected(request + ["method"], "PUT")
+        self.rejected(request + ["body"], "file:///etc/config/kratos/other.jsonnet")
+        self.rejected(request + ["auth", "config", "value"], "Bearer fixed")
+        self.rejected(["log", "leak_sensitive_values"], True)
+
+    def test_the_code_lifespan_is_the_one_emumet_mail_uses(self):
+        source = (ROOT / "kernel/src/entity/auth_mail.rs").read_text()
+        seconds = re.search(r"AUTH_MAIL_CODE_TTL[^=]*=\s*[\w:]*seconds\((\d+)\)", source)
+        self.assertEqual(int(seconds.group(1)), 600)
+        self.assertEqual(self.config["selfservice"]["methods"]["code"]["config"]["lifespan"], "10m")
+
+    def test_post_relay_config_differs_from_production_only_in_the_fixture_parts(self):
+        fixture = json.loads((ROOT / "e2e/post-relay/kratos.yml").read_text())
+        expected = copy.deepcopy(self.config)
+        expected["serve"] = fixture["serve"]
+        selfservice = expected["selfservice"]
+        selfservice["default_browser_return_url"] = "http://127.0.0.1:3000/"
+        selfservice["flows"]["registration"]["ui_url"] = "http://127.0.0.1:3000/registration"
+        selfservice["flows"]["login"]["ui_url"] = "http://127.0.0.1:3000/login"
+        selfservice["flows"]["registration"]["after"] = {"code": {"hooks": [{"hook": "session"}]}}
+        selfservice["methods"]["passkey"]["config"]["rp"] = (
+            fixture["selfservice"]["methods"]["passkey"]["config"]["rp"])
+        expected["identity"]["schemas"][0]["url"] = "file:///etc/e2e/identity.schema.json"
+        request = expected["courier"]["http"]["request_config"]
+        request["url"] = fixture["courier"]["http"]["request_config"]["url"]
+        request["body"] = "file:///etc/e2e/courier.jsonnet"
+        request["auth"]["config"]["value"] = (
+            "Bearer post-relay-e2e-courier-fixture-not-a-secret")
+        self.assertEqual(fixture, expected)
+
+    def test_secrets_are_rendered_only_in_copy_and_transport_is_restricted(self):
+        for url, courier in [(HOOK_URL, COURIER_URL),
+                             ("https://guard.internal/registration/pre-persist",
+                              "https://mail.internal/courier/messages")]:
+            config = render(self.config, KEY, url, COURIER_KEY, courier)
+            for method in ["code", "passkey"]:
+                hook = config["selfservice"]["flows"]["registration"]["after"][method]["hooks"][0]["config"]
+                self.assertEqual(hook["auth"]["config"]["value"], "Bearer " + KEY)
+                self.assertEqual(hook["url"], url)
+            request = config["courier"]["http"]["request_config"]
+            self.assertEqual(request["auth"]["config"]["value"], "Bearer " + COURIER_KEY)
+            self.assertEqual(request["url"], courier)
+        self.assertEqual(
+            validate_contract(self.config)[0]["auth"]["config"]["value"], PLACEHOLDER)
+        self.assertEqual(
+            self.config["courier"]["http"]["request_config"]["auth"]["config"]["value"],
+            COURIER_PLACEHOLDER)
+
+        def refused(secret=KEY, url=HOOK_URL, courier_secret=COURIER_KEY, courier=COURIER_URL):
             with self.assertRaises(ValueError):
-                validate_contract(config)
-        after = self.config["selfservice"]["flows"]["registration"]["after"]
-        after["hooks"] = after.pop("password")["hooks"]
-        with self.assertRaises(KeyError):
-            validate_contract(self.config)
+                render(self.config, secret, url, courier_secret, courier)
 
-    def test_secret_is_rendered_only_in_copy_and_transport_is_restricted(self):
-        key = "test-only-" * 6
-        for url in ["http://127.0.0.1:8081/registration/pre-persist", "https://guard.internal/registration/pre-persist"]:
-            config = render(self.config, key, url)
-            hook = config["selfservice"]["flows"]["registration"]["after"]["password"]["hooks"][0]["config"]
-            self.assertEqual(hook["auth"]["config"]["value"], "Bearer " + key)
-            self.assertEqual(hook["url"], url)
-        self.assertEqual(validate_contract(self.config)["auth"]["config"]["value"], PLACEHOLDER)
-        for url in ["http://guard.internal/registration/pre-persist", "http://localhost/registration/pre-persist",
-                    "https://user:password@guard.internal/registration/pre-persist",
-                    "https://guard.internal/registration/pre-persist?key=secret", "file:///registration/pre-persist"]:
-            with self.subTest(url=url), self.assertRaises(ValueError):
-                render(self.config, key, url)
-        for key in ["short", "with a space" * 10, "a" * 40 + "\n", "é" * 40]:
-            with self.subTest(key_type="invalid"), self.assertRaises(ValueError):
-                render(self.config, key, "http://127.0.0.1:8081/registration/pre-persist")
+        for scheme_url in ["http://guard.internal{}", "http://localhost{}",
+                           "https://user:password@guard.internal{}",
+                           "https://guard.internal{}?key=secret",
+                           "https://guard.internal{}#fragment", "file://{}"]:
+            with self.subTest(url=scheme_url):
+                refused(url=scheme_url.format("/registration/pre-persist"))
+                refused(courier=scheme_url.format("/courier/messages"))
+        refused(url=COURIER_URL)
+        refused(courier=HOOK_URL)
+        for bad in ["short", "with a space" * 10, "a" * 40 + "\n", "é" * 40]:
+            with self.subTest(secret="invalid"):
+                refused(secret=bad)
+                refused(courier_secret=bad)
+        refused(courier_secret=KEY)
 
-    def test_runtime_output_is_private_never_overwritten_and_key_is_not_logged(self):
+    def test_runtime_output_is_private_never_overwritten_and_secrets_are_not_logged(self):
         with tempfile.TemporaryDirectory() as temp:
             key = "unlogged-test-only-secret-" * 3
-            secret = Path(temp) / "secret"
+            courier_key = "unlogged-test-only-courier-" * 3
+            secret, courier = Path(temp) / "secret", Path(temp) / "courier"
             output = Path(temp) / "runtime.json"
-            secret.write_text(key)
-            secret.chmod(0o600)
-            command = [sys.executable, str(TEMPLATE.parents[2] / "tools/render_registration_kratos.py"),
-                       "--secret-file", str(secret), "--output", str(output)]
+            for path, value in [(secret, key), (courier, courier_key)]:
+                path.write_text(value)
+                path.chmod(0o600)
+            command = [sys.executable, str(ROOT / "tools/render_registration_kratos.py"),
+                       "--secret-file", str(secret), "--courier-secret-file", str(courier),
+                       "--output", str(output)]
+
+            def assert_silent(result):
+                self.assertNotIn(key, result.stdout + result.stderr)
+                self.assertNotIn(courier_key, result.stdout + result.stderr)
+
+            courier.chmod(0o640)
+            result = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertNotEqual(result.returncode, 0)
+            assert_silent(result)
+            self.assertFalse(output.exists())
+            courier.chmod(0o600)
             result = subprocess.run(command, capture_output=True, text=True, check=True)
-            self.assertNotIn(key, result.stdout + result.stderr)
+            assert_silent(result)
             self.assertEqual(output.stat().st_mode & 0o777, 0o600)
             initial = output.read_bytes()
             result = subprocess.run(command, capture_output=True, text=True, check=False)
             self.assertNotEqual(result.returncode, 0)
-            self.assertNotIn(key, result.stdout + result.stderr)
+            assert_silent(result)
             self.assertEqual(output.read_bytes(), initial)
 
 

@@ -1,4 +1,7 @@
 # Linux-only disposable integration stack; all state is tmpfs, no named volumes.
+# run.sh starts PostgreSQL and the migration; `kratos` and `kratos-courier` are started, replaced and
+# stopped only by the tests (KratosProcess in server/src/registration_guard/kratos_e2e.rs).
+# The tmpfs entries cover the VOLUMEs of the images, so that no anonymous volume is left behind.
 services:
   postgres:
     image: docker.io/postgres:16
@@ -19,7 +22,7 @@ services:
     environment:
       DSN: postgres://guard:fixture-only@127.0.0.1:15448/kratos?sslmode=disable
     command: [migrate, sql, -e, --yes]
-    tmpfs: ["/home/ory:rw,size=8m,mode=0777"]
+    tmpfs: ["/home/ory:rw,size=8m,mode=0777", "/var/lib/sqlite:rw,size=8m,mode=0777"]
   kratos:
     image: docker.io/oryd/kratos:v1.3.1@sha256:c47903ba278bbcb330b5af4ce43d33dc17adacc1d40456b8e2a235add8ababa5
     network_mode: host
@@ -29,4 +32,14 @@ services:
     volumes:
       - ./runtime:/runtime:ro
       - ../../ory/kratos:/etc/config/kratos:ro
-    tmpfs: ["/home/ory:rw,size=8m,mode=0777"]
+    tmpfs: ["/home/ory:rw,size=8m,mode=0777", "/var/lib/sqlite:rw,size=8m,mode=0777"]
+  kratos-courier:
+    image: docker.io/oryd/kratos:v1.3.1@sha256:c47903ba278bbcb330b5af4ce43d33dc17adacc1d40456b8e2a235add8ababa5
+    network_mode: host
+    environment:
+      DSN: postgres://guard:fixture-only@127.0.0.1:15448/kratos?sslmode=disable
+    command: [courier, watch, -c, /runtime/kratos.json]
+    volumes:
+      - ./runtime:/runtime:ro
+      - ../../ory/kratos:/etc/config/kratos:ro
+    tmpfs: ["/home/ory:rw,size=8m,mode=0777", "/var/lib/sqlite:rw,size=8m,mode=0777"]

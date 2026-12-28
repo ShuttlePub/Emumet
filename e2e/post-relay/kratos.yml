@@ -14,28 +14,82 @@
     "flows": {
       "registration": {
         "enabled": true,
-        "ui_url": "http://127.0.0.1:3000/registration"
+        "lifespan": "1h",
+        "ui_url": "http://127.0.0.1:3000/registration",
+        "after": {
+          "code": {
+            "hooks": [
+              {
+                "hook": "session"
+              }
+            ]
+          }
+        }
       },
       "login": {
+        "lifespan": "1h",
         "ui_url": "http://127.0.0.1:3000/login"
+      },
+      "settings": {
+        "privileged_session_max_age": "15m",
+        "required_aal": "aal1"
+      },
+      "recovery": {
+        "enabled": false
+      },
+      "verification": {
+        "enabled": false
       }
     },
     "methods": {
       "password": {
-        "enabled": true
+        "enabled": false
+      },
+      "link": {
+        "enabled": false
+      },
+      "profile": {
+        "enabled": false
       },
       "code": {
-        "enabled": false
+        "enabled": true,
+        "passwordless_enabled": true,
+        "config": {
+          "lifespan": "10m"
+        }
       },
       "oidc": {
         "enabled": false
       },
       "passkey": {
-        "enabled": false
+        "enabled": true,
+        "config": {
+          "rp": {
+            "display_name": "Emumet",
+            "id": "localhost",
+            "origins": [
+              "http://localhost:3000"
+            ]
+          }
+        }
       },
       "webauthn": {
         "enabled": false
+      },
+      "totp": {
+        "enabled": true,
+        "config": {
+          "issuer": "Emumet"
+        }
+      },
+      "lookup_secret": {
+        "enabled": true
       }
+    }
+  },
+  "session": {
+    "whoami": {
+      "required_aal": "aal1"
     }
   },
   "identity": {
@@ -51,8 +105,22 @@
     "level": "info"
   },
   "courier": {
-    "smtp": {
-      "connection_uri": "smtp://127.0.0.1:1025/?skip_ssl_verify=true"
+    "delivery_strategy": "http",
+    "message_retries": 5,
+    "http": {
+      "request_config": {
+        "url": "http://127.0.0.1:8082/courier/messages",
+        "method": "POST",
+        "body": "file:///etc/e2e/courier.jsonnet",
+        "auth": {
+          "type": "api_key",
+          "config": {
+            "name": "Authorization",
+            "value": "Bearer post-relay-e2e-courier-fixture-not-a-secret",
+            "in": "header"
+          }
+        }
+      }
     }
   }
 }

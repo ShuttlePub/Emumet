@@ -1,4 +1,6 @@
+use super::mail_code;
 use std::collections::HashSet;
+use std::time::Duration;
 
 use reqwest::header::{AUTHORIZATION, COOKIE, LOCATION, SET_COOKIE};
 use reqwest::{Client, StatusCode};
@@ -8,6 +10,10 @@ use url::Url;
 const HYDRA_ADMIN: &str = "http://localhost:4445";
 const HYDRA_PUBLIC: &str = "http://localhost:4444";
 const KRATOS_PUBLIC: &str = "http://localhost:4433";
+const KRATOS_ADMIN: &str = "http://localhost:4434";
+const MAILPIT: &str = "http://localhost:8025";
+/// Subject of the built-in login code mail of Kratos.
+const LOGIN_SUBJECT: &str = "Login to your account";
 const REDIRECT_URI: &str = "http://localhost:9999/callback";
 const CLIENT_ID: &str = "e2e-test-client";
 const CLIENT_SECRET: &str = "e2e-test-secret";
@@ -55,7 +61,41 @@ async fn ensure_hydra_client_exists() {
     );
 }
 
+/// The address this test process logs in with: a new identity, without credentials, created on
+/// first use. Another test process has another address, so it cannot pick up a late mail of this
+/// one.
+async fn process_identity() -> &'static str {
+    static EMAIL: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+    EMAIL
+        .get_or_init(|| async {
+            let email = format!("ap-{}@ap-e2e.example", uuid::Uuid::new_v4().simple());
+            let response = Client::new()
+                .post(format!("{KRATOS_ADMIN}/admin/identities"))
+                .json(&json!({
+                    "schema_id": "default",
+                    "traits": {"email": email},
+                    "verifiable_addresses": [{
+                        "value": email, "verified": true, "via": "email", "status": "completed"
+                    }]
+                }))
+                .send()
+                .await
+                .expect("Kratos admin unreachable");
+            assert_eq!(
+                response.status(),
+                StatusCode::CREATED,
+                "identity creation failed"
+            );
+            email
+        })
+        .await
+}
+
 async fn kratos_browser_login() -> String {
+    // One login at a time, so that the one new mail belongs to this login.
+    static LOGIN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = LOGIN.lock().await;
+    let email = process_identity().await;
     let client = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -94,20 +134,39 @@ async fn kratos_browser_login() -> String {
         })
         .expect("kratos browser login flow missing csrf_token in UI nodes");
 
-    let login_response = client
-        .post(format!("{KRATOS_PUBLIC}/self-service/login?flow={flow_id}"))
-        .header("accept", "application/json")
-        .header("content-type", "application/json")
-        .header("cookie", &csrf_cookie)
-        .json(&json!({
-            "method": "password",
-            "identifier": "testuser@example.com",
-            "password": "testuser",
-            "csrf_token": csrf_token
-        }))
-        .send()
+    let submit = |body: serde_json::Value| {
+        client
+            .post(format!("{KRATOS_PUBLIC}/self-service/login?flow={flow_id}"))
+            .header("accept", "application/json")
+            .header("cookie", &csrf_cookie)
+            .json(&body)
+            .send()
+    };
+    let known: HashSet<String> = mail_code::mailpit_messages(MAILPIT)
         .await
-        .expect("failed to submit kratos browser login");
+        .into_iter()
+        .map(|mail| mail.id)
+        .collect();
+    let sent = submit(json!({"method": "code", "identifier": email, "csrf_token": csrf_token}))
+        .await
+        .expect("failed to request the kratos login code");
+    let status = sent.status();
+    let answer: serde_json::Value = sent.json().await.expect("kratos code request answer");
+    assert_eq!(answer["state"], "sent_email", "{status}: {answer}");
+    let code = mail_code::wait_code(
+        || mail_code::mailpit_messages(MAILPIT),
+        email,
+        &[LOGIN_SUBJECT],
+        &known,
+        Duration::from_secs(30),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error:?} for {email}"));
+    let login_response = submit(json!({
+        "method": "code", "identifier": email, "code": code, "csrf_token": csrf_token
+    }))
+    .await
+    .expect("failed to submit kratos browser login");
 
     let status = login_response.status();
     assert!(

@@ -30,9 +30,7 @@ use crate::route::profile_transfer::ProfileTransferRouter;
 use crate::route::profile_username_availability::ProfileUsernameAvailabilityRouter;
 use crate::route::registration_gate::AdminRegistrationGateRouter;
 use crate::route::registration_gate_webhook::AdminRegistrationGateWebhookRouter;
-use crate::route::registration_protection::{
-    AdminRegistrationProtectionRouter, RegistrationEmailRouter,
-};
+use crate::route::registration_protection::AdminRegistrationProtectionRouter;
 use crate::route::report::{AdminReportRouter, ReportRouter};
 use crate::route::retired::RetiredRouter;
 #[cfg(feature = "test-mode")]
@@ -109,8 +107,7 @@ pub(crate) fn build_root_router(
                 .route_profile_actor()
                 .route_profile_inbox()
                 .route_retired_account_federation(),
-        )
-        .route_registration_email();
+        );
 
     #[cfg(feature = "test-mode")]
     let public_routes = public_routes.route_test_mode();

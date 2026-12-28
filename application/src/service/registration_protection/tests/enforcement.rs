@@ -21,35 +21,13 @@ fn fault(outcome: ProviderOutcome, stage: CheckStage, at: OffsetDateTime) -> Pro
 const FLOW: &str = "89c3e9c6-9a10-4e1c-ae02-a04b53cc4166";
 const EMAIL: &str = "registration@example.com";
 
-fn attempt<'a>(proof: Option<&'a str>, token: Option<&'a str>) -> RegistrationAttempt<'a> {
+fn attempt<'a>(email_verified: bool, token: Option<&'a str>) -> RegistrationAttempt<'a> {
     RegistrationAttempt {
         flow_id: FLOW,
         email: EMAIL,
-        email_proof: proof,
+        email_verified,
         bot_token: token,
     }
-}
-
-async fn proof(f: &Fixture) -> String {
-    f.set_flow(FLOW, Duration::minutes(10));
-    let issued = f
-        .module
-        .issue_registration_email_challenge(&f.issue_request(EMAIL, FLOW, "source"))
-        .await
-        .unwrap();
-    let IssueOutcome::Issued { challenge_id, .. } = issued else {
-        panic!("{issued:?}");
-    };
-    let (_, code) = f.last_sent();
-    let ConfirmOutcome::Confirmed { proof, .. } = f
-        .module
-        .confirm_registration_email_challenge(&challenge_id, &code)
-        .await
-        .unwrap()
-    else {
-        panic!("expected proof");
-    };
-    proof
 }
 
 async fn due(f: &Fixture) {
@@ -72,27 +50,26 @@ async fn final_submit_requires_effective_protections_and_rechecks_old_flow_after
     f.set_gate_admin_state(AdminState::Open).await;
     assert_eq!(
         f.module
-            .enforce_registration(attempt(None, Some("valid")))
-            .await
-            .unwrap(),
-        RegistrationVerdict::Reject
-    );
-    let proof = proof(&f).await;
-    assert_eq!(
-        f.module
-            .enforce_registration(attempt(Some(&proof), None))
+            .enforce_registration(attempt(false, Some("valid")))
             .await
             .unwrap(),
         RegistrationVerdict::Reject
     );
     assert_eq!(
         f.module
-            .enforce_registration(attempt(Some(&proof), Some("valid")))
+            .enforce_registration(attempt(true, None))
+            .await
+            .unwrap(),
+        RegistrationVerdict::Reject
+    );
+    assert_eq!(
+        f.module
+            .enforce_registration(attempt(true, Some("valid")))
             .await
             .unwrap(),
         RegistrationVerdict::Accept
     );
-    // Transport retry reuses the verified email fact, not the gate verdict.
+    // A later attempt of the same verified address gets no old gate verdict.
     let gate = f.gate().await;
     f.module
         .close_registration_gate(&f.admin(), gate.revision)
@@ -100,7 +77,7 @@ async fn final_submit_requires_effective_protections_and_rechecks_old_flow_after
         .unwrap();
     assert_eq!(
         f.module
-            .enforce_registration(attempt(Some(&proof), Some("valid")))
+            .enforce_registration(attempt(true, Some("valid")))
             .await
             .unwrap(),
         RegistrationVerdict::Reject
@@ -122,7 +99,7 @@ async fn bot_only_bad_token_never_downgrades_provider_or_creates_notifications()
     for _ in 0..3 {
         assert_eq!(
             f.module
-                .enforce_registration(attempt(None, Some("bad")))
+                .enforce_registration(attempt(false, Some("bad")))
                 .await
                 .unwrap(),
             RegistrationVerdict::Reject
@@ -147,19 +124,18 @@ async fn provider_outage_degrades_to_email_only_but_both_outages_temporarily_rej
     f.bootstrap_email().await;
     f.bootstrap_bot().await;
     f.set_gate_admin_state(AdminState::Open).await;
-    let proof = proof(&f).await;
     *f.module.turnstile.verify.lock().unwrap() =
         ProviderResult::temporarily_unavailable(ReasonCode::Timeout, TransportClass::Timeout);
     assert_eq!(
         f.module
-            .enforce_registration(attempt(Some(&proof), Some("token")))
+            .enforce_registration(attempt(true, Some("token")))
             .await
             .unwrap(),
         RegistrationVerdict::Accept
     );
     assert_eq!(
         f.module
-            .enforce_registration(attempt(Some(&proof), None))
+            .enforce_registration(attempt(true, None))
             .await
             .unwrap(),
         RegistrationVerdict::Accept
@@ -175,7 +151,7 @@ async fn provider_outage_degrades_to_email_only_but_both_outages_temporarily_rej
         .unwrap();
     assert_eq!(
         f.module
-            .enforce_registration(attempt(Some(&proof), None))
+            .enforce_registration(attempt(true, None))
             .await
             .unwrap(),
         RegistrationVerdict::TemporarilyUnavailable
@@ -201,7 +177,7 @@ async fn override_does_not_remove_prepared_protection_and_is_persistent_until_re
         .unwrap();
     assert_eq!(
         f.module
-            .enforce_registration(attempt(None, None))
+            .enforce_registration(attempt(false, None))
             .await
             .unwrap(),
         RegistrationVerdict::Accept
@@ -209,14 +185,14 @@ async fn override_does_not_remove_prepared_protection_and_is_persistent_until_re
     f.bootstrap_bot().await;
     assert_eq!(
         f.module
-            .enforce_registration(attempt(None, None))
+            .enforce_registration(attempt(false, None))
             .await
             .unwrap(),
         RegistrationVerdict::Reject
     );
     assert_eq!(
         f.module
-            .enforce_registration(attempt(None, Some("valid")))
+            .enforce_registration(attempt(false, Some("valid")))
             .await
             .unwrap(),
         RegistrationVerdict::Accept
@@ -492,7 +468,7 @@ async fn provider_io_barrier_rechecks_closure_and_newly_effective_protection() {
         let module = f.module.clone();
         let attempt = tokio::spawn(async move {
             module
-                .enforce_registration(super::enforcement::attempt(None, Some("valid")))
+                .enforce_registration(super::enforcement::attempt(false, Some("valid")))
                 .await
                 .unwrap()
         });
@@ -512,5 +488,29 @@ async fn provider_io_barrier_rechecks_closure_and_newly_effective_protection() {
                 RegistrationVerdict::TemporarilyUnavailable
             }
         );
+    }
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn a_verified_address_satisfies_email_without_touching_the_email_readiness() {
+    let f = Fixture::new().await;
+    f.bootstrap_email().await;
+    f.bootstrap_bot().await;
+    f.set_gate_admin_state(AdminState::Open).await;
+    // Once with the current generation, once with a generation that was never verified.
+    for generation in ["e1", "e2"] {
+        f.set_email_snapshot(config(Protection::Email, generation));
+        let before = f.email_view().await;
+        assert_eq!(
+            f.module
+                .enforce_registration(attempt(true, Some("valid")))
+                .await
+                .unwrap(),
+            RegistrationVerdict::Accept
+        );
+        let after = f.email_view().await;
+        assert_eq!(before.effective, after.effective, "{generation}");
+        assert_eq!(before.last_check, after.last_check, "{generation}");
     }
 }

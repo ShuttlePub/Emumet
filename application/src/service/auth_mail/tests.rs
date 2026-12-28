@@ -9,14 +9,13 @@ use kernel::interfaces::database::{
 };
 use kernel::interfaces::repository::{
     AuthMailDelivery, AuthMailFailureDiagnostic, BotTokenCheck, DependOnEmailTransport,
-    DependOnRegistrationFlowDirectory, DependOnRegistrationProtectionPolicy,
-    DependOnRegistrationProtectionRepository, DependOnTurnstileVerifier, EmailTransport,
-    RegistrationFlowDirectory, RegistrationFlowStatus, RegistrationProtectionRepository,
-    RenderedMail, SendPurpose, TurnstileVerifier,
+    DependOnRegistrationProtectionPolicy, DependOnRegistrationProtectionRepository,
+    DependOnTurnstileVerifier, EmailTransport, RegistrationProtectionRepository, RenderedMail,
+    SendPurpose, TurnstileVerifier,
 };
 use kernel::prelude::entity::{
-    CheckStage, ConfigGeneration, EmailChallengePolicy, ProtectionConfigSnapshot,
-    ProtectionProvider, ProviderResult, ReadinessPolicy, ReasonCode, TransportClass,
+    CheckStage, ConfigGeneration, ProtectionConfigSnapshot, ProtectionProvider, ProviderResult,
+    ReadinessPolicy, ReasonCode, TransportClass,
 };
 use kernel::test_utils::LogCapture;
 use sqlx::PgPool;
@@ -115,19 +114,6 @@ impl EmailTransport for FakeEmail {
     }
 }
 
-#[derive(Clone)]
-struct FakeFlows;
-
-impl RegistrationFlowDirectory for FakeFlows {
-    async fn lookup(
-        &self,
-        _flow_id: &str,
-        _browser_cookie: Option<&str>,
-    ) -> error_stack::Result<RegistrationFlowStatus, KernelError> {
-        Ok(RegistrationFlowStatus::NotUsable)
-    }
-}
-
 /// 送信の fake。`script` の結果を順に返し、呼び出しを記録する。
 #[derive(Clone)]
 struct FakeMail {
@@ -205,7 +191,6 @@ struct Module {
     db: PostgresDatabase,
     turnstile: FakeTurnstile,
     email: FakeEmail,
-    flows: FakeFlows,
     mail: FakeMail,
 }
 
@@ -225,19 +210,9 @@ impl DependOnEmailTransport for Module {
     }
 }
 
-impl DependOnRegistrationFlowDirectory for Module {
-    type RegistrationFlowDirectory = FakeFlows;
-    fn registration_flow_directory(&self) -> &FakeFlows {
-        &self.flows
-    }
-}
-
 impl DependOnRegistrationProtectionPolicy for Module {
     fn readiness_policy(&self) -> ReadinessPolicy {
         ReadinessPolicy::default()
-    }
-    fn email_challenge_policy(&self) -> EmailChallengePolicy {
-        EmailChallengePolicy::default()
     }
 }
 
@@ -276,7 +251,6 @@ impl Fixture {
             email: FakeEmail {
                 snapshot: snapshot(Protection::Email, "e1"),
             },
-            flows: FakeFlows,
             mail: FakeMail::new(),
         };
         Self { module, iso }

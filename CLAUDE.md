@@ -55,7 +55,7 @@ Use `podman-compose up` (or `docker-compose up`) to start all required services:
 podman-compose up -d
 ```
 
-This starts: PostgreSQL, Redis, Ory Kratos, and Ory Hydra.
+This starts: PostgreSQL, Redis, Ory Kratos, Ory Hydra and mailpit.
 
 ### Manual startup (alternative)
 
@@ -72,8 +72,9 @@ Required for message queue (rikka-mq).
 
 - **Kratos** (identity management): http://localhost:4433 (public), http://localhost:4434 (admin)
   - Self-service registration enabled
-  - Identity schema: email + password
-  - Test user: testuser@example.com / testuser
+  - Sign-up and login with a mailed code or a passkey (no password); the codes arrive in mailpit: http://localhost:8025
+  - Test user: testuser@example.com (seeded without credentials, log in with a code)
+  - A database from the password era keeps the old test user: recreate the stack with `down -v`
 - **Hydra** (OAuth2/OIDC): http://localhost:4444 (public), http://localhost:4445 (admin)
   - Login/Consent Provider: Emumet server (GET /oauth2/login, GET/POST /oauth2/consent)
   - JWT issuer

@@ -11,8 +11,6 @@ use crate::PUBLIC;
 use serde_json::Value;
 use std::time::Duration;
 
-const NETWORK: &str = "emumet-post-relay-e2e_internal";
-
 async fn docker(args: &[String], stdin: Option<&[u8]>) -> Cli {
     use tokio::io::AsyncWriteExt;
     let mut child = tokio::process::Command::new("docker")
@@ -48,7 +46,7 @@ impl Image {
             "run",
             "--rm",
             "--network",
-            NETWORK,
+            &format!("{}_internal", super::stack::compose_project()),
             "--user",
             "10001:10001",
             "--read-only",

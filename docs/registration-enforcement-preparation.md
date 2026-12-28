@@ -24,8 +24,9 @@ The private `POST /registration/pre-persist` expects
 {
   "flow_id": "89c3e9c6-9a10-4e1c-ae02-a04b53cc4166",
   "flow_type": "api",
+  "method": "code",
   "email": "registrant@example.com",
-  "email_proof": null,
+  "email_verified": true,
   "bot_token": null
 }
 ```
@@ -49,10 +50,11 @@ secret, unauthenticated control endpoint or test provider URL is added.
 The internal use case synchronizes current generation/freshness into E15a on
 every call. Closed/stopped/temporary rejection cannot use an old flow or cached
 verdict to bypass the decision. Each effective protection is required, including
-during override. Email proof is bound to flow/email/current generation and
-atomically consumed by E15c (same-binding transport retries reuse only the
-verified fact). BOT tokens are verified by the Siteverify adapter, never trusted
-from the client.
+during override. The registrant's address is confirmed by Kratos with the mailed
+code (D127): the hook denies `email_verified: false` regardless of gate and
+override, and a confirmed address satisfies Email without reading or writing its
+readiness. BOT tokens are verified by the Siteverify adapter, never trusted from
+the client.
 
 A rejected user token never downgrades provider health. A provider failure
 updates readiness; a still-healthy protection may satisfy the final decision.
@@ -62,8 +64,8 @@ atomicity is claimed between that final evaluation and Kratos persistence.
 Turnstile's single-use semantics can cause a lost successful hook response to
 require a fresh token; an old gate allow verdict is never replayed.
 
-Login and authenticated Account creation are untouched. Proxy-aware public
-email issuance rate limiting and frontend CSRF-cookie forwarding remain
+Login and authenticated Account creation are untouched. Sending limits of the
+codes (permits and the BFF) and frontend CSRF-cookie forwarding remain
 integration concerns for part 2; the internal listener never trusts source
 headers to manufacture a user address.
 

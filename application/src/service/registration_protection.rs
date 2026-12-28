@@ -1,8 +1,7 @@
-//! 登録保護の readiness 観測と登録前 email proof の use case (D15 / E15c)。
+//! 登録保護の readiness 観測の use case (D15)。
 //!
 //! - 実 verification の business 結果を generation に束縛して記録し、鮮度期限付きで評価して
 //!   E15a の観測入力 (`RecordRegistrationObservationUseCase`) へ反映する
-//! - 登録前 email challenge の発行・確認 (公開) と、proof の照合・消費 (内部。公開 HTTP の書込口なし)
 //! - 管理者の readiness 取得と実検証の即時実行
 //!
 //! 継続 probe の周期実行と hook 時評価は E15d の所有。ここは「1 回の probe を実行して記録する」
@@ -18,24 +17,19 @@ use kernel::interfaces::database::{
 };
 use kernel::interfaces::permission::DependOnPermissionChecker;
 use kernel::interfaces::repository::{
-    confirm_email_challenge, consume_registration_proof, invalidate_challenge,
-    record_provider_result, reserve_email_challenge, BotTokenCheck, ConfirmRequest, ConfirmResult,
-    DependOnEmailTransport, DependOnRegistrationEmailChallengeRepository,
-    DependOnRegistrationFlowDirectory, DependOnRegistrationGateRepository,
-    DependOnRegistrationProtectionPolicy, DependOnRegistrationProtectionRepository,
-    DependOnTurnstileVerifier, EmailTransport, NewEmailChallenge, ProofVerification,
-    RegistrationFlowDirectory, RegistrationFlowStatus, RegistrationGateRepository,
-    RegistrationProtectionRepository, ReserveOutcome, SendPurpose, TurnstileVerifier,
+    record_provider_result, BotTokenCheck, DependOnEmailTransport,
+    DependOnRegistrationGateRepository, DependOnRegistrationProtectionPolicy,
+    DependOnRegistrationProtectionRepository, DependOnTurnstileVerifier, EmailTransport,
+    RegistrationProtectionRepository, SendPurpose, TurnstileVerifier,
 };
 use kernel::prelude::entity::{
-    evaluate, evaluate_readiness, observation_from_readiness, AuthAccountId, ChallengePurpose,
-    ConfigGeneration, EffectiveReadiness, NormalizedEmail, ProofBinding, Protection,
-    ProtectionConfigSnapshot, ProtectionProvider, ProviderOutcome, ProviderResult, ReadinessRecord,
-    ReadinessStatus, ReasonCode, RegistrationDecision, RegistrationObservation, TransportClass,
+    evaluate_readiness, observation_from_readiness, AuthAccountId, ConfigGeneration,
+    EffectiveReadiness, NormalizedEmail, Protection, ProtectionConfigSnapshot, ProtectionProvider,
+    ProviderOutcome, ProviderResult, ReadinessRecord, ReasonCode, RegistrationObservation,
+    TransportClass,
 };
 use kernel::KernelError;
 use rand::RngCore;
-use sha2::{Digest, Sha256};
 use std::future::Future;
 use time::OffsetDateTime;
 
@@ -46,47 +40,7 @@ fn now() -> OffsetDateTime {
         .unwrap_or(now)
 }
 
-const MAX_FLOW_ID_LEN: usize = 64;
-const MAX_CODE_LEN: usize = 32;
-const MAX_PROOF_LEN: usize = 256;
 const CODE_DIGITS: usize = 8;
-
-fn sha256_hex(domain: &str, parts: &[&str]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(domain.as_bytes());
-    for part in parts {
-        hasher.update([0u8]);
-        hasher.update(part.as_bytes());
-    }
-    hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-/// email は正規化済みの値の hash だけを保存・照合に使う (平文を DB に置かない)。
-pub fn hash_email(email: &NormalizedEmail) -> String {
-    sha256_hex("emumet:registration-email:v1", &[email.as_str()])
-}
-
-fn hash_code(challenge_id: &str, code: &str) -> String {
-    sha256_hex("emumet:registration-code:v1", &[challenge_id, code])
-}
-
-fn hash_proof(proof: &str) -> String {
-    sha256_hex("emumet:registration-proof:v1", &[proof])
-}
-
-fn hash_source(source: &str) -> String {
-    sha256_hex("emumet:registration-source:v1", &[source])
-}
-
-fn random_hex(bytes: usize) -> String {
-    let mut buffer = vec![0u8; bytes];
-    rand::rngs::OsRng.fill_bytes(&mut buffer);
-    buffer.iter().map(|byte| format!("{byte:02x}")).collect()
-}
 
 /// 8 桁の数字 code。剰余バイアスを避けるため u64 の rejection sampling で一様にする。
 fn random_code() -> String {
@@ -99,14 +53,6 @@ fn random_code() -> String {
             return format!("{:0width$}", value % limit, width = CODE_DIGITS);
         }
     }
-}
-
-fn valid_flow_id(flow_id: &str) -> bool {
-    !flow_id.is_empty()
-        && flow_id.len() <= MAX_FLOW_ID_LEN
-        && flow_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// 管理者に見せる保護ごとの readiness (secret・token・proof・メールアドレスを含まない)。
@@ -167,11 +113,9 @@ pub trait RegistrationProtectionDeps:
     + DependOnDatabaseConnection
     + DependOnTransactionManager
     + DependOnRegistrationProtectionRepository
-    + DependOnRegistrationEmailChallengeRepository
     + DependOnRegistrationGateRepository
     + DependOnTurnstileVerifier
     + DependOnEmailTransport
-    + DependOnRegistrationFlowDirectory
     + DependOnRegistrationProtectionPolicy
 {
     fn protection_snapshot(&self, protection: Protection) -> ProtectionConfigSnapshot {
@@ -190,11 +134,9 @@ impl<T> RegistrationProtectionDeps for T where
         + DependOnDatabaseConnection
         + DependOnTransactionManager
         + DependOnRegistrationProtectionRepository
-        + DependOnRegistrationEmailChallengeRepository
         + DependOnRegistrationGateRepository
         + DependOnTurnstileVerifier
         + DependOnEmailTransport
-        + DependOnRegistrationFlowDirectory
         + DependOnRegistrationProtectionPolicy
 {
 }
@@ -490,338 +432,6 @@ impl BotTokenVerdict {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum IssueOutcome {
-    /// 発行した。送信を試みた発行は、受理・宛先拒否・一時障害・provider 障害のいずれでも同じ応答で、
-    /// 宛先の状態を区別させない (届かなかった challenge は内部で失効させる)。
-    Issued {
-        challenge_id: String,
-        expires_at: OffsetDateTime,
-    },
-    InvalidEmail,
-    InvalidFlow,
-    RateLimited {
-        retry_after_secs: i64,
-    },
-    /// 送信前に判定できる拒否 (宛先に依存しない): gate が受付中でない・メール保護が operational でない・
-    /// Kratos に到達できない。任意宛先へ送らない。理由は外部に区別して返さない。
-    Unavailable,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConfirmOutcome {
-    Confirmed {
-        proof: String,
-        expires_at: OffsetDateTime,
-    },
-    /// unknown id・code 不一致・期限切れ・試行超過・世代変更を区別しない。
-    Rejected,
-}
-
-pub struct IssueRequest<'a> {
-    pub email: &'a str,
-    pub flow_id: &'a str,
-    /// browser flow の実期限を Kratos に照会するための CSRF cookie (`Cookie` ヘッダー値)。
-    pub flow_cookie: Option<&'a str>,
-    /// 送信元の識別子 (接続元アドレス。信頼できないヘッダーは使わない)。
-    pub source: &'a str,
-}
-
-async fn registration_email_ready<T: RegistrationProtectionDeps>(
-    deps: &T,
-    at: OffsetDateTime,
-) -> error_stack::Result<bool, KernelError> {
-    let state = {
-        let mut connection = deps.database_connection().connection().await?;
-        deps.registration_gate_repository()
-            .load(&mut connection)
-            .await?
-    };
-    if !matches!(evaluate(&state), RegistrationDecision::Accept { .. }) {
-        return Ok(false);
-    }
-    let [email, _] = load_views(deps, at).await?;
-    Ok(email.effective.status == ReadinessStatus::Operational)
-}
-
-pub trait RegistrationEmailChallengeUseCase: RegistrationProtectionDeps {
-    /// 登録前 email challenge を発行する (公開 API から呼ぶ)。
-    ///
-    /// メール爆弾・踏み台対策として、gate が受付中かつメール保護が operational のときだけ送る。
-    /// 実 registration flow の実在・期限を確認し、flow / email / generation に束縛する。
-    /// 応答は宛先の登録状況・宛先拒否で変わらない (user enumeration の防止)。
-    fn issue_registration_email_challenge_at(
-        &self,
-        request: &IssueRequest<'_>,
-        at: OffsetDateTime,
-    ) -> impl Future<Output = error_stack::Result<IssueOutcome, KernelError>> + Send {
-        let raw_email = request.email.to_string();
-        let flow_id = request.flow_id.to_string();
-        let flow_cookie = request.flow_cookie.map(str::to_string);
-        let source = request.source.to_string();
-        async move {
-            let Ok(email) = NormalizedEmail::parse(&raw_email) else {
-                return Ok(IssueOutcome::InvalidEmail);
-            };
-            if !valid_flow_id(&flow_id) {
-                return Ok(IssueOutcome::InvalidFlow);
-            }
-            if !registration_email_ready(self, at).await? {
-                return Ok(IssueOutcome::Unavailable);
-            }
-            let flow_expires_at = match self
-                .registration_flow_directory()
-                .lookup(&flow_id, flow_cookie.as_deref())
-                .await
-            {
-                Ok(RegistrationFlowStatus::Active { expires_at }) if expires_at > at => expires_at,
-                Ok(_) => return Ok(IssueOutcome::InvalidFlow),
-                Err(_) => return Ok(IssueOutcome::Unavailable),
-            };
-            let snapshot = self.protection_snapshot(Protection::Email);
-            let policy = self.email_challenge_policy();
-            let id = random_hex(16);
-            let code = random_code();
-            let new = NewEmailChallenge {
-                id: id.clone(),
-                purpose: ChallengePurpose::Registration,
-                flow_id: flow_id.clone(),
-                email_hash: hash_email(&email),
-                source_hash: hash_source(&source),
-                generation: snapshot.generation.clone(),
-                code_hash: hash_code(&id, &code),
-                flow_expires_at,
-            };
-            let transaction_deps = self.clone();
-            let reserved = self
-                .transaction_manager()
-                .transaction(move |executor| {
-                    Box::pin(async move {
-                        reserve_email_challenge(
-                            transaction_deps.registration_email_challenge_repository(),
-                            executor,
-                            new,
-                            &policy,
-                            at,
-                        )
-                        .await
-                    })
-                })
-                .await?;
-            let expires_at = match reserved {
-                ReserveOutcome::Limited { retry_after, .. } => {
-                    return Ok(IssueOutcome::RateLimited {
-                        retry_after_secs: retry_after.whole_seconds().max(1),
-                    })
-                }
-                ReserveOutcome::Reserved { expires_at } => expires_at,
-            };
-
-            let result = self
-                .email_transport()
-                .send_code(email.as_str(), &code, SendPurpose::Registration)
-                .await;
-            // 送信を試みた発行の外部応答は結果によらず同一にする。宛先拒否 (RCPT 550) と宛先依存の
-            // 一時拒否 (RCPT 450 など) を公開応答で区別させない (宛先の状態の列挙を防ぐ)。
-            // readiness に記録するのは、宛先を提示する前の段階 (接続・STARTTLS・認証・MAIL FROM) の失敗だけ。
-            // 宛先提示後 (RCPT 以降) の失敗は adapter が必ず attempt_rejected にするので、公開要求の失敗を
-            // readiness に積み上げて後続の応答 (202/503) から先行宛先の状態が分かることはない。
-            // provider の健全性は宛先を伴わない独立 probe と管理者の canary で判定する。
-            if !matches!(
-                result.outcome,
-                ProviderOutcome::Accepted | ProviderOutcome::BusinessSuccess
-            ) {
-                self.invalidate_registration_challenge(&id).await?;
-                if matches!(
-                    result.outcome,
-                    ProviderOutcome::ConfigurationInvalid | ProviderOutcome::TemporarilyUnavailable
-                ) {
-                    tracing::warn!(
-                        outcome = result.outcome.as_str(),
-                        reason = result.reason.as_str(),
-                        "registration email challenge could not be sent"
-                    );
-                    if record_result(self, Protection::Email, result, at).await? {
-                        sync_observation(self, at).await?;
-                    }
-                }
-            }
-            Ok(IssueOutcome::Issued {
-                challenge_id: id,
-                expires_at,
-            })
-        }
-    }
-
-    fn issue_registration_email_challenge(
-        &self,
-        request: &IssueRequest<'_>,
-    ) -> impl Future<Output = error_stack::Result<IssueOutcome, KernelError>> + Send {
-        async move {
-            self.issue_registration_email_challenge_at(request, now())
-                .await
-        }
-    }
-
-    fn invalidate_registration_challenge(
-        &self,
-        id: &str,
-    ) -> impl Future<Output = error_stack::Result<(), KernelError>> + Send {
-        let id = id.to_string();
-        async move {
-            let transaction_deps = self.clone();
-            self.transaction_manager()
-                .transaction(move |executor| {
-                    Box::pin(async move {
-                        invalidate_challenge(
-                            transaction_deps.registration_email_challenge_repository(),
-                            executor,
-                            &id,
-                        )
-                        .await
-                    })
-                })
-                .await
-        }
-    }
-
-    /// code を確認し、一致したときだけ proof を発行する (公開 API から呼ぶ)。
-    /// 確認成功は実際の配送・確認の business success なので、メール保護の readiness にも記録する。
-    fn confirm_registration_email_challenge_at(
-        &self,
-        challenge_id: &str,
-        code: &str,
-        at: OffsetDateTime,
-    ) -> impl Future<Output = error_stack::Result<ConfirmOutcome, KernelError>> + Send {
-        let challenge_id = challenge_id.trim().to_string();
-        let code = code.trim().to_string();
-        async move {
-            if challenge_id.is_empty()
-                || challenge_id.len() > 64
-                || code.is_empty()
-                || code.len() > MAX_CODE_LEN
-            {
-                return Ok(ConfirmOutcome::Rejected);
-            }
-            let snapshot = self.protection_snapshot(Protection::Email);
-            let policy = self.email_challenge_policy();
-            let proof = random_hex(32);
-            let given_code_hash = hash_code(&challenge_id, &code);
-            let proof_hash = hash_proof(&proof);
-            let transaction_deps = self.clone();
-            let generation = snapshot.generation.clone();
-            let confirmed = self
-                .transaction_manager()
-                .transaction(move |executor| {
-                    Box::pin(async move {
-                        confirm_email_challenge(
-                            transaction_deps.registration_email_challenge_repository(),
-                            executor,
-                            &ConfirmRequest {
-                                id: &challenge_id,
-                                expected_purpose: ChallengePurpose::Registration,
-                                given_code_hash: &given_code_hash,
-                                new_proof_hash: &proof_hash,
-                                current_generation: &generation,
-                            },
-                            &policy,
-                            at,
-                        )
-                        .await
-                    })
-                })
-                .await?;
-            match confirmed {
-                ConfirmResult::Confirmed {
-                    proof_expires_at: Some(expires_at),
-                    ..
-                } => {
-                    let success = ProviderResult::business_success(TransportClass::SmtpAccepted)
-                        .without_evidence();
-                    if record_result(self, Protection::Email, success, at).await? {
-                        sync_observation(self, at).await?;
-                    }
-                    Ok(ConfirmOutcome::Confirmed { proof, expires_at })
-                }
-                _ => Ok(ConfirmOutcome::Rejected),
-            }
-        }
-    }
-
-    fn confirm_registration_email_challenge(
-        &self,
-        challenge_id: &str,
-        code: &str,
-    ) -> impl Future<Output = error_stack::Result<ConfirmOutcome, KernelError>> + Send {
-        async move {
-            self.confirm_registration_email_challenge_at(challenge_id, code, now())
-                .await
-        }
-    }
-
-    /// proof を実 context (flow / email) と現在の generation に照合して原子的に消費する。
-    /// **内部 use case**: 公開 HTTP の書込口にしない (hook への配線は E15d)。
-    /// 同じ束縛の再利用窓内の retry にだけ同じ検証済み事実を返し、gate の許可 verdict は含まない。
-    fn verify_registration_email_proof_at(
-        &self,
-        flow_id: &str,
-        email: &str,
-        proof: &str,
-        at: OffsetDateTime,
-    ) -> impl Future<Output = error_stack::Result<ProofVerification, KernelError>> + Send {
-        let flow_id = flow_id.to_string();
-        let email = email.to_string();
-        let proof = proof.trim().to_string();
-        async move {
-            use kernel::prelude::entity::ProofRejection;
-            let Ok(email) = NormalizedEmail::parse(&email) else {
-                return Ok(ProofVerification::Rejected(ProofRejection::EmailMismatch));
-            };
-            if proof.is_empty() || proof.len() > MAX_PROOF_LEN {
-                return Ok(ProofVerification::Rejected(ProofRejection::Unknown));
-            }
-            let snapshot = self.protection_snapshot(Protection::Email);
-            let binding = ProofBinding {
-                flow_id,
-                email_hash: hash_email(&email),
-                generation: snapshot.generation,
-            };
-            let proof_hash = hash_proof(&proof);
-            let policy = self.email_challenge_policy();
-            let transaction_deps = self.clone();
-            self.transaction_manager()
-                .transaction(move |executor| {
-                    Box::pin(async move {
-                        consume_registration_proof(
-                            transaction_deps.registration_email_challenge_repository(),
-                            executor,
-                            &proof_hash,
-                            &binding,
-                            &policy,
-                            at,
-                        )
-                        .await
-                    })
-                })
-                .await
-        }
-    }
-
-    fn verify_registration_email_proof(
-        &self,
-        flow_id: &str,
-        email: &str,
-        proof: &str,
-    ) -> impl Future<Output = error_stack::Result<ProofVerification, KernelError>> + Send {
-        async move {
-            self.verify_registration_email_proof_at(flow_id, email, proof, now())
-                .await
-        }
-    }
-}
-
-impl<T> RegistrationEmailChallengeUseCase for T where T: RegistrationProtectionDeps {}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerifyDisposition {
     /// 結果を記録した (記録しない `attempt_rejected` を含む)。
     Completed,
@@ -900,7 +510,7 @@ pub trait AdminRegistrationProtectionUseCase:
 
     /// メール: 承認済み canary mailbox への実送信。DATA 受理が business success になる。
     /// canary が未設定なら接続 probe の結果だけを記録し、メールは unverified のまま。
-    /// 宛先は固定で、登録者の入力を宛先にしない。proof も challenge も発行しない。
+    /// 宛先は固定で、登録者の入力を宛先にしない。
     fn verify_canary_delivery<'a>(
         &'a self,
     ) -> impl Future<Output = error_stack::Result<(ProviderResult, VerifyDisposition), KernelError>>

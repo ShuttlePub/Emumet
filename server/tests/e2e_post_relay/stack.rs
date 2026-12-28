@@ -14,13 +14,31 @@ pub const LOGIN_ADDR: &str = "127.0.0.1:18080";
 /// HTTPS origin the Emumet under test advertises (the inbox requires a normalized HTTPS origin).
 /// It is never resolved: requests are made to the real loopback listener.
 pub const PUBLIC: &str = "https://emumet.e2e.example";
-pub const COMPOSE_PROJECT: &str = "emumet-post-relay-e2e";
+/// The mail Kratos sends ends up here (e2e/post-relay/compose.emumet.yml).
+pub const MAILPIT: &str = "http://127.0.0.1:18025";
 
-pub fn compose_file() -> String {
-    format!(
-        "{}/../e2e/post-relay/compose.yml",
-        env!("CARGO_MANIFEST_DIR")
-    )
+/// run.sh exports the project name and the compose files; the defaults are the ones it uses.
+pub fn compose_project() -> String {
+    std::env::var("T1_COMPOSE_PROJECT").unwrap_or_else(|_| "emumet-post-relay-e2e".into())
+}
+
+fn compose_files() -> Vec<String> {
+    match std::env::var("T1_COMPOSE_FILES") {
+        Ok(files) => files.split(':').map(str::to_string).collect(),
+        Err(_) => ["compose.yml", "compose.emumet.yml"]
+            .map(|file| format!("{}/../e2e/post-relay/{file}", env!("CARGO_MANIFEST_DIR")))
+            .to_vec(),
+    }
+}
+
+pub fn compose_command(args: &[&str]) -> Command {
+    let mut command = Command::new("docker");
+    command.args(["compose", "-p", &compose_project()]);
+    for file in compose_files() {
+        command.args(["-f", &file]);
+    }
+    command.args(args);
+    command
 }
 
 /// Makes DATABASE_URL point at the stack's PostgreSQL unless the caller already chose one.
@@ -35,10 +53,7 @@ pub fn ensure_database_url() -> String {
 }
 
 pub fn compose(args: &[&str]) -> std::process::Output {
-    let output = Command::new("docker")
-        .arg("compose")
-        .args(["-p", COMPOSE_PROJECT, "-f", &compose_file()])
-        .args(args)
+    let output = compose_command(args)
         .output()
         .expect("docker is required for the T1 E2E");
     assert!(

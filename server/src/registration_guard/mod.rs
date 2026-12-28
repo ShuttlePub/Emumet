@@ -32,9 +32,17 @@ pub struct HookContext {
     flow_id: String,
     flow_type: FlowType,
     email: String,
-    email_proof: Option<String>,
+    method: RegistrationMethod,
+    email_verified: bool,
     bot_token: Option<String>,
     registration_probe_id: Option<String>,
+}
+/// The registration methods Kratos calls the guard for. Only `code` may register.
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum RegistrationMethod {
+    Code,
+    Passkey,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -62,6 +70,10 @@ impl GuardService for GuardApi {
                 .await;
             return RegistrationVerdict::Reject;
         }
+        // Neither the gate nor its override admits another method or an unconfirmed address.
+        if context.method != RegistrationMethod::Code || !context.email_verified {
+            return RegistrationVerdict::Reject;
+        }
         if !self
             .0
             .refresh_registration_enforcement()
@@ -75,7 +87,7 @@ impl GuardService for GuardApi {
             .enforce_registration_checked(RegistrationAttempt {
                 flow_id: &context.flow_id,
                 email: &context.email,
-                email_proof: context.email_proof.as_deref(),
+                email_verified: context.email_verified,
                 bot_token: context.bot_token.as_deref(),
             })
             .await
@@ -172,7 +184,6 @@ async fn check<S: GuardService>(
     let _ = context.flow_type; // Parsing restricts this to browser/API.
     if uuid::Uuid::parse_str(&context.flow_id).is_err()
         || kernel::prelude::entity::NormalizedEmail::parse(&context.email).is_err()
-        || context.email_proof.as_ref().is_some_and(|v| v.len() > 256)
         || context.bot_token.as_ref().is_some_and(|v| v.len() > 2048)
         || context
             .registration_probe_id

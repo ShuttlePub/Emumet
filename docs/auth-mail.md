@@ -128,6 +128,17 @@ send with the outbox id, the classified reason and the SMTP stage. Never logged:
 code, permit id, request URL, secrets, lease token, SMTP reply text, the `AUTH_MAIL_SITE_HOST`
 value.
 
+## Test stacks
+
+| Stack | How codes travel |
+| --- | --- |
+| Registration enforcement (`e2e/registration-enforcement`) | Kratos HTTP courier → a proxy in the test → the in-process listener and worker above → an SMTP double in the test. |
+| Post-relay (`e2e/post-relay`) | The base compose keeps the HTTP courier (the frontend stack inherits it). `compose.emumet.yml`, used by Emumet's own run only, switches Kratos to SMTP into mailpit. |
+| Development and ActivityPub E2E (`compose.yml`) | Kratos sends over SMTP into mailpit (`http://localhost:8025`); Emumet is not involved. |
+
+The tests read a code through `server/tests/support/mail_code.rs`: the decoded `text/plain` part of
+exactly one new mail for the recipient and subject, holding exactly one six-digit number.
+
 ## Mail text (C-52)
 
 Subjects: registration `新規登録の確認コード`, re-authentication `本人確認のコード`, login

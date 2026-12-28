@@ -482,13 +482,6 @@ macro_rules! impl_database_delegation {
             }
         }
 
-        impl $crate::interfaces::repository::DependOnRegistrationEmailChallengeRepository for $impl_type {
-            type RegistrationEmailChallengeRepository = <$db_type as $crate::interfaces::repository::DependOnRegistrationEmailChallengeRepository>::RegistrationEmailChallengeRepository;
-            fn registration_email_challenge_repository(&self) -> &Self::RegistrationEmailChallengeRepository {
-                $crate::interfaces::repository::DependOnRegistrationEmailChallengeRepository::registration_email_challenge_repository(&self.$field)
-            }
-        }
-
         impl $crate::interfaces::repository::DependOnWebhookDeliveryRepository for $impl_type {
             type WebhookDeliveryRepository = <$db_type as $crate::interfaces::repository::DependOnWebhookDeliveryRepository>::WebhookDeliveryRepository;
             fn webhook_delivery_repository(&self) -> &Self::WebhookDeliveryRepository {
