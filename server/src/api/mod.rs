@@ -6,6 +6,7 @@
 pub(crate) mod account;
 pub(crate) mod activitypub;
 pub(crate) mod admin_account;
+pub(crate) mod auth_assurance;
 pub(crate) mod domain_control;
 pub(crate) mod me;
 pub(crate) mod media;
@@ -40,6 +41,7 @@ use kernel::KernelError;
 pub(crate) use account::AccountApi;
 pub(crate) use activitypub::ActivityPubApi;
 pub(crate) use admin_account::AdminAccountApi;
+pub(crate) use auth_assurance::AuthAssuranceApi;
 pub(crate) use me::MeApi;
 pub(crate) use media::MediaApi;
 pub(crate) use oauth2::OAuth2Api;

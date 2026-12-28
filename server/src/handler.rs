@@ -9,6 +9,7 @@ use driver::http_signing::{HttpSignatureVerifierImpl, HttpSignerImpl};
 use driver::hydra::HydraAdminClient;
 use driver::keto::KetoClient;
 use driver::kratos::KratosSessionClient;
+use driver::kratos_admin::KratosAdminClient;
 use driver::link_consent_seal::HmacLinkConsentSealer;
 use driver::profile_delivery::{HttpProfileDeliverySender, HttpRemoteActorResolver};
 #[cfg(test)]
@@ -16,6 +17,10 @@ use driver::registration_protection::SmtpSettings;
 use driver::registration_protection::{HttpTurnstileVerifier, SmtpEmailTransport};
 use driver::storage::{NoopProfileMediaCopyGateway, S3ImageStorage};
 use driver::webhook::{AeadWebhookSecretCipher, HttpWebhookSender};
+use kernel::interfaces::auth_assurance::{
+    DependOnAssuranceRecords, DependOnAssuranceSessionReader, DependOnIdentityCredentialReader,
+    DependOnReauthWindow, DependOnRegisteredIdentifierLookup, NoAssuranceRecords, ReauthWindow,
+};
 use kernel::interfaces::config::{
     DependOnHydraAuthorizeEndpoint, DependOnPublicBaseUrl, HydraAuthorizeEndpoint, PublicBaseUrl,
 };
@@ -63,6 +68,9 @@ pub struct AppModule {
     post_relay_inbox_enabled: bool,
     hydra_admin_client: HydraAdminClient,
     kratos_session_client: KratosSessionClient,
+    kratos_admin_client: KratosAdminClient,
+    assurance_records: NoAssuranceRecords,
+    reauth_window: ReauthWindow,
     keto_client: KetoClient,
     image_storage: S3ImageStorage,
     profile_media_copy_gateway: NoopProfileMediaCopyGateway,
@@ -115,6 +123,23 @@ fn readiness_policy_from_env() -> ReadinessPolicy {
         readiness.probe_max_age = time::Duration::seconds(secs);
     }
     readiness
+}
+
+/// `AUTH_REAUTH_WINDOW_SECS` shortens how long an identity counts as recently verified (test
+/// stacks only). It can never lengthen it.
+fn reauth_window_from_env() -> ReauthWindow {
+    let Ok(value) = dotenvy::var("AUTH_REAUTH_WINDOW_SECS") else {
+        return ReauthWindow::default();
+    };
+    value
+        .trim()
+        .parse()
+        .ok()
+        .and_then(ReauthWindow::from_secs)
+        .unwrap_or_else(|| {
+            tracing::warn!("AUTH_REAUTH_WINDOW_SECS is not within 1..=900, using 900");
+            ReauthWindow::default()
+        })
 }
 
 /// The public authorization endpoint a link consent can be continued at (D121): `HYDRA_ISSUER_URL`,
@@ -189,6 +214,8 @@ impl AppModule {
             dotenvy::var("HYDRA_ADMIN_URL").unwrap_or_else(|_| "http://localhost:4445".to_string());
         let kratos_public_url = dotenvy::var("KRATOS_PUBLIC_URL")
             .unwrap_or_else(|_| "http://localhost:4433".to_string());
+        let kratos_admin_url = dotenvy::var("KRATOS_ADMIN_URL")
+            .unwrap_or_else(|_| "http://localhost:4434/".to_string());
         let keto_read_url =
             dotenvy::var("KETO_READ_URL").unwrap_or_else(|_| "http://localhost:4466".to_string());
         let keto_write_url =
@@ -225,6 +252,9 @@ impl AppModule {
             hydra_authorize_endpoint: hydra_authorize_endpoint_from_env(),
             hydra_admin_client: HydraAdminClient::new(hydra_admin_url),
             kratos_session_client: KratosSessionClient::new(kratos_public_url),
+            kratos_admin_client: KratosAdminClient::new(kratos_admin_url),
+            assurance_records: NoAssuranceRecords,
+            reauth_window: reauth_window_from_env(),
             keto_client: KetoClient::new(keto_read_url, keto_write_url),
             image_storage,
             profile_media_copy_gateway: NoopProfileMediaCopyGateway,
@@ -313,7 +343,11 @@ impl AppModule {
             public_base_url: PublicBaseUrl::new(public_base_url),
             hydra_authorize_endpoint: hydra_authorize_endpoint_from_env(),
             hydra_admin_client: HydraAdminClient::new(hydra_admin_url),
+            // A fake Kratos serves the public and the admin API from one address.
+            kratos_admin_client: KratosAdminClient::new(kratos_public_url.clone()),
             kratos_session_client: KratosSessionClient::new(kratos_public_url),
+            assurance_records: NoAssuranceRecords,
+            reauth_window: ReauthWindow::default(),
             keto_client: KetoClient::new(keto_read_url, keto_write_url),
             image_storage,
             profile_media_copy_gateway: NoopProfileMediaCopyGateway,
@@ -534,6 +568,40 @@ impl DependOnIdentitySessionVerifier for AppModule {
     }
 }
 
+impl DependOnAssuranceSessionReader for AppModule {
+    type AssuranceSessionReader = KratosSessionClient;
+    fn assurance_session_reader(&self) -> &Self::AssuranceSessionReader {
+        &self.kratos_session_client
+    }
+}
+
+impl DependOnIdentityCredentialReader for AppModule {
+    type IdentityCredentialReader = KratosAdminClient;
+    fn identity_credential_reader(&self) -> &Self::IdentityCredentialReader {
+        &self.kratos_admin_client
+    }
+}
+
+impl DependOnRegisteredIdentifierLookup for AppModule {
+    type RegisteredIdentifierLookup = KratosAdminClient;
+    fn registered_identifier_lookup(&self) -> &Self::RegisteredIdentifierLookup {
+        &self.kratos_admin_client
+    }
+}
+
+impl DependOnAssuranceRecords for AppModule {
+    type AssuranceRecords = NoAssuranceRecords;
+    fn assurance_records(&self) -> &Self::AssuranceRecords {
+        &self.assurance_records
+    }
+}
+
+impl DependOnReauthWindow for AppModule {
+    fn reauth_window(&self) -> ReauthWindow {
+        self.reauth_window
+    }
+}
+
 impl DependOnPermissionChecker for AppModule {
     type PermissionChecker = KetoClient;
     fn permission_checker(&self) -> &Self::PermissionChecker {
@@ -706,6 +774,7 @@ impl AppModule {
         kratos_public_url: String,
     ) -> Self {
         self.hydra_admin_client = HydraAdminClient::new(hydra_admin_url);
+        self.kratos_admin_client = KratosAdminClient::new(kratos_public_url.clone());
         self.kratos_session_client = KratosSessionClient::new(kratos_public_url);
         self
     }

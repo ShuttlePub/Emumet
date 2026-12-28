@@ -1832,6 +1832,41 @@
         ]
       }
     },
+    "/api/v1/auth/assurance": {
+      "get": {
+        "tags": [
+          "Auth"
+        ],
+        "description": "The assurance of the caller. The `ory_kratos_session` cookie must belong to the identity of the access token.",
+        "operationId": "get_assurance",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssuranceResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid access token"
+          },
+          "403": {
+            "description": "`identity_session_missing` or `subject_mismatch`"
+          },
+          "503": {
+            "description": "The session cannot be judged or an upstream failed"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/api/v1/images": {
       "post": {
         "tags": [
@@ -3721,6 +3756,33 @@
         ]
       }
     },
+    "/auth/login-assurance": {
+      "get": {
+        "tags": [
+          "Auth"
+        ],
+        "description": "Where a login goes after its first step, judged from the `ory_kratos_session` cookie alone.",
+        "operationId": "get_login_assurance",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoginAssuranceResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No single, known and active identity session"
+          },
+          "503": {
+            "description": "The session cannot be judged or an upstream failed"
+          }
+        }
+      }
+    },
     "/oauth2/consent": {
       "get": {
         "tags": [
@@ -4252,6 +4314,74 @@
           }
         }
       },
+      "AssuranceResponse": {
+        "type": "object",
+        "required": [
+          "kratos_session_id",
+          "second_step_configured",
+          "second_step_methods",
+          "has_passkey",
+          "strong_satisfied",
+          "second_step_pending",
+          "reauth_methods"
+        ],
+        "properties": {
+          "admin_entry": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`enter` | `setup` | `reauth` | `unavailable`; `null` for anyone but an admin."
+          },
+          "has_passkey": {
+            "type": "boolean"
+          },
+          "kratos_session_id": {
+            "type": "string"
+          },
+          "reauth_methods": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "`passkey`, `code_second_step`, `code`."
+          },
+          "recovery_codes_left": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Unused recovery codes; `null` without recovery codes.",
+            "minimum": 0
+          },
+          "second_step_configured": {
+            "type": "boolean"
+          },
+          "second_step_methods": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Usable second steps: `totp`, `lookup_secret`."
+          },
+          "second_step_pending": {
+            "type": "boolean",
+            "description": "The second step of the current code has not been done yet."
+          },
+          "strong_satisfied": {
+            "type": "boolean",
+            "description": "Signed in with a passkey, or with a code and a second step."
+          },
+          "verified_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "RFC 3339. Recently verified while the current time is before this; `null` when the session\ndoes not verify the identity at all."
+          }
+        }
+      },
       "BanAccountRequest": {
         "type": "object",
         "required": [
@@ -4739,6 +4869,35 @@
         "properties": {
           "consent_challenge": {
             "type": "string"
+          }
+        }
+      },
+      "LoginAssuranceResponse": {
+        "type": "object",
+        "required": [
+          "next",
+          "second_step_methods"
+        ],
+        "properties": {
+          "next": {
+            "type": "string",
+            "description": "`authorize` | `second_step` | `unavailable` | `restart`"
+          },
+          "recovery_codes_left": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Unused recovery codes; `null` without recovery codes.",
+            "minimum": 0
+          },
+          "second_step_methods": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Usable second steps: `totp`, `lookup_secret`."
           }
         }
       },

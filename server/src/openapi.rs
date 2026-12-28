@@ -83,6 +83,8 @@ impl Modify for SecurityAddon {
         crate::route::oauth2::post_link_consent,
         crate::route::oauth2::post_link_consent_switch_ticket,
         crate::route::oauth2::post_link_consent_switch_redeem,
+        crate::route::auth_assurance::get_login_assurance,
+        crate::route::auth_assurance::get_assurance,
         crate::route::activitypub::profile_webfinger,
         crate::route::report::create_report,
         crate::route::report::list_reports,
@@ -213,6 +215,8 @@ impl Modify for SecurityAddon {
         crate::schema::registration_protection::ProviderResultResponse,
         crate::schema::registration_protection::PendingChallengeResponse,
         crate::schema::registration_protection::VerifyProtectionResponse,
+        crate::schema::auth_assurance::LoginAssuranceResponse,
+        crate::schema::auth_assurance::AssuranceResponse,
     )),
     modifiers(&SecurityAddon),
     tags(
