@@ -4,6 +4,7 @@
     stack_check.py --static [--project NAME ...]   `docker compose config` only; starts nothing
     stack_check.py --running --project NAME        after `up`: what the started containers are
     stack_check.py --sentinel -- COMMAND ...       runs COMMAND while 127.0.0.1:4433/4434 are held
+    stack_check.py --identities                    after the suite: what the stack's Kratos holds
 
 The sentinel stands where a default Kratos would be. The server under test must have no canary
 target there, so any connection fails the step.
@@ -16,6 +17,8 @@ import socket
 import subprocess
 import sys
 import threading
+from urllib.parse import parse_qs, urlsplit
+from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = ROOT / "e2e/post-relay/compose.yml"
@@ -27,6 +30,8 @@ PORTS = {("127.0.0.1", "15450"), ("127.0.0.1", "14433"), ("127.0.0.1", "14434"),
          ("127.0.0.1", "14467")}
 MAILPIT_PORT = ("127.0.0.1", "18025")
 COURIER_BEARER = "Bearer post-relay-e2e-courier-fixture-not-a-secret"
+KRATOS_ADMIN = "http://127.0.0.1:14434"
+RESERVED_DOMAIN = "@registration-canary.invalid"
 
 
 def require(condition, what):
@@ -148,6 +153,31 @@ def sentinel(command, ports=(4433, 4434)):
     return status if status != 0 else int(bool(connections))
 
 
+def identity_emails(admin=KRATOS_ADMIN, page_size=500):
+    """Every identity, page by page. Only the token of the next link is used: its path and host
+    are Kratos' own idea of its address."""
+    emails, token = [], ""
+    while token is not None:
+        url = f"{admin}/admin/identities?page_size={page_size}"
+        with urlopen(url + (f"&page_token={token}" if token else ""), timeout=30) as response:
+            page = json.load(response)
+            links = ",".join(response.headers.get_all("Link") or [])
+        emails += [identity["traits"]["email"].lower() for identity in page]
+        following = re.search(r'<([^>]*)>;\s*rel="next"', links)
+        token = None
+        if page and following:
+            token = parse_qs(urlsplit(following[1]).query)["page_token"][0]
+    return emails
+
+
+def identities(emails):
+    # The suite logs identities in: an empty list means the wrong place was asked.
+    require(emails, "no identity listed")
+    reserved = sum(email.endswith(RESERVED_DOMAIN) for email in emails)
+    require(not reserved, f"reserved canary identities={reserved}")
+    print(f"stack-check identities ok listed={len(emails)} reserved=0")
+
+
 def main(argv):
     command = []
     if "--" in argv:
@@ -158,6 +188,7 @@ def main(argv):
     mode.add_argument("--static", action="store_true")
     mode.add_argument("--running", action="store_true")
     mode.add_argument("--sentinel", action="store_true")
+    mode.add_argument("--identities", action="store_true")
     parser.add_argument("--project", action="append")
     args = parser.parse_args(argv)
     if args.sentinel:
@@ -165,6 +196,8 @@ def main(argv):
         return sentinel(command)
     if args.static:
         static(args.project or [DEFAULT_PROJECT])
+    elif args.identities:
+        identities(identity_emails())
     else:
         require(args.project and len(args.project) == 1, "--running needs one --project")
         running(args.project[0])

@@ -29,13 +29,14 @@ const PUBLIC: &str = "http://127.0.0.1:19433";
 const ADMIN: &str = "http://127.0.0.1:19434";
 /// The WebAuthn origin of the rendered configuration.
 const ORIGIN: &str = "http://localhost:3000";
+const CLOSED: Expect = Expect {
+    decision: Decision::AdminClosed,
+    closed: true,
+    ..Expect::ACCEPT
+};
 
 fn bot() -> Value {
     json!({"bot_token": format!("valid-{}", uuid::Uuid::new_v4())})
-}
-
-fn within(deadline: Instant) {
-    assert!(Instant::now() < deadline, "harness-evidence-window");
 }
 
 async fn healthy(app: &Harness) {
@@ -45,9 +46,11 @@ async fn healthy(app: &Harness) {
 }
 
 /// Both protections verified and the gate opened.
-async fn open_gate(app: &Harness) -> Instant {
+async fn open_gate(app: &Harness) -> Window {
     app.probe().await;
     app.bootstrap(true, true).await;
+    // Opening clears latches: there must be none.
+    app.fresh(CLOSED).await;
     app.command("open", false, Http::OK).await;
     app.fresh(Expect::ACCEPT).await
 }
@@ -66,13 +69,16 @@ async fn finish_checks(app: &Harness) {
 }
 
 /// q08 (a): login and authenticated Account additions never touch the registration guard.
-async fn login_and_two_accounts(app: &mut Harness, phase: &str) {
+async fn login_and_two_accounts(app: &mut Harness, phase: &str, expect: Expect) {
     let email = address("login");
     app.create_identity(&email).await;
+    let window = app.fresh(expect).await;
+    within(window);
     assert_eq!(
         app.permit("registration", &address("denied")).await["allowed"],
         false
     );
+    app.intact(expect).await;
     app.wait_for_hook_quiescence().await;
     let before = app.hook_total();
     let delivered = app.smtp.data_count(&email);
@@ -99,6 +105,7 @@ async fn login_and_two_accounts(app: &mut Harness, phase: &str) {
     app.token = admin;
     app.wait_for_hook_quiescence().await;
     assert_eq!(app.hook_total(), before, "{phase}");
+    app.intact(expect).await;
     println!("D15 q08_{phase}_login_accounts_hook_delta_zero ok");
 }
 
@@ -163,10 +170,13 @@ async fn real_kratos_d15_q01_through_q11() {
     app.maintenance().await;
     app.command("open", false, Http::UNPROCESSABLE_ENTITY).await;
     let unverified = address("q05-unverified");
+    let window = app.fresh(CLOSED).await;
+    within(window);
     assert_eq!(
         app.permit("registration", &unverified).await["allowed"],
         false
     );
+    app.intact(CLOSED).await;
     for body in [
         json!({"token": "valid-bootstrap"}),
         json!({"challenge_id": "x", "code": "12345678"}),
@@ -184,9 +194,9 @@ async fn real_kratos_d15_q01_through_q11() {
     let window = open_gate(&app).await;
     let email = format!("Upper-{}@Example.test", uuid::Uuid::new_v4().simple());
     for email in [address("q01-both"), email] {
-        let sent = app.send("registration", false, &email).await;
         within(window);
-        app.accepted(&sent, bot()).await;
+        let sent = app.send("registration", false, &email).await;
+        app.accepted(&sent, bot(), window).await;
         assert_eq!(
             app.outbox(&sent.permit_id).await,
             [("sent".into(), None, 1)]
@@ -197,14 +207,16 @@ async fn real_kratos_d15_q01_through_q11() {
     let sent = app
         .send("registration", true, &address("q01-bot-missing"))
         .await;
-    within(window);
-    app.rejected(&sent, json!({})).await;
+    app.rejected(&sent, json!({}), window, RegistrationVerdict::Reject)
+        .await;
     // A traditional browser form without the Bot token fails closed as well.
+    within(window);
     let sent = app
         .send("registration", true, &address("q01-browser-form"))
         .await;
     within(window);
     let total = app.hook_total();
+    let denied = app.hook_count("code", RegistrationVerdict::Reject);
     let response = sent
         .flow
         .client
@@ -219,23 +231,31 @@ async fn real_kratos_d15_q01_through_q11() {
         .send()
         .await
         .unwrap();
+    app.intact(Expect::ACCEPT).await;
     assert!(!response.status().is_success(), "{}", response.status());
     app.deny(&sent.email).await;
     assert_eq!(app.hook_total(), total + 1);
-    app.intact(Expect::ACCEPT).await;
+    assert_eq!(
+        app.hook_count("code", RegistrationVerdict::Reject),
+        denied + 1
+    );
 
     // Gate closed for a moment: a public send without a permit is suppressed (E3-2a (3)).
     app.command("close", false, Http::OK).await;
     let suppressed = address("no-permit");
+    let window = app.fresh(CLOSED).await;
+    within(window);
     assert_eq!(
         app.permit("registration", &suppressed).await["allowed"],
         false
     );
+    app.intact(CLOSED).await;
     let flow = app.flow("registration", false).await;
     app.request_code(&flow, &suppressed, None).await;
     wait_suppressed(&app, &suppressed).await;
     assert_eq!(app.smtp.data_count(&suppressed), 0);
     app.deny(&suppressed).await;
+    app.fresh(CLOSED).await;
     app.command("open", false, Http::OK).await;
 
     // ---- rows 2 and 3: only the working side is enforced (q07). ----
@@ -246,14 +266,13 @@ async fn real_kratos_d15_q01_through_q11() {
     let sent = app
         .send("registration", false, &address("q07-bot-working"))
         .await;
+    app.accepted(&sent, bot(), window).await;
     within(window);
-    app.accepted(&sent, bot()).await;
     let sent = app
         .send("registration", false, &address("q07-bot-required"))
         .await;
-    within(window);
-    app.rejected(&sent, json!({})).await;
-    app.intact(Expect::ACCEPT).await;
+    app.rejected(&sent, json!({}), window, RegistrationVerdict::Reject)
+        .await;
     app.email_outage(None);
     app.bot_mode.store(BOT_DOWN, Ordering::SeqCst);
     app.maintenance().await;
@@ -261,8 +280,7 @@ async fn real_kratos_d15_q01_through_q11() {
     let sent = app
         .send("registration", false, &address("q07-email-working"))
         .await;
-    within(window);
-    app.accepted(&sent, json!({})).await;
+    app.accepted(&sent, json!({}), window).await;
     println!("D15 q01_either_email_or_bot_and_both_effective ok");
     println!("D15 q07_single_provider_outage_continues ok");
 
@@ -281,17 +299,20 @@ async fn real_kratos_d15_q01_through_q11() {
     app.bot_mode.store(BOT_DOWN, Ordering::SeqCst);
     app.maintenance().await;
     let window = app.fresh(down).await;
-    within(window);
-    app.rejected(&pending, bot()).await;
-    app.intact(down).await;
-    login_and_two_accounts(&mut app, "temporary_reject").await;
+    app.rejected(
+        &pending,
+        bot(),
+        window,
+        RegistrationVerdict::TemporarilyUnavailable,
+    )
+    .await;
+    login_and_two_accounts(&mut app, "temporary_reject", down).await;
     healthy(&app).await;
     let window = app.fresh(Expect::ACCEPT).await;
     let sent = app
         .send("registration", true, &address("q06-auto-resume"))
         .await;
-    within(window);
-    app.accepted(&sent, bot()).await;
+    app.accepted(&sent, bot(), window).await;
     println!("D15 q06_temporary_outage_auto_resume ok");
 
     // ---- row 5, 10 and 11: configuration loss stays latched until reopened (q02, q03). ----
@@ -299,6 +320,7 @@ async fn real_kratos_d15_q01_through_q11() {
     let during_loss = app
         .send("registration", false, &address("q02-config-loss"))
         .await;
+    within(window);
     let after_restore = app
         .send("registration", true, &address("q03-restored-latched"))
         .await;
@@ -312,53 +334,52 @@ async fn real_kratos_d15_q01_through_q11() {
     app.bot_mode.store(BOT_BAD_SECRET, Ordering::SeqCst);
     app.maintenance().await;
     let window = app.fresh(lost).await;
-    within(window);
-    app.rejected(&during_loss, bot()).await;
-    app.intact(lost).await;
+    app.rejected(&during_loss, bot(), window, RegistrationVerdict::Reject)
+        .await;
     app.command("open", false, Http::UNPROCESSABLE_ENTITY).await;
-    login_and_two_accounts(&mut app, "config_lost").await;
+    login_and_two_accounts(&mut app, "config_lost", lost).await;
     println!("D15 q02_config_loss_stops ok");
     healthy(&app).await;
     let window = app.fresh(lost).await;
-    within(window);
-    app.rejected(&after_restore, bot()).await;
-    app.intact(lost).await;
-    login_and_two_accounts(&mut app, "restored_latched").await;
+    app.rejected(&after_restore, bot(), window, RegistrationVerdict::Reject)
+        .await;
+    login_and_two_accounts(&mut app, "restored_latched", lost).await;
     app.command("open", false, Http::OK).await;
     let window = app.fresh(Expect::ACCEPT).await;
     let sent = app
         .send("registration", false, &address("q03-manual-reopen"))
         .await;
-    within(window);
-    app.accepted(&sent, bot()).await;
+    app.accepted(&sent, bot(), window).await;
 
     // ---- row 6: a flow opened before a manual closure is denied (q03, q04, (5)(ii)). ----
     let window = app.fresh(Expect::ACCEPT).await;
     let old = app
         .send("registration", false, &address("old-flow-closed"))
         .await;
+    within(window);
     let invitation = app
         .send("registration", false, &address("q04-fake-invitation"))
         .await;
     within(window);
     app.command("close", false, Http::OK).await;
-    let closed = Expect {
-        decision: Decision::AdminClosed,
-        closed: true,
-        ..Expect::ACCEPT
-    };
-    let window = app.fresh(closed).await;
-    within(window);
-    app.rejected(&old, json!({"bot_token": "valid-old", "override": true}))
-        .await;
+    let window = app.fresh(CLOSED).await;
+    app.rejected(
+        &old,
+        json!({"bot_token": "valid-old", "override": true}),
+        window,
+        RegistrationVerdict::Reject,
+    )
+    .await;
     app.rejected(
         &invitation,
         json!({"bot_token": "valid-invitation", "invitation": "self-asserted", "override": true}),
+        window,
+        RegistrationVerdict::Reject,
     )
     .await;
     app.maintenance().await;
-    app.intact(closed).await;
-    login_and_two_accounts(&mut app, "admin_closed").await;
+    app.intact(CLOSED).await;
+    login_and_two_accounts(&mut app, "admin_closed", CLOSED).await;
     println!("D15 q03_manual_reopen_and_old_flow_closure ok");
     println!("D15 q04_no_public_invitation_bypass_no_invitation_feature ok");
     println!("D15 q08_login_and_authenticated_account_additions ok");
@@ -381,25 +402,26 @@ async fn real_kratos_d15_q01_through_q11() {
         ..Expect::ACCEPT
     };
     let window = app.fresh(overridden).await;
-    within(window);
-    app.accepted(&unprotected, json!({})).await;
-    app.intact(overridden).await;
+    app.accepted(&unprotected, json!({}), window).await;
     println!("D15 q09_warning_ack_required ok");
     let override_before = app.get(GATE).await["override"].clone();
     let source_now = source(&app.smtp, true, true);
+    within(window);
     app.restart(source_now).await;
+    app.intact(overridden).await;
     healthy(&app).await;
     assert_eq!(app.get(GATE).await["override"], override_before);
     let window = app.fresh(overridden).await;
     let missing = app
         .send("registration", true, &address("q10-effective-missing"))
         .await;
+    within(window);
     let effective = app
         .send("registration", false, &address("q10-effective"))
         .await;
-    within(window);
-    app.rejected(&missing, json!({})).await;
-    app.accepted(&effective, bot()).await;
+    app.rejected(&missing, json!({}), window, RegistrationVerdict::Reject)
+        .await;
+    app.accepted(&effective, bot(), window).await;
     app.command("override/revoke", false, Http::OK).await;
     assert_eq!(app.get(GATE).await["override"]["active"], false);
     println!("D15 q10_override_persists_until_revoked_and_enforces_ready_protection ok");
@@ -411,9 +433,15 @@ async fn real_kratos_d15_q01_through_q11() {
     let sent = app
         .send("registration", false, &address("provider-timeout"))
         .await;
-    within(window);
     let began = Instant::now();
-    app.rejected(&sent, json!({"bot_token": "timeout"})).await;
+    // The unanswered call itself takes the only effective protection away.
+    app.rejected(
+        &sent,
+        json!({"bot_token": "timeout"}),
+        window.then(down),
+        RegistrationVerdict::TemporarilyUnavailable,
+    )
+    .await;
     assert!(began.elapsed() < Duration::from_secs(10));
     app.observe_denied_after_processing("timeout_drained").await;
     healthy(&app).await;
@@ -501,6 +529,7 @@ async fn guard_boundaries(app: &mut Harness) {
     app.set_hook_fault(HookFault::Slow);
     let (status, body) = app.finish(&slow, bot()).await;
     app.set_hook_fault(HookFault::None);
+    app.intact(window.expect).await;
     assert!(!status.is_success(), "{body}");
     app.wait_for_hook_quiescence().await;
     app.deny(&slow.email).await;
@@ -512,6 +541,7 @@ async fn guard_boundaries(app: &mut Harness) {
     app.set_hook_fault(HookFault::Unavailable);
     let (status, body) = app.finish(&unavailable, bot()).await;
     app.set_hook_fault(HookFault::None);
+    app.intact(window.expect).await;
     assert!(!status.is_success(), "{body}");
     assert!(app.hook_faulted() > faulted);
     app.deny(&unavailable.email).await;
@@ -522,7 +552,9 @@ async fn guard_boundaries(app: &mut Harness) {
     app.remove_hook_listener().await;
     // A new process has no pooled connection to the removed listener.
     app.kratos.start("guarded.json").await;
+    within(window);
     let (status, body) = app.finish(&refused, bot()).await;
+    app.intact(window.expect).await;
     assert!(!status.is_success(), "{body}");
     // The code itself is still good: what refused the registration is the unreachable hook.
     assert!(!message_ids(&body).contains(&4_040_003), "{body}");
@@ -533,10 +565,9 @@ async fn guard_boundaries(app: &mut Harness) {
     let extra = app
         .send("registration", false, &address("extra-item"))
         .await;
-    within(window);
     let mut payload = bot();
     payload["unknown_item"] = json!("ignored");
-    app.accepted(&extra, payload).await;
+    app.accepted(&extra, payload, window).await;
 
     // Changing the address after the code was sent stops before the guard.
     let window = app.fresh(Expect::ACCEPT).await;
@@ -550,6 +581,7 @@ async fn guard_boundaries(app: &mut Harness) {
             code_body(&sent.flow, &other, Some(&sent.code), bot()),
         )
         .await;
+    app.intact(window.expect).await;
     assert_eq!(status, Http::BAD_REQUEST, "{body}");
     assert!(message_ids(&body).contains(&4_000_036), "{body}");
     assert_eq!(app.hook_total(), total);
@@ -562,6 +594,7 @@ async fn guard_boundaries(app: &mut Harness) {
     let email = address("passkey-direct");
     let denied = app.hook_count("passkey", RegistrationVerdict::Reject);
     let (status, body) = register_passkey(app, &email).await;
+    app.intact(window.expect).await;
     assert!(!status.is_success(), "{body}");
     assert_eq!(
         app.hook_count("passkey", RegistrationVerdict::Reject),
@@ -576,8 +609,8 @@ async fn guard_boundaries(app: &mut Harness) {
     let sent = app
         .send("registration", false, &address("unverified"))
         .await;
-    within(window);
-    app.rejected(&sent, bot()).await;
+    app.rejected(&sent, bot(), window, RegistrationVerdict::Reject)
+        .await;
     app.command("override", true, Http::OK).await;
     let overridden = Expect {
         overridden: true,
@@ -587,8 +620,8 @@ async fn guard_boundaries(app: &mut Harness) {
     let sent = app
         .send("registration", false, &address("unverified-override"))
         .await;
-    within(window);
-    app.rejected(&sent, bot()).await;
+    app.rejected(&sent, bot(), window, RegistrationVerdict::Reject)
+        .await;
     app.command("override/revoke", false, Http::OK).await;
     app.kratos.start("guarded.json").await;
     println!("E3 rc_d_guard_boundaries ok");
@@ -609,19 +642,22 @@ async fn settings_change_after_sending(app: &mut Harness) {
     let email_readiness = "SELECT row_to_json(r)::text FROM registration_protection_readiness r \
                            WHERE r.protection = $1";
     let before: String = app.scalar(email_readiness, "email").await;
-    within(window);
-    app.accepted(&sent, bot()).await;
+    app.accepted(&sent, bot(), window).await;
     let after: String = app.scalar(email_readiness, "email").await;
     assert_eq!(after, before, "the guard does not record Email evidence");
     let restored = source(&app.smtp, true, true);
+    within(window);
     app.restart(restored).await;
+    app.intact(window.expect).await;
     app.bootstrap(true, false).await;
+    app.intact(window.expect).await;
     println!("E3 smtp_change_after_sending ok");
 }
 
 /// E3-3 (2) on real Kratos: without the guard the canary creates identities; the monitor latches
 /// before cleaning them up.
 async fn hook_removed(app: &mut Harness) {
+    app.fresh(Expect::ACCEPT).await;
     app.command("override", true, Http::OK).await;
     let overridden = Expect {
         overridden: true,
@@ -644,13 +680,14 @@ async fn hook_removed(app: &mut Harness) {
     app.expect_lost(stopped, notified).await;
     assert_eq!(reserved_identities(app).await, 0);
     let restarted = source(&app.smtp, true, true);
+    // No window here: the evidence is gone on purpose.
     app.restart(restarted).await;
+    app.expect_lost(stopped, notified).await;
     assert_eq!(app.get(GATE).await["decision"], "stopped");
     app.kratos.start("guarded.json").await;
     let window = app.fresh(stopped).await;
-    within(window);
-    app.rejected(&pending, bot()).await;
-    app.intact(stopped).await;
+    app.rejected(&pending, bot(), window, RegistrationVerdict::Reject)
+        .await;
     // Resuming with no working protection needs the warning again.
     app.email_outage(Some(Rule::Rcpt451));
     app.bot_mode.store(BOT_DOWN, Ordering::SeqCst);
@@ -663,8 +700,7 @@ async fn hook_removed(app: &mut Harness) {
     let sent = app
         .send("registration", false, &address("enforcement-resume"))
         .await;
-    within(window);
-    app.accepted(&sent, json!({})).await;
+    app.accepted(&sent, json!({}), window).await;
     healthy(app).await;
     app.command("override/revoke", false, Http::OK).await;
     println!("D15 enforcement_hook_removed_negative_canary_restart_manual_reack ok");
@@ -886,7 +922,9 @@ async fn real_kratos_code_flow_limits() {
             }
             submit_wrong(&app, &sent, wrong_attempts).await;
             if wrong_attempts == 4 {
+                within(window);
                 let (status, body) = app.finish(&sent, bot()).await;
+                app.intact(window.expect).await;
                 assert_eq!(status, Http::OK, "{body}");
                 assert!(
                     !body["session"].is_null() || kind == "registration",
@@ -895,7 +933,9 @@ async fn real_kratos_code_flow_limits() {
                 assert_eq!(submit_count(&app, &sent.flow).await, 5);
                 assert_eq!(app.identity_count(&email).await, 1);
             } else {
+                within(window);
                 refused_as_too_many(&app, &sent).await;
+                app.intact(window.expect).await;
                 assert_eq!(submit_count(&app, &sent.flow).await, 5);
                 if kind == "registration" {
                     assert_eq!(app.identity_count(&email).await, 0);
@@ -958,22 +998,27 @@ async fn real_kratos_code_flow_limits() {
     let registration_control = address("control-registration");
     let late_login = app.flow("login", false).await;
     let late_registration = app.flow("registration", false).await;
-    within(window);
     let control_login = app.send("login", false, &login_control).await;
+    within(window);
     let control_registration = app.send("registration", false, &registration_control).await;
     tokio::time::sleep_until((began + Duration::from_secs(30)).into()).await;
     let late_login = app.send_on(late_login, &login_expired).await;
+    within(window);
     let late_registration = app.send_on(late_registration, &registration_expired).await;
     tokio::time::sleep_until((began + Duration::from_secs(40)).into()).await;
-    app.fresh(Expect::ACCEPT).await;
+    let window = app.fresh(Expect::ACCEPT).await;
     for sent in [&control_login, &control_registration] {
+        within(window);
         let (status, body) = app.finish(sent, bot()).await;
+        app.intact(window.expect).await;
         assert_eq!(status, Http::OK, "{body}");
     }
     tokio::time::sleep_until((began + Duration::from_secs(70)).into()).await;
-    app.fresh(Expect::ACCEPT).await;
+    let window = app.fresh(Expect::ACCEPT).await;
     for sent in [&late_login, &late_registration] {
+        within(window);
         let (status, body) = app.finish(sent, bot()).await;
+        app.intact(window.expect).await;
         assert_eq!(status, Http::GONE, "{body}");
         assert_eq!(body["error"]["id"], "self_service_flow_expired", "{body}");
         assert!(body["session"].is_null());
@@ -985,6 +1030,7 @@ async fn real_kratos_code_flow_limits() {
     }
     assert_eq!(app.identity_count(&registration_expired).await, 0);
     app.kratos.start("guarded.json").await;
+    app.fresh(Expect::ACCEPT).await;
     finish_checks(&app).await;
 }
 
@@ -1138,6 +1184,7 @@ async fn real_kratos_courier_redelivery() {
         "unconfirmed"
     };
     println!("e3-metric p3={verdict}");
+    app.fresh(Expect::ACCEPT).await;
     finish_checks(&app).await;
 }
 
@@ -1291,7 +1338,10 @@ async fn real_kratos_q08_smtp_failure() {
     // The permit interval of the address.
     tokio::time::sleep(Duration::from_secs(61)).await;
     let off = source(&app.smtp, false, true);
+    let window = app.fresh(Expect::ACCEPT).await;
+    within(window);
     app.restart(off).await;
+    app.intact(window.expect).await;
     app.smtp.reset_connections();
     let permit = app.permit_id("login", &email).await;
     let code_flow = app.flow("login", true).await;
@@ -1313,7 +1363,10 @@ async fn real_kratos_q08_smtp_failure() {
     assert_eq!(app.outbox(&permit).await, [("pending".into(), None, 0)]);
     assert_eq!(app.smtp.connections(), 0);
     let on = source(&app.smtp, true, true);
+    // Nothing probes while SMTP is off, so this is still the window taken before.
+    within(window);
     app.restart(on).await;
+    app.intact(window.expect).await;
     app.wait_outbox(&permit, "sent", Duration::from_secs(30))
         .await;
     assert_eq!(app.outbox(&permit).await, [("sent".into(), None, 1)]);
@@ -1326,5 +1379,6 @@ async fn real_kratos_q08_smtp_failure() {
         .await;
     assert_eq!(status, Http::OK, "{body}");
     println!("D15 q08_smtp_off_passkey_login_and_later_delivery ok");
+    app.fresh(Expect::ACCEPT).await;
     finish_checks(&app).await;
 }

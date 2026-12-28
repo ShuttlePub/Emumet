@@ -33,14 +33,12 @@ for line in lines:
 sys.exit(status)
 """
 
-# Emits the artifacts of one test executable only for `--bin server`, as cargo does.
+# Emits the same artifacts whatever target is asked for: only the runner can refuse a wrong one.
 CARGO = """#!{python}
 import json, sys
 with open({log!r}, "a") as log:
     log.write("cargo " + " ".join(sys.argv[1:]) + "\\n")
 executables = {executables!r}
-if sys.argv[sys.argv.index("-p") + 2:sys.argv.index("-p") + 4] != ["--bin", "server"]:
-    executables = executables + executables
 for path, test in [(path, True) for path in executables] + [("/nonexistent/plain", False)]:
     print(json.dumps({{"reason": "compiler-artifact", "executable": path,
                        "profile": {{"test": test}}}}))
@@ -64,7 +62,7 @@ class SuiteRunnerTests(unittest.TestCase):
         return str(path)
 
     def run_suite(self, ids=("p::a", "p::b"), listed=None, behaviour=None, executables=1,
-                  target=None, raw=None, **options):
+                  target=None, raw=None, suite="re", package="server", **options):
         listed = list(ids) + ["other::c"] if listed is None else listed
         libtest = self.script("libtest", LIBTEST.format(
             python=sys.executable, behaviour=behaviour or {}, listed=listed,
@@ -72,11 +70,12 @@ class SuiteRunnerTests(unittest.TestCase):
         cargo = self.script("cargo", CARGO.format(
             python=sys.executable, log=str(self.log), executables=[libtest] * executables))
         expected = self.root / "expected.json"
-        expected.write_text(raw or json.dumps({"re": {
-            "package": "server", "target": target or {"bin": "server"}, "features": [],
+        (self.root / package).mkdir(exist_ok=True)
+        expected.write_text(raw or json.dumps({suite: {
+            "package": package, "target": target or {"bin": "server"}, "features": [],
             "prefix": "p::", "timeout_secs": 3, "ids": list(ids)}}))
         out = io.BytesIO()
-        status = runner.run("re", expected=expected, root=self.root, cargo=[cargo], out=out,
+        status = runner.run(suite, expected=expected, root=self.root, cargo=[cargo], out=out,
                             **options)
         return status, out.getvalue().decode()
 
@@ -114,13 +113,27 @@ class SuiteRunnerTests(unittest.TestCase):
         self.assertEqual(self.runs(), [])
 
     def test_exactly_one_test_executable_of_the_single_target(self):
-        for arguments in ({"executables": 2}, {"executables": 0}, {"target": {"test": "other"}}):
+        for arguments in ({"executables": 2}, {"executables": 0}):
             with self.subTest(arguments):
                 status, out = self.run_suite(**arguments)
                 self.assertEqual(status, 1, out)
                 self.assertIn("test-binary", out)
         self.assertIn("-p server --bin server", self.log.read_text())
         self.assertEqual(self.runs(), [])
+
+    def test_the_real_kratos_suite_is_the_server_binary_only(self):
+        # The fake cargo answers one executable for any target, so only the pin can fail these.
+        suite = "registration-enforcement"
+        for arguments in ({"target": {"test": "other"}}, {"target": {"bin": "other"}},
+                          {"target": {"test": "server"}}, {"package": "kernel"}):
+            with self.subTest(arguments):
+                status, out = self.run_suite(suite=suite, **arguments)
+                self.assertEqual(status, 1, out)
+                self.assertIn("test-binary", out)
+        self.assertEqual(self.runs(), [])
+        status, out = self.run_suite(suite=suite)
+        self.assertEqual(status, 0, out)
+        self.assertIn("passed=2", out)
 
     def test_a_run_that_did_not_pass_exactly_one_test_fails(self):
         cases = {

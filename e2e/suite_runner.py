@@ -27,6 +27,8 @@ ROOT = Path(__file__).resolve().parents[1]
 EXPECTED = ROOT / "e2e/expected-tests.json"
 PASSED = re.compile(rb"^test result: ok\. 1 passed; 0 failed; 0 ignored;")
 SUMMARY = re.compile(rb"^test result:")
+# The real-Kratos tests are unit tests of the server binary (`server` has no lib target).
+PINNED_TARGETS = {"registration-enforcement": ("server", {"bin": "server"})}
 
 
 class SuiteError(Exception):
@@ -59,6 +61,9 @@ def load_suite(path, name):
     if name not in suites:
         raise SuiteError("test-missing", f"unknown suite {name}")
     suite = suites[name]
+    pinned = PINNED_TARGETS.get(name)
+    if pinned and (suite["package"], suite["target"]) != pinned:
+        raise SuiteError("test-binary", f"{name} must be package {pinned[0]}, target {pinned[1]}")
     reject_duplicates(suite["ids"] + suite.get("elsewhere", []), "expected list")
     if not suite["ids"]:
         raise SuiteError("test-missing", "the expected list is empty")
@@ -166,6 +171,8 @@ def run_one(executable, test, flags, cwd, timeout, out):
         kill_group(process)
         process.wait()
         reader.join(5)
+        if not reader.is_alive():
+            process.stdout.close()
         return "timeout"
     except BaseException:
         kill_group(process)

@@ -152,6 +152,25 @@ pub struct Expect {
     pub enforcement_lost: bool,
 }
 
+/// What `fresh` saw: the deadline of the next registration permit, hook call or restart, and the
+/// control state that call has to leave behind.
+#[derive(Clone, Copy)]
+pub struct Window {
+    deadline: Instant,
+    pub expect: Expect,
+}
+
+impl Window {
+    /// The same deadline for a call whose own outcome changes the control state.
+    pub fn then(self, expect: Expect) -> Self {
+        Self { expect, ..self }
+    }
+}
+
+pub fn within(window: Window) {
+    assert!(Instant::now() < window.deadline, "harness-evidence-window");
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
     Accept,
@@ -919,14 +938,17 @@ impl Harness {
         assert_eq!(self.control_state().await, expect, "harness-gate-drift");
     }
 
-    /// Probes, checks the expectation and returns the deadline of the evidence.
-    pub async fn fresh(&self, expect: Expect) -> Instant {
+    /// Probes, checks the expectation and returns the window of the evidence.
+    pub async fn fresh(&self, expect: Expect) -> Window {
         self.probe().await;
         self.intact(expect).await;
         let left = self.current_evidence().await.unwrap()
             - time::OffsetDateTime::now_utc()
             - EVIDENCE_MARGIN;
-        Instant::now() + Duration::try_from(left).unwrap()
+        Window {
+            deadline: Instant::now() + Duration::try_from(left).unwrap(),
+            expect,
+        }
     }
 
     pub async fn lost_notifications(&self) -> i64 {
@@ -1115,10 +1137,12 @@ impl Harness {
     }
 
     /// The registration is persisted and the guard saw it exactly once.
-    pub async fn accepted(&self, sent: &Sent, transient: Value) -> Value {
+    pub async fn accepted(&self, sent: &Sent, transient: Value, window: Window) -> Value {
         let before = self.hook_count("code", RegistrationVerdict::Accept);
         let total = self.hook_total();
+        within(window);
         let (status, body) = self.finish(sent, transient).await;
+        self.intact(window.expect).await;
         assert_eq!(status, Http::OK, "{}: {body}", sent.email);
         assert_eq!(self.identity_count(&sent.email).await, 1);
         assert_eq!(
@@ -1130,17 +1154,27 @@ impl Harness {
         body
     }
 
-    /// The guard denies and nothing is persisted.
-    pub async fn rejected(&self, sent: &Sent, transient: Value) {
-        let before = self.hook_count("code", RegistrationVerdict::Reject)
-            + self.hook_count("code", RegistrationVerdict::TemporarilyUnavailable);
+    /// The guard answers `verdict` and nothing is persisted.
+    pub async fn rejected(
+        &self,
+        sent: &Sent,
+        transient: Value,
+        window: Window,
+        verdict: RegistrationVerdict,
+    ) {
+        let before = self.hook_count("code", verdict);
         let total = self.hook_total();
+        within(window);
         let (status, body) = self.finish(sent, transient).await;
+        self.intact(window.expect).await;
         assert!(!status.is_success(), "{}: {body}", sent.email);
         self.deny(&sent.email).await;
-        let after = self.hook_count("code", RegistrationVerdict::Reject)
-            + self.hook_count("code", RegistrationVerdict::TemporarilyUnavailable);
-        assert_eq!(after, before + 1, "{}: {body}", sent.email);
+        assert_eq!(
+            self.hook_count("code", verdict),
+            before + 1,
+            "{} {verdict:?}: {body}",
+            sent.email
+        );
         assert_eq!(self.hook_total(), total + 1);
         println!("registration {}: denied HTTP={status}", sent.email);
     }

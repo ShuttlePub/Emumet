@@ -16,6 +16,7 @@ HOOK_BODIES = {
     "passkey": "file:///etc/config/kratos/registration-hook-passkey.jsonnet",
 }
 COURIER_BODY = "file:///etc/config/kratos/courier.jsonnet"
+COURIER_URL_PLACEHOLDER = "http://127.0.0.1:8082/courier/messages"
 PLACEHOLDER = "__EMUMET_REGISTRATION_GUARD_BEARER__"
 COURIER_PLACEHOLDER = "__EMUMET_AUTH_MAIL_COURIER_BEARER__"
 REGISTRATION_METHODS = {"code", "passkey"}
@@ -81,7 +82,7 @@ def validate_contract(config):
     courier = config["courier"]
     request = courier["http"]["request_config"]
     retries = courier.get("message_retries")
-    if (courier.get("delivery_strategy") != "http" or not isinstance(request["url"], str)
+    if (courier.get("delivery_strategy") != "http" or request["url"] != COURIER_URL_PLACEHOLDER
             or request["method"] != "POST" or request["body"] != COURIER_BODY
             or request["auth"] != api_key(COURIER_PLACEHOLDER)
             or type(retries) is not int):
@@ -139,7 +140,7 @@ def main():
     parser.add_argument("--courier-secret-file", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--hook-url", default="http://127.0.0.1:8081/registration/pre-persist")
-    parser.add_argument("--courier-url", default="http://127.0.0.1:8082/courier/messages")
+    parser.add_argument("--courier-url", default=COURIER_URL_PLACEHOLDER)
     args = parser.parse_args()
     try:
         config = render(json.loads(TEMPLATE.read_text()),

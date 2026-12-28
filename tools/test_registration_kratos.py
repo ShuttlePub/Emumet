@@ -112,6 +112,9 @@ class RegistrationKratosConfigTests(unittest.TestCase):
         self.rejected(courier + ["message_retries"], "5")
         self.rejected(courier + ["message_retries"], True)
         self.rejected(request + ["url"], delete=True)
+        for url in ["", "   ", "http://127.0.0.1:8083/courier/messages",
+                    "https://mail.internal/courier/messages"]:
+            self.rejected(request + ["url"], url)
         self.rejected(request + ["method"], "PUT")
         self.rejected(request + ["body"], "file:///etc/config/kratos/other.jsonnet")
         self.rejected(request + ["auth", "config", "value"], "Bearer fixed")

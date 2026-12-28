@@ -77,3 +77,5 @@ else
   python3 e2e/stack_check.py --sentinel -- \
     python3 e2e/suite_runner.py post-relay "${filter[@]}" -- --show-output 2>&1 | tee "$result"
 fi
+# Asked before the stack is torn down: no canary reached this stack's Kratos.
+python3 e2e/stack_check.py --identities
