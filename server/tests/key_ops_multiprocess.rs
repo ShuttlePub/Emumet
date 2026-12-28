@@ -47,7 +47,6 @@ fn client() -> reqwest::Client {
 struct Process {
     child: Child,
     base: String,
-    log: std::path::PathBuf,
     _dir: tempfile::TempDir,
 }
 
@@ -106,7 +105,6 @@ impl Process {
         let mut server = Self {
             child,
             base: format!("http://{address}"),
-            log,
             _dir: dir,
         };
         let http = client();
@@ -137,10 +135,6 @@ impl Process {
         write_secret(&self._dir.path().join("master-key-password.next"), next);
     }
 
-    fn logs(&self) -> String {
-        std::fs::read_to_string(&self.log).unwrap_or_default()
-    }
-
     async fn call(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> Value {
         let mut request = client()
             .request(method, format!("{}{path}", self.base))
@@ -151,9 +145,8 @@ impl Process {
         let response = request.send().await.unwrap();
         assert!(
             response.status().is_success(),
-            "{path}: {} {}",
-            response.status(),
-            self.logs()
+            "HTTP request failed with status {}",
+            response.status()
         );
         response.json().await.unwrap()
     }
