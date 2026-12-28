@@ -1,5 +1,7 @@
 use crate::handler::AppModule;
-use application::service::registration_enforcement_probe::RegistrationEnforcementMonitorUseCase;
+use application::service::registration_enforcement_probe::{
+    RegistrationEnforcementMonitorUseCase, ENFORCEMENT_PROBE_CYCLE_LIMIT,
+};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
 
@@ -35,7 +37,7 @@ async fn probe(module: Arc<AppModule>, period: Duration, mut shutdown: watch::Re
         tokio::select! {
             _ = ticker.tick() => {
                 tokio::select! {
-                    result = tokio::time::timeout(Duration::from_secs(20),
+                    result = tokio::time::timeout(ENFORCEMENT_PROBE_CYCLE_LIMIT,
                         module.run_registration_enforcement_probe(interval)) => {
                         if !matches!(result, Ok(Ok(_))) {
                             let _ = module.invalidate_registration_enforcement().await;

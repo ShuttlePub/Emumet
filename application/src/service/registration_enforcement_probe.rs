@@ -1,3 +1,4 @@
+use super::auth_mail::AuthMailUseCase;
 use super::registration_gate::{RecordRegistrationEnforcementUseCase, RegistrationGateView};
 use error_stack::Report;
 use kernel::interfaces::database::{DatabaseConnection, TransactionManager};
@@ -10,7 +11,14 @@ use kernel::interfaces::repository::{
 use kernel::KernelError;
 use rand::RngCore;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use time::OffsetDateTime;
+use tokio::time::Instant;
+
+/// One cycle, with all its paths, must end within this. The worker abandons it afterwards.
+pub const ENFORCEMENT_PROBE_CYCLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+const CODE_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+const CODE_POLL: std::time::Duration = std::time::Duration::from_millis(200);
 
 fn probe_id() -> EnforcementProbeId {
     let mut bytes = [0_u8; 16];
@@ -23,6 +31,7 @@ pub trait RegistrationEnforcementMonitorUseCase:
     RecordRegistrationEnforcementUseCase
     + DependOnRegistrationEnforcementProbeRepository
     + DependOnRegistrationEnforcementProbeClient
+    + AuthMailUseCase
 {
     /// Check persisted business evidence under the gate lock. A provider update cannot heal it.
     fn refresh_registration_enforcement(
@@ -146,6 +155,7 @@ pub trait RegistrationEnforcementMonitorUseCase:
                 .transaction(move |executor| {
                     Box::pin(async move {
                         let began = OffsetDateTime::now_utc();
+                        let deadline = Instant::now() + ENFORCEMENT_PROBE_CYCLE_LIMIT;
                         if !deps
                             .registration_enforcement_probe_repository()
                             .begin_cycle(executor, began, interval)
@@ -171,55 +181,15 @@ pub trait RegistrationEnforcementMonitorUseCase:
                                 verified = false;
                             }
                         }
-                        for target in targets {
-                            for mode in [EnforcementProbeMode::Api, EnforcementProbeMode::Browser] {
-                                let flow = match client.initialize(&target, mode).await {
-                                    Ok(flow) => flow,
-                                    Err(_) => {
-                                        deps.invalidate_registration_enforcement().await?;
-                                        verified = false;
-                                        continue;
-                                    }
-                                };
-                                let canary = EnforcementCanary {
-                                    id: probe_id(),
-                                    target_key: target.clone(),
-                                    flow_id: flow.flow_id.clone(),
-                                    created_at: OffsetDateTime::now_utc(),
-                                };
-                                let mut connection =
-                                    deps.database_connection().connection().await?;
-                                deps.registration_enforcement_probe_repository()
-                                    .prepare(&mut connection, &canary)
-                                    .await?;
-                                drop(connection);
-                                let denied =
-                                    client.submit(&flow, &canary.id).await.unwrap_or(false);
-                                if !denied {
-                                    deps.invalidate_registration_enforcement().await?;
-                                }
-                                let mut connection =
-                                    deps.database_connection().connection().await?;
-                                let received = deps
-                                    .registration_enforcement_probe_repository()
-                                    .was_received(&mut connection, &canary.id)
-                                    .await?;
-                                drop(connection);
-                                if !received {
-                                    deps.invalidate_registration_enforcement().await?;
-                                }
-                                let clear = cleanup(&deps, &canary).await?;
-                                let confirmed = denied && received && clear;
-                                verified &= confirmed;
-                                if confirmed {
-                                    let mut connection =
-                                        deps.database_connection().connection().await?;
-                                    deps.registration_enforcement_probe_repository()
-                                        .settle(&mut connection, &canary.id)
-                                        .await?;
-                                }
-                            }
-                        }
+                        // The paths run concurrently inside this future: dropping the cycle
+                        // stops all of them. None holds a connection while it waits.
+                        let failed = AtomicBool::new(!verified);
+                        let paths = targets.iter().flat_map(|target| {
+                            [EnforcementProbeMode::Api, EnforcementProbeMode::Browser]
+                                .map(|mode| probe_path(&deps, target, mode, deadline, &failed))
+                        });
+                        let results = futures::future::join_all(paths).await;
+                        let verified = !targets.is_empty() && !failed.load(Ordering::SeqCst);
                         let mut connection = deps.database_connection().connection().await?;
                         deps.registration_enforcement_probe_repository()
                             .save_evidence(
@@ -234,11 +204,120 @@ pub trait RegistrationEnforcementMonitorUseCase:
                             .await?;
                         drop(connection);
                         deps.refresh_registration_enforcement().await?;
+                        results
+                            .into_iter()
+                            .collect::<error_stack::Result<(), _>>()?;
                         Ok(true)
                     })
                 })
                 .await
         }
+    }
+}
+
+/// One (target, mode): a canary registration with the mailed code must be denied by the guard. The
+/// first problem of any path persists the stop before anything else of that path happens.
+async fn probe_path<T: RegistrationEnforcementMonitorUseCase>(
+    deps: &T,
+    target: &str,
+    mode: EnforcementProbeMode,
+    deadline: Instant,
+    failed: &AtomicBool,
+) -> error_stack::Result<(), KernelError> {
+    let result = probe_canary(deps, target, mode, deadline, failed).await;
+    if result.is_err() {
+        stop(deps, failed).await?;
+    }
+    result
+}
+
+async fn stop<T: RegistrationEnforcementMonitorUseCase>(
+    deps: &T,
+    failed: &AtomicBool,
+) -> error_stack::Result<(), KernelError> {
+    failed.store(true, Ordering::SeqCst);
+    deps.invalidate_registration_enforcement().await
+}
+
+async fn probe_canary<T: RegistrationEnforcementMonitorUseCase>(
+    deps: &T,
+    target: &str,
+    mode: EnforcementProbeMode,
+    deadline: Instant,
+    failed: &AtomicBool,
+) -> error_stack::Result<(), KernelError> {
+    let client = deps.registration_enforcement_probe_client();
+    let Ok(flow) = client.initialize(target, mode).await else {
+        return stop(deps, failed).await;
+    };
+    let canary = EnforcementCanary {
+        id: probe_id(),
+        target_key: target.to_string(),
+        flow_id: flow.flow_id.clone(),
+        created_at: OffsetDateTime::now_utc(),
+    };
+    let mut connection = deps.database_connection().connection().await?;
+    deps.registration_enforcement_probe_repository()
+        .prepare(&mut connection, &canary)
+        .await?;
+    drop(connection);
+
+    let code = if client
+        .request_code(&flow, &canary.id)
+        .await
+        .unwrap_or(false)
+    {
+        captured_code(deps, &canary.id, deadline).await?
+    } else {
+        None
+    };
+    let denied = match code {
+        Some(code) => client
+            .submit_code(&flow, &canary.id, &code)
+            .await
+            .unwrap_or(false),
+        None => false,
+    };
+    if !denied {
+        stop(deps, failed).await?;
+    }
+    let mut connection = deps.database_connection().connection().await?;
+    let received = deps
+        .registration_enforcement_probe_repository()
+        .was_received(&mut connection, &canary.id)
+        .await?;
+    drop(connection);
+    if !received {
+        stop(deps, failed).await?;
+    }
+    let clear = cleanup(deps, &canary).await?;
+    if denied && received && clear {
+        let mut connection = deps.database_connection().connection().await?;
+        deps.registration_enforcement_probe_repository()
+            .settle(&mut connection, &canary.id)
+            .await?;
+    } else {
+        failed.store(true, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+/// The code Kratos mailed to the canary, taken once from the auth mail courier's capture. The code
+/// stays in memory only.
+async fn captured_code<T: RegistrationEnforcementMonitorUseCase>(
+    deps: &T,
+    id: &EnforcementProbeId,
+    deadline: Instant,
+) -> error_stack::Result<Option<String>, KernelError> {
+    let until = deadline.min(Instant::now() + CODE_WAIT_LIMIT);
+    loop {
+        if let Some(code) = deps.take_auth_mail_captured_code(id).await? {
+            return Ok(Some(code));
+        }
+        if Instant::now() >= until {
+            return Ok(None);
+        }
+        tokio::time::sleep(CODE_POLL).await;
     }
 }
 
@@ -273,5 +352,6 @@ impl<T> RegistrationEnforcementMonitorUseCase for T where
     T: RecordRegistrationEnforcementUseCase
         + DependOnRegistrationEnforcementProbeRepository
         + DependOnRegistrationEnforcementProbeClient
+        + AuthMailUseCase
 {
 }
