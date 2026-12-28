@@ -147,6 +147,9 @@ impl Emumet {
             .env("POST_RELAY_INBOX_ENABLED", config.inbox.to_string())
             .env("JWKS_TIMEOUT_MS", config.jwks_timeout_ms.to_string())
             .env("SERVER_SHUTDOWN_TIMEOUT_SECS", "5")
+            // Registration is not tested here: no enforcement canary target, so that no canary is
+            // sent to whatever answers at the default Kratos address.
+            .env("REGISTRATION_ENFORCEMENT_PROBE_TARGETS", "[]")
             .env("CORS_ALLOWED_ORIGINS", "*")
             .env("RUST_LOG", "info")
             .stdin(Stdio::null())

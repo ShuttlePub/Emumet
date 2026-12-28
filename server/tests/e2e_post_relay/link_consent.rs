@@ -88,17 +88,7 @@ async fn hydra_ready() {
 struct RestartHydra;
 impl Drop for RestartHydra {
     fn drop(&mut self) {
-        let _ = std::process::Command::new("docker")
-            .args([
-                "compose",
-                "-p",
-                COMPOSE_PROJECT,
-                "-f",
-                &compose_file(),
-                "start",
-                "hydra",
-            ])
-            .output();
+        let _ = compose_command(&["start", "hydra"]).output();
     }
 }
 

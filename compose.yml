@@ -54,6 +54,13 @@ services:
       timeout: 5s
       retries: 5
 
+  # Receives the login/registration codes of the development stack: http://localhost:8025
+  mailpit:
+    image: docker.io/axllent/mailpit@sha256:1f1a10999bb1ff72519f4d2693b1e08d878dd90f3beeb6abb5ecf1889f960721
+    container_name: emumet-mailpit
+    ports:
+      - "127.0.0.1:8025:8025"
+
   kratos-migrate:
     image: docker.io/oryd/kratos:v1.3.1
     container_name: emumet-kratos-migrate
@@ -75,6 +82,9 @@ services:
     container_name: emumet-kratos
     environment:
       DSN: postgres://postgres:develop@postgres:5432/kratos?sslmode=disable
+      # Development only: the config's courier calls Emumet, here the codes go to mailpit.
+      COURIER_DELIVERY_STRATEGY: smtp
+      COURIER_SMTP_CONNECTION_URI: smtp://mailpit:1025/?disable_starttls=true
     volumes:
       - type: bind
         source: ./ory/kratos
@@ -90,11 +100,13 @@ services:
           selinux: z
     command: serve -c /etc/config/kratos/kratos.yml --dev --watch-courier
     ports:
-      - "4433:4433"
+      - "127.0.0.1:4433:4433"
       - "127.0.0.1:4434:4434"
     depends_on:
       kratos-migrate:
         condition: service_completed_successfully
+      mailpit:
+        condition: service_started
     healthcheck:
       test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:4433/health/alive || exit 1"]
       interval: 10s

@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
 # T1 post-relay E2E: real PostgreSQL + real Kratos/Hydra/Keto (upstream images, compose project
-# emumet-post-relay-e2e), the Emumet server built from THIS source tree, and the release Dockerfile
-# built locally for the operator checks. Nothing is published: no registry push, no tag, no release.
+# emumet-post-relay-e2e unless T1_COMPOSE_PROJECT names another), mailpit, the Emumet server built
+# from THIS source tree, and the release Dockerfile built locally for the operator checks. Nothing is
+# published: no registry push, no tag, no release.
 #
 #   bash e2e/post-relay/run.sh                 # whole suite (about 15 minutes after the image build)
 #   T1_KEEP_STACK=1 bash e2e/post-relay/run.sh # leave the stack up for debugging
 #   T1_RELEASE_IMAGE=my:image ...              # reuse an already built local image
-#   T1_FILTER=case01 ...                       # run a subset (the image is still required for case29)
+#   T1_FILTER=case01 ...                       # run a subset (the image is still required for case29);
+#                                              # the summary then says scope=partial
+#
+# The whole suite runs through e2e/suite_runner.py (every test of e2e/expected-tests.json alone).
+# 127.0.0.1:4433/4434 are held while it runs (e2e/stack_check.py --sentinel).
 #
 # Private run (E1-V 6.6, the `key-relay-conformance` job): with T1_PRIVATE_DIR=<an existing 0700
 # directory> and T1_FILTER=<one test name>, that one test is run alone (`--exact`) and nothing it
@@ -17,8 +22,13 @@
 # before, except for the case that only the private run executes.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-compose=(docker compose -p emumet-post-relay-e2e -f e2e/post-relay/compose.yml)
-private_only_case=k2_13_5b_instance_key_conformance
+# The one source of the project name and of the compose files, for this script, the tests and
+# capacity-supplier.sh.
+export T1_COMPOSE_PROJECT="${T1_COMPOSE_PROJECT:-emumet-post-relay-e2e}"
+export COMPOSE_PROJECT="$T1_COMPOSE_PROJECT"
+export COMPOSE_FILE="$PWD/e2e/post-relay/compose.yml"
+export T1_COMPOSE_FILES="$COMPOSE_FILE:$PWD/e2e/post-relay/compose.emumet.yml"
+compose=(docker compose -p "$T1_COMPOSE_PROJECT" -f "$COMPOSE_FILE" -f "$PWD/e2e/post-relay/compose.emumet.yml")
 private="${T1_PRIVATE_DIR:-}"
 if [[ -n "$private" ]]; then
   [[ "$private" == /* && -d "$private" ]] || { echo "T1_PRIVATE_DIR must be an existing absolute directory" >&2; exit 2; }
@@ -43,7 +53,7 @@ cleanup() {
 trap cleanup EXIT
 
 # The containers run as non-root users and read these bind-mounted configs.
-chmod 644 e2e/post-relay/hydra.yml e2e/post-relay/kratos.yml
+chmod 644 e2e/post-relay/hydra.yml e2e/post-relay/kratos.yml ory/kratos/courier.jsonnet ory/kratos/identity.schema.json
 
 if [[ -z "${T1_RELEASE_IMAGE:-}" ]]; then
   T1_RELEASE_IMAGE=emumet-t1-release:local
@@ -51,14 +61,19 @@ if [[ -z "${T1_RELEASE_IMAGE:-}" ]]; then
 fi
 export T1_RELEASE_IMAGE
 
+python3 e2e/stack_check.py --static --project "$T1_COMPOSE_PROJECT"
 "${compose[@]}" up -d
+python3 e2e/stack_check.py --running --project "$T1_COMPOSE_PROJECT"
 export DATABASE_URL=postgres://postgres:develop@127.0.0.1:15450/postgres
 
 if [[ -n "$private" ]]; then
   TMPDIR="$private/tmp" cargo test -p server --features test-mode --test e2e_post_relay -- --ignored --test-threads=1 --exact "$T1_FILTER" >"$result" 2>&1
+  grep -Eq 'test result: ok\. [0-9]+ passed; 0 failed; 0 ignored;' "$result"
 else
+  filter=()
+  [[ -z "${T1_FILTER:-}" ]] || filter=(--match "$T1_FILTER")
   # Keep successful tests' captured supplier diagnostics as well as failures: otherwise a retried
   # capacity sample can hide its refusal reason from the CI artifact.
-  cargo test -p server --features test-mode --test e2e_post_relay -- --ignored --test-threads=1 --show-output --skip "$private_only_case" ${T1_FILTER:-} 2>&1 | tee "$result"
+  python3 e2e/stack_check.py --sentinel -- \
+    python3 e2e/suite_runner.py post-relay "${filter[@]}" -- --show-output 2>&1 | tee "$result"
 fi
-grep -Eq 'test result: ok\. [0-9]+ passed; 0 failed; 0 ignored;' "$result"

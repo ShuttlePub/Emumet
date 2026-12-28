@@ -42,6 +42,40 @@ pub fn code_in(text: &str) -> Result<String, CodeError> {
     }
 }
 
+/// Whether `text` shows the six-digit `code` by itself, for leak scans. An occurrence inside a
+/// longer word or number, or as the fraction of a clock time (`HH:MM:SS.ffffff`), is a chance match.
+pub fn shows_code(text: &str, code: &str) -> bool {
+    // A colour sequence ends in a letter and would join the code to it.
+    let mut plain = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            chars.by_ref().find(char::is_ascii_alphabetic);
+        } else {
+            plain.push(c);
+        }
+    }
+    plain.match_indices(code).any(|(at, found)| {
+        let before = &plain.as_bytes()[..at];
+        let after = &plain.as_bytes()[at + found.len()..];
+        let joined = before.last().is_some_and(u8::is_ascii_alphanumeric)
+            || after.first().is_some_and(u8::is_ascii_alphanumeric);
+        !joined && !ends_a_clock(before)
+    })
+}
+
+fn ends_a_clock(before: &[u8]) -> bool {
+    let shape = b"00:00:00.";
+    before.len() >= shape.len()
+        && before[before.len() - shape.len()..]
+            .iter()
+            .zip(shape)
+            .all(|(byte, want)| match want {
+                b'0' => byte.is_ascii_digit(),
+                _ => byte == want,
+            })
+}
+
 fn mail_code(mail: &Mail) -> Result<String, CodeError> {
     code_in(mail.text.as_deref().ok_or(CodeError::Ambiguous)?)
 }
@@ -408,6 +442,27 @@ mod tests {
         );
         for text in ["1234567", "12345", "111111 222222", ""] {
             assert_eq!(code_in(text), Err(CodeError::Ambiguous), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_leak_scan_counts_a_code_only_by_itself() {
+        for shown in [
+            "code=123456",
+            "\u{1b}[3mcode\u{1b}[0m\u{1b}[2m=\u{1b}[0m123456 done",
+            "\"123456\"",
+            "(t,123456)",
+        ] {
+            assert!(shows_code(shown, "123456"), "{shown:?}");
+        }
+        for chance in [
+            "2026-12-28T06:21:07.123456Z",
+            "2026-12-28 06:21:07.123456+00",
+            "id=1234567",
+            "a123456",
+            "123456ms",
+        ] {
+            assert!(!shows_code(chance, "123456"), "{chance:?}");
         }
     }
 

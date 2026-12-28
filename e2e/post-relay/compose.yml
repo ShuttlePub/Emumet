@@ -5,7 +5,10 @@
 # Dedicated project name, dedicated loopback ports (so it can run next to the dev stack):
 #   PostgreSQL 15450, Kratos 14433/14434, Hydra 14444/14445, Keto 14466/14467.
 # PostgreSQL data lives on a named volume of the host disk: the physical-capacity supplier
-# measures that volume (not the Emumet container). No Ory config in ory/ is modified.
+# measures that volume (not the Emumet container). The other VOLUMEs of the images are covered by
+# tmpfs, so that no anonymous volume is left behind.
+# Kratos mails through the HTTP courier of the product config; Emumet's own run adds
+# compose.emumet.yml (SMTP to mailpit), the frontends stack overrides this file in its own way.
 name: emumet-post-relay-e2e
 services:
   postgres:
@@ -30,6 +33,7 @@ services:
       DSN: postgres://postgres:develop@postgres:5432/kratos?sslmode=disable
     command: migrate sql -e --yes
     depends_on: {postgres: {condition: service_healthy}}
+    tmpfs: ["/home/ory:rw,size=8m,mode=0777", "/var/lib/sqlite:rw,size=8m,mode=0777"]
   kratos:
     image: docker.io/oryd/kratos:v1.3.1
     environment:
@@ -37,7 +41,9 @@ services:
     volumes:
       - ./kratos.yml:/etc/e2e/kratos.yml:ro
       - ../../ory/kratos/identity.schema.json:/etc/e2e/identity.schema.json:ro
-    command: serve -c /etc/e2e/kratos.yml --dev
+      - ../../ory/kratos/courier.jsonnet:/etc/e2e/courier.jsonnet:ro
+    command: serve -c /etc/e2e/kratos.yml --dev --watch-courier
+    tmpfs: ["/home/ory:rw,size=8m,mode=0777", "/var/lib/sqlite:rw,size=8m,mode=0777"]
     ports: ["127.0.0.1:14433:14433", "127.0.0.1:14434:14434"]
     depends_on: {kratos-migrate: {condition: service_completed_successfully}}
   hydra-migrate:
