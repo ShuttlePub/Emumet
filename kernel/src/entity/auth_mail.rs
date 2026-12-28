@@ -27,6 +27,11 @@ pub const AUTH_MAIL_REQUEST_DEADLINE: std::time::Duration = std::time::Duration:
 /// 掃除の 1 transaction あたりの上限件数。
 pub const AUTH_MAIL_CLEANUP_BATCH: i64 = 1_000;
 
+/// 登録の送信を 1 つの送信元が窓の中で通せる件数。
+pub const REGISTRATION_SOURCE_LIMIT: i64 = 20;
+/// 送信元の件数を数える窓。
+pub const REGISTRATION_SOURCE_WINDOW: Duration = Duration::hours(1);
+
 /// 認証メールの用途。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AuthMailPurpose {

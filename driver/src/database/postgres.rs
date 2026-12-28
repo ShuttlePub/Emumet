@@ -55,6 +55,7 @@ mod projection;
 mod registration_enforcement_probe;
 mod registration_gate;
 mod registration_protection;
+mod registration_source;
 mod remote_account;
 mod signing_key;
 #[cfg(test)]

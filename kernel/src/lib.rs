@@ -465,6 +465,13 @@ macro_rules! impl_database_delegation {
             }
         }
 
+        impl $crate::interfaces::repository::DependOnRegistrationSourceRepository for $impl_type {
+            type RegistrationSourceRepository = <$db_type as $crate::interfaces::repository::DependOnRegistrationSourceRepository>::RegistrationSourceRepository;
+            fn registration_source_repository(&self) -> &Self::RegistrationSourceRepository {
+                $crate::interfaces::repository::DependOnRegistrationSourceRepository::registration_source_repository(&self.$field)
+            }
+        }
+
         impl $crate::interfaces::repository::DependOnRegistrationEnforcementProbeRepository for $impl_type {
             type RegistrationEnforcementProbeRepository = <$db_type as $crate::interfaces::repository::DependOnRegistrationEnforcementProbeRepository>::RegistrationEnforcementProbeRepository;
             fn registration_enforcement_probe_repository(&self) -> &Self::RegistrationEnforcementProbeRepository {
