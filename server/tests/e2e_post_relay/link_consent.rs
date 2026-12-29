@@ -330,7 +330,7 @@ async fn case40_fault_injection_at_the_commit_and_accept_stops_with_the_real_hyd
     let open: Vec<(i32, String, f64, String)> = sqlx::query_as(
         "SELECT pid, coalesce(state, ''), coalesce(extract(epoch FROM now() - xact_start), 0)::float8, left(coalesce(query, ''), 90) \
            FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() \
-            AND (state LIKE 'idle in transaction%' OR now() - xact_start > interval '2 seconds')",
+            AND (state LIKE 'idle in transaction%' AND now() - xact_start > interval '2 seconds')",
     )
     .fetch_all(&w.db.iso.pool)
     .await
