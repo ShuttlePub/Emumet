@@ -221,6 +221,7 @@ fn a_removed_totp_is_not_configured_although_the_history_keeps_it() {
     assert!(!result.second_step_configured);
     assert!(result.second_step_methods.is_empty());
     assert!(result.login_satisfied);
+    assert_eq!(result.verified_until, None, "the login does not verify");
 }
 
 #[test]

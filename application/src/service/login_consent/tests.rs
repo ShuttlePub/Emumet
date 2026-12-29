@@ -168,6 +168,8 @@ impl OAuth2FlowGateway for FakeGateway {
 struct FakeVerifier {
     result: Arc<Mutex<Result<Option<VerifiedSession>, UpstreamError>>>,
     cookies: Arc<Mutex<Vec<String>>>,
+    /// The session's methods, each with the seconds it was completed before now.
+    history: Arc<Mutex<Vec<(AuthenticationMethod, i64)>>>,
 }
 
 impl FakeVerifier {
@@ -175,6 +177,7 @@ impl FakeVerifier {
         Self {
             result: Arc::new(Mutex::new(result)),
             cookies: Arc::default(),
+            history: Arc::new(Mutex::new(vec![(AuthenticationMethod::Code, 0)])),
         }
     }
 }
@@ -192,7 +195,7 @@ impl IdentitySessionVerifier for FakeVerifier {
     }
 }
 
-/// The same session with the history of a fresh login by mailed code.
+/// The same session with `history`, by default a fresh login by mailed code.
 impl AssuranceSessionReader for FakeVerifier {
     async fn read_session(
         &self,
@@ -208,10 +211,16 @@ impl AssuranceSessionReader for FakeVerifier {
                 email: session.email,
                 active: true,
                 authenticated_at: Some(now),
-                authentication_methods: vec![AuthenticationRecord {
-                    method: AuthenticationMethod::Code,
-                    completed_at: Some(now),
-                }],
+                authentication_methods: self
+                    .history
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|&(method, seconds_ago)| AuthenticationRecord {
+                        method,
+                        completed_at: Some(now - time::Duration::seconds(seconds_ago)),
+                    })
+                    .collect(),
             }))
     }
 }
@@ -317,6 +326,13 @@ fn login_required() -> Rejection {
     Rejection {
         error: "login_required".to_string(),
         error_description: Some("No valid Kratos session found.".to_string()),
+    }
+}
+
+fn second_step_required() -> Rejection {
+    Rejection {
+        error: "second_step_required".to_string(),
+        error_description: Some("A second step is required.".to_string()),
     }
 }
 
@@ -506,14 +522,39 @@ async fn login_with_a_pending_second_step_rejects_with_second_step_required() {
     assert_eq!(redirect, RedirectTarget::new(REJECTED));
     assert_eq!(
         calls(&module)[1],
-        Call::RejectLogin(
-            "login-1".to_string(),
-            Rejection {
-                error: "second_step_required".to_string(),
-                error_description: Some("A second step is required.".to_string()),
-            }
-        )
+        Call::RejectLogin("login-1".to_string(), second_step_required())
     );
+}
+
+#[tokio::test]
+async fn login_judges_the_history_of_a_second_step() {
+    use AuthenticationMethod::{Code, Totp};
+
+    for (history, rejection) in [
+        // EA-1 (g): no first step, so the session cannot be judged.
+        (vec![(Totp, 0)], login_required()),
+        // EA-1 (l): the second step came too long after its code.
+        (vec![(Code, 901), (Totp, 0)], second_step_required()),
+    ] {
+        let module = fixture();
+        *module.verifier.history.lock().unwrap() = history.clone();
+        *module.credentials.0.lock().unwrap() = Ok(IdentityCredentials {
+            has_totp: true,
+            ..Default::default()
+        });
+
+        let redirect = module
+            .login(&login_challenge(), "ory_kratos_session=tok")
+            .await
+            .unwrap();
+
+        assert_eq!(redirect, RedirectTarget::new(REJECTED), "{history:?}");
+        assert_eq!(
+            calls(&module)[1],
+            Call::RejectLogin("login-1".to_string(), rejection),
+            "{history:?}"
+        );
+    }
 }
 
 #[tokio::test]

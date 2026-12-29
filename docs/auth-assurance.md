@@ -46,7 +46,7 @@ counts as satisfied.
 | `login_satisfied` | `{passkey}` or `{code, second step}`; also `{code}` when no second step is configured. |
 | `strong_satisfied` | `{passkey}` or `{code, second step}`. |
 | `second_step_pending` | `r_n` is a code at most 900 s old, a second step is configured and usable. |
-| `verified_until` | `authenticated_at` + window, else null. Admins need `strong_satisfied`, others `login_satisfied`. |
+| `verified_until` | `authenticated_at` + window, else null. Admins, and others with a second step configured, need `strong_satisfied`; others without one need `{passkey}` or `{code}`. |
 | `reauth_methods` | `passkey` with a passkey; `code_second_step` with a usable second step; `code` for a non-admin without a second step. |
 | `recovery_codes_left` | Unused recovery codes; null without recovery codes. |
 | `admin_entry` (admins only, else null) | `enter`: `strong_satisfied` or a valid setup permit. `setup`: neither passkey nor second step nor permit. `reauth`: otherwise, with a `reauth_methods` entry. `unavailable`: otherwise. |

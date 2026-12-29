@@ -242,10 +242,12 @@ pub fn evaluate_assurance(input: AssuranceInput<'_>) -> Result<Assurance, Indete
         && input.now - latest.completed_at <= CHAIN_GAP;
     let second_step_unavailable = second_step_configured && second_step_methods.is_empty();
 
-    let verified = if input.is_admin {
+    // Not `login_satisfied`: without a second step only the first step alone verifies, so a history
+    // that still holds a removed second step does not.
+    let verified = if input.is_admin || second_step_configured {
         strong_satisfied
     } else {
-        login_satisfied
+        matches!(latest.chain, Chain::Code | Chain::Passkey)
     };
     let verified_until = verified.then(|| latest.authenticated_at + input.window.duration());
 
