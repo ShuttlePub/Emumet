@@ -116,15 +116,31 @@ mod tests {
             .mount(&hydra_mock)
             .await;
 
+        let now = time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
         Mock::given(method("GET"))
             .and(path("/sessions/whoami"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "id": "session-id",
                 "active": true,
+                "authenticated_at": now,
+                "authentication_methods": [
+                    { "method": "code", "aal": "aal1", "completed_at": now }
+                ],
                 "identity": {
                     "id": "identity-uuid",
                     "traits": {}
                 }
+            })))
+            .mount(&kratos_mock)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/admin/identities/identity-uuid"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "identity-uuid",
+                "credentials": { "code": {} }
             })))
             .mount(&kratos_mock)
             .await;

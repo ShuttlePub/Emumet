@@ -2,6 +2,7 @@ pub mod account;
 pub mod account_detail;
 pub mod activitypub;
 pub mod auth_account;
+pub mod auth_assurance;
 pub mod auth_mail;
 pub mod domain_control;
 pub mod domain_follow_guard;

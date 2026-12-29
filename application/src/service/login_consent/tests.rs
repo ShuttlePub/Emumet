@@ -1,6 +1,12 @@
 //! The login / consent use cases against fake ports: no database, no HTTP.
 
 use super::*;
+use kernel::interfaces::auth_assurance::{
+    AssuranceSession, AssuranceSessionReader, AuthenticationMethod, AuthenticationRecord,
+    DependOnAssuranceRecords, DependOnAssuranceSessionReader, DependOnIdentityCredentialReader,
+    DependOnReauthWindow, IdentityCredentialReader, IdentityCredentials, NoAssuranceRecords,
+    ReauthWindow,
+};
 use kernel::interfaces::login_consent::{
     AcceptConsent, AcceptLogin, ConsentChallenge, ConsentClient, ConsentRequest,
     DependOnIdentitySessionVerifier, DependOnOAuth2FlowGateway, IdentitySessionVerifier,
@@ -8,6 +14,7 @@ use kernel::interfaces::login_consent::{
     UpstreamError, UpstreamErrorKind, VerifiedSession,
 };
 use std::sync::{Arc, Mutex};
+use time::OffsetDateTime;
 
 const ACCEPTED: &str = "http://provider/accepted";
 const REJECTED: &str = "http://provider/rejected";
@@ -161,6 +168,8 @@ impl OAuth2FlowGateway for FakeGateway {
 struct FakeVerifier {
     result: Arc<Mutex<Result<Option<VerifiedSession>, UpstreamError>>>,
     cookies: Arc<Mutex<Vec<String>>>,
+    /// The session's methods, each with the seconds it was completed before now.
+    history: Arc<Mutex<Vec<(AuthenticationMethod, i64)>>>,
 }
 
 impl FakeVerifier {
@@ -168,6 +177,7 @@ impl FakeVerifier {
         Self {
             result: Arc::new(Mutex::new(result)),
             cookies: Arc::default(),
+            history: Arc::new(Mutex::new(vec![(AuthenticationMethod::Code, 0)])),
         }
     }
 }
@@ -185,10 +195,81 @@ impl IdentitySessionVerifier for FakeVerifier {
     }
 }
 
+/// The same session with `history`, by default a fresh login by mailed code.
+impl AssuranceSessionReader for FakeVerifier {
+    async fn read_session(
+        &self,
+        session_cookie: &str,
+    ) -> Result<Option<AssuranceSession>, UpstreamError> {
+        let now = OffsetDateTime::now_utc();
+        Ok(self
+            .verify_session(session_cookie)
+            .await?
+            .map(|session| AssuranceSession {
+                session_id: "session-1".to_string(),
+                identity_id: session.identity_id,
+                email: session.email,
+                active: true,
+                authenticated_at: Some(now),
+                authentication_methods: self
+                    .history
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|&(method, seconds_ago)| AuthenticationRecord {
+                        method,
+                        completed_at: Some(now - time::Duration::seconds(seconds_ago)),
+                    })
+                    .collect(),
+            }))
+    }
+}
+
+#[derive(Clone)]
+struct FakeCredentials(Arc<Mutex<Result<IdentityCredentials, UpstreamError>>>);
+
+impl IdentityCredentialReader for FakeCredentials {
+    async fn read_credentials(
+        &self,
+        _identity_id: &str,
+    ) -> Result<IdentityCredentials, UpstreamError> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
 #[derive(Clone)]
 struct Module {
     gateway: FakeGateway,
     verifier: FakeVerifier,
+    credentials: FakeCredentials,
+    records: NoAssuranceRecords,
+}
+
+impl DependOnAssuranceSessionReader for Module {
+    type AssuranceSessionReader = FakeVerifier;
+    fn assurance_session_reader(&self) -> &FakeVerifier {
+        &self.verifier
+    }
+}
+
+impl DependOnIdentityCredentialReader for Module {
+    type IdentityCredentialReader = FakeCredentials;
+    fn identity_credential_reader(&self) -> &FakeCredentials {
+        &self.credentials
+    }
+}
+
+impl DependOnAssuranceRecords for Module {
+    type AssuranceRecords = NoAssuranceRecords;
+    fn assurance_records(&self) -> &NoAssuranceRecords {
+        &self.records
+    }
+}
+
+impl DependOnReauthWindow for Module {
+    fn reauth_window(&self) -> ReauthWindow {
+        ReauthWindow::default()
+    }
 }
 
 impl DependOnOAuth2FlowGateway for Module {
@@ -216,6 +297,8 @@ fn module_with_session(result: Result<Option<VerifiedSession>, UpstreamError>) -
     Module {
         gateway: FakeGateway::new(),
         verifier: FakeVerifier::answering(result),
+        credentials: FakeCredentials(Arc::new(Mutex::new(Ok(IdentityCredentials::default())))),
+        records: NoAssuranceRecords,
     }
 }
 
@@ -243,6 +326,13 @@ fn login_required() -> Rejection {
     Rejection {
         error: "login_required".to_string(),
         error_description: Some("No valid Kratos session found.".to_string()),
+    }
+}
+
+fn second_step_required() -> Rejection {
+    Rejection {
+        error: "second_step_required".to_string(),
+        error_description: Some("A second step is required.".to_string()),
     }
 }
 
@@ -414,6 +504,74 @@ async fn login_rejects_when_the_identity_provider_fails_in_any_way() {
             "{kind:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn login_with_a_pending_second_step_rejects_with_second_step_required() {
+    let module = fixture();
+    *module.credentials.0.lock().unwrap() = Ok(IdentityCredentials {
+        has_totp: true,
+        ..Default::default()
+    });
+
+    let redirect = module
+        .login(&login_challenge(), "ory_kratos_session=tok")
+        .await
+        .unwrap();
+
+    assert_eq!(redirect, RedirectTarget::new(REJECTED));
+    assert_eq!(
+        calls(&module)[1],
+        Call::RejectLogin("login-1".to_string(), second_step_required())
+    );
+}
+
+#[tokio::test]
+async fn login_judges_the_history_of_a_second_step() {
+    use AuthenticationMethod::{Code, Totp};
+
+    for (history, rejection) in [
+        // EA-1 (g): no first step, so the session cannot be judged.
+        (vec![(Totp, 0)], login_required()),
+        // EA-1 (l): the second step came too long after its code.
+        (vec![(Code, 901), (Totp, 0)], second_step_required()),
+    ] {
+        let module = fixture();
+        *module.verifier.history.lock().unwrap() = history.clone();
+        *module.credentials.0.lock().unwrap() = Ok(IdentityCredentials {
+            has_totp: true,
+            ..Default::default()
+        });
+
+        let redirect = module
+            .login(&login_challenge(), "ory_kratos_session=tok")
+            .await
+            .unwrap();
+
+        assert_eq!(redirect, RedirectTarget::new(REJECTED), "{history:?}");
+        assert_eq!(
+            calls(&module)[1],
+            Call::RejectLogin("login-1".to_string(), rejection),
+            "{history:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn login_that_cannot_be_assessed_rejects_with_login_required() {
+    let module = fixture();
+    *module.credentials.0.lock().unwrap() = Err(upstream(UpstreamErrorKind::Status(500)));
+
+    let redirect = module
+        .login(&login_challenge(), "ory_kratos_session=tok")
+        .await
+        .unwrap();
+
+    assert_eq!(redirect, RedirectTarget::new(REJECTED));
+    assert_eq!(
+        calls(&module)[1],
+        Call::RejectLogin("login-1".to_string(), login_required())
+    );
 }
 
 #[tokio::test]
