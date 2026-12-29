@@ -74,6 +74,12 @@ async fn case30_no_body_secret_or_actor_identifier_in_logs_audit_cli_or_counters
         202
     );
     w.receiver.wait_attempts(2, Duration::from_secs(30)).await;
+    // expedite only matches a job whose result is recorded (authorized_at IS NULL).
+    eventually("backoff recorded", Duration::from_secs(10), || async {
+        db.i64("SELECT coalesce(max(total_attempts),0)::bigint FROM post_relay_jobs").await >= 1
+            && db.i64("SELECT count(*) FROM post_relay_jobs WHERE lease_until IS NULL AND authorized_at IS NULL").await == 1
+    })
+    .await;
     super::delivery::expedite(&w).await;
     w.receiver.wait_accepted(2, Duration::from_secs(30)).await;
     w.receipts_gone().await;
