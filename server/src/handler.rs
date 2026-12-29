@@ -778,6 +778,12 @@ impl AppModule {
         self.kratos_session_client = KratosSessionClient::new(kratos_public_url);
         self
     }
+
+    /// For a real Kratos, whose admin API has its own address.
+    pub(crate) fn with_kratos_admin_url(mut self, kratos_admin_url: String) -> Self {
+        self.kratos_admin_client = KratosAdminClient::new(kratos_admin_url);
+        self
+    }
 }
 
 #[cfg(test)]

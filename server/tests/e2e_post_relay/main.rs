@@ -14,6 +14,7 @@ mod key_conformance;
 mod leak;
 mod lifecycle;
 mod link_consent;
+mod login_assurance;
 #[path = "../support/mail_code.rs"]
 mod mail_code;
 mod operator;
