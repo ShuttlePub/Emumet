@@ -319,6 +319,11 @@ pub fn start_window(code_expires_at: OffsetDateTime, now: OffsetDateTime) -> Dur
     code_expires_at - AUTH_MAIL_START_MARGIN - now
 }
 
+/// permit を使える時間内か (作成から `AUTH_MAIL_CODE_TTL` ちょうど以後は使えない)。
+pub fn permit_is_live(created_at: OffsetDateTime, now: OffsetDateTime) -> bool {
+    now < created_at + AUTH_MAIL_CODE_TTL
+}
+
 /// captured のコードを返してよいか (期限ちょうど以後は返さない)。
 pub fn captured_is_available(now: OffsetDateTime, code_expires_at: OffsetDateTime) -> bool {
     now < code_expires_at
@@ -448,6 +453,16 @@ mod tests {
                 release: now + Duration::seconds(50)
             }
         );
+    }
+
+    #[test]
+    fn auth_mail_permit_lives_up_to_but_not_including_ten_minutes() {
+        let created = t(0);
+        assert!(permit_is_live(
+            created,
+            created + Duration::milliseconds(599_999)
+        ));
+        assert!(!permit_is_live(created, created + Duration::seconds(600)));
     }
 
     #[test]

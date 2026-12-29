@@ -4,6 +4,7 @@
 mod config;
 mod courier;
 mod permit;
+mod registration_notices;
 mod registration_sources;
 #[cfg(test)]
 mod registration_tests;
@@ -11,7 +12,7 @@ mod registration_tests;
 mod tests;
 pub(crate) mod worker;
 
-use application::service::auth_mail::registration::RegistrationMailUseCase;
+use application::service::auth_mail::registration::{NoticeOutcome, RegistrationMailUseCase};
 use application::service::auth_mail::{AuthMailUseCase, CourierMessage, PermitOutcome};
 use axum::{
     extract::Request,
@@ -55,6 +56,13 @@ pub(crate) trait RegistrationMailService: Clone + Send + Sync + 'static {
         source_hash: String,
         remaining: Duration,
     ) -> impl Future<Output = Result<bool, ()>> + Send;
+
+    fn notify(
+        &self,
+        permit_id: String,
+        recipient: NormalizedEmail,
+        remaining: Duration,
+    ) -> impl Future<Output = Result<NoticeOutcome, ()>> + Send;
 }
 
 #[derive(Clone)]
@@ -64,6 +72,18 @@ impl RegistrationMailService for AuthMailApi {
     async fn pass_source(&self, source_hash: String, remaining: Duration) -> Result<bool, ()> {
         self.0
             .pass_registration_source(&source_hash, remaining)
+            .await
+            .map_err(|_| ())
+    }
+
+    async fn notify(
+        &self,
+        permit_id: String,
+        recipient: NormalizedEmail,
+        remaining: Duration,
+    ) -> Result<NoticeOutcome, ()> {
+        self.0
+            .notify_registered(&permit_id, &recipient, remaining)
             .await
             .map_err(|_| ())
     }
@@ -136,6 +156,10 @@ pub(crate) fn registration_router<S: RegistrationMailService>(
         .route(
             "/auth-mail/registration-sources",
             post(registration_sources::handle::<S>),
+        )
+        .route(
+            "/auth-mail/registration-notices",
+            post(registration_notices::handle::<S>),
         )
         .with_state(RegistrationMailState {
             endpoint: Arc::new(endpoint),

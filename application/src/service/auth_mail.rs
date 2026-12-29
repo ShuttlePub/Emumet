@@ -22,10 +22,10 @@ use kernel::interfaces::database::{
     DatabaseConnection, DependOnDatabaseConnection, TransactionManager,
 };
 use kernel::interfaces::repository::{
-    record_provider_result, AuthMailClass, AuthMailFinish, AuthMailRepository, AuthMailTransport,
-    DependOnAuthMailRepository, DependOnAuthMailTransport, DependOnRegistrationSourceRepository,
-    EnforcementProbeId, NewAuthMailOutbox, NewAuthMailPermit, NotAttempted, OutboxInsert,
-    RegistrationGateRepository, RegistrationSourceRepository,
+    record_provider_result, AuthMailClass, AuthMailContent, AuthMailFinish, AuthMailRepository,
+    AuthMailTransport, DependOnAuthMailRepository, DependOnAuthMailTransport,
+    DependOnRegistrationSourceRepository, EnforcementProbeId, NewAuthMailOutbox, NewAuthMailPermit,
+    NotAttempted, OutboxInsert, RegistrationGateRepository, RegistrationSourceRepository,
 };
 use kernel::prelude::entity::{
     auth_mail_backoff, decide_lease, evaluate, evaluate_permit, format_retry_at, is_six_digit_code,
@@ -136,7 +136,7 @@ pub struct LeasedAuthMail {
     pub attempts: i16,
     lease_token: String,
     recipient: String,
-    code: String,
+    content: AuthMailContent,
     /// これを過ぎたら接続せずに終える (`exp − m` を `lease` の前に取った単調時計から求めた値)。
     start_before: std::time::Instant,
 }
@@ -452,7 +452,7 @@ async fn lease_in<T: AuthMailDeps>(
                 attempts: attempt,
                 lease_token: token,
                 recipient: candidate.recipient,
-                code: candidate.code,
+                content: candidate.content,
                 window: start_window(candidate.code_expires_at, now),
             })
         }
@@ -468,7 +468,7 @@ enum LeaseStep {
         attempts: i16,
         lease_token: String,
         recipient: String,
-        code: String,
+        content: AuthMailContent,
         window: time::Duration,
     },
 }
@@ -496,7 +496,7 @@ pub async fn lease_next_auth_mail<T: AuthMailDeps>(
             attempts,
             lease_token,
             recipient,
-            code,
+            content,
             window,
         } => {
             let window = std::time::Duration::try_from(window).unwrap_or_default();
@@ -506,7 +506,7 @@ pub async fn lease_next_auth_mail<T: AuthMailDeps>(
                 attempts,
                 lease_token,
                 recipient,
-                code,
+                content,
                 start_before: (t0 + window).into_std(),
             })
         }
@@ -521,7 +521,10 @@ pub async fn deliver_leased_auth_mail<T: AuthMailDeps>(
     let transport = deps.auth_mail_transport();
     let delivery = match transport.site_host() {
         Some(host) => {
-            let mail = template::render(leased.purpose, &leased.code, &host);
+            let mail = match &leased.content {
+                AuthMailContent::Code(code) => template::render(leased.purpose, code, &host),
+                AuthMailContent::RegistrationExists => template::render_registration_exists(&host),
+            };
             transport
                 .send_auth_mail(&leased.recipient, &mail, leased.start_before)
                 .await

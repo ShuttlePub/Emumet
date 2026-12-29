@@ -8,10 +8,14 @@ use driver::database::isolated_db::IsolatedDatabase;
 use driver::database::PostgresDatabase;
 use serde_json::{json, Value};
 use std::net::Ipv4Addr;
+use std::time::Duration;
+use wiremock::matchers::{method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const COURIER_SECRET: &str = "courier-secret-0123456789abcdefghijklmnop";
 const PERMIT_SECRET: &str = "permit-secret-0123456789abcdefghijklmnopqr";
 const SOURCES: &str = "/auth-mail/registration-sources";
+const NOTICES: &str = "/auth-mail/registration-notices";
 
 struct Stack {
     iso: IsolatedDatabase,
@@ -20,6 +24,10 @@ struct Stack {
 }
 
 async fn stack() -> Stack {
+    stack_with_kratos("http://localhost:65535".to_string()).await
+}
+
+async fn stack_with_kratos(kratos: String) -> Stack {
     kernel::ensure_generator_initialized();
     let iso = IsolatedDatabase::create().await;
     let database: PostgresDatabase = iso.database.clone();
@@ -27,7 +35,7 @@ async fn stack() -> Stack {
         AppModule::new_for_test_database(
             database,
             "http://localhost:65535".to_string(),
-            "http://localhost:65535".to_string(),
+            kratos,
             "http://localhost:65535".to_string(),
             "http://localhost:65535".to_string(),
         )
@@ -159,6 +167,76 @@ async fn auth_mail_registration_sources_take_only_the_permit_credentials() {
     assert_eq!(stack.rows("a").await, 0);
     let unknown = post(stack.addr, "/auth-mail/unknown", Some(PERMIT_SECRET), &body).await;
     assert_eq!(unknown.0, 404);
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn auth_mail_registration_notices_answer_by_registration_and_permit() {
+    let kratos = MockServer::start().await;
+    let stack = stack_with_kratos(kratos.uri()).await;
+    sqlx::query(
+        "UPDATE registration_gate_state SET admin_state = 'open', email_configured = true, \
+         email_probe = 'healthy', bot_configured = true, bot_probe = 'healthy'",
+    )
+    .execute(&stack.iso.pool)
+    .await
+    .unwrap();
+    let to = "taken@mail.example";
+    let permit = post(
+        stack.addr,
+        "/auth-mail/permits",
+        Some(PERMIT_SECRET),
+        &json!({ "purpose": "registration", "recipient": to }),
+    )
+    .await
+    .1["permit_id"]
+        .as_str()
+        .expect("a permit")
+        .to_string();
+    let answers = |response: ResponseTemplate| async {
+        kratos.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/admin/identities"))
+            .and(query_param("credentials_identifier", to))
+            .respond_with(response)
+            .mount(&kratos)
+            .await;
+    };
+    let notify = |permit_id: String| async move {
+        let body = json!({ "permit_id": permit_id, "recipient": "Taken@mail.example" });
+        post(stack.addr, NOTICES, Some(PERMIT_SECRET), &body).await
+    };
+
+    answers(ResponseTemplate::new(500)).await;
+    assert_eq!(notify(permit.clone()).await.0, 503);
+    answers(ResponseTemplate::new(200).set_delay(Duration::from_secs(4))).await;
+    assert_eq!(notify(permit.clone()).await.0, 503);
+    answers(ResponseTemplate::new(200).set_body_json(json!([]))).await;
+    assert_eq!(
+        notify(permit.clone()).await,
+        (200, json!({ "notified": false }))
+    );
+    answers(ResponseTemplate::new(200).set_body_json(json!([{ "id": "identity" }]))).await;
+    assert_eq!(notify("0".repeat(32)).await.0, 409);
+    assert_eq!(
+        notify(permit.clone()).await,
+        (200, json!({ "notified": true }))
+    );
+    assert_eq!(notify(permit).await.0, 409);
+
+    let body = json!({ "permit_id": "0".repeat(32), "recipient": to });
+    for bearer in [None, Some(COURIER_SECRET)] {
+        assert_eq!(post(stack.addr, NOTICES, bearer, &body).await.0, 401);
+    }
+    for body in [
+        json!({ "recipient": to }),
+        json!({ "permit_id": "0", "recipient": "not an address" }),
+    ] {
+        let status = post(stack.addr, NOTICES, Some(PERMIT_SECRET), &body)
+            .await
+            .0;
+        assert_eq!(status, 400, "{body}");
+    }
 }
 
 #[test]
