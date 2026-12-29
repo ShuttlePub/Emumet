@@ -1174,53 +1174,71 @@ fn echoing(parts: &[&str]) -> String {
     format!("{REPLY_MARKER} {}", parts.join(" "))
 }
 
-/// コードは 6 桁の数字しか受け付けないので、値を変えても無関係な数字列との一致は避けられない。
-/// より長い数字列の一部と、時刻 (`..:MM:SS.ffffff`) の小数部を除いた出現を漏えいと数える。
-fn contains_code(logs: &str) -> bool {
-    let bytes = logs.as_bytes();
-    logs.match_indices(CODE).any(|(start, _)| {
-        let before = &bytes[..start];
-        let in_longer_number = before.last().is_some_and(u8::is_ascii_digit)
-            || bytes
-                .get(start + CODE.len())
-                .is_some_and(u8::is_ascii_digit);
-        let time_fraction = matches!(
-            before,
-            [.., b':', m1, m2, b':', s1, s2, b'.']
-                if [m1, m2, s1, s2].iter().all(|b| b.is_ascii_digit())
-        );
-        !in_longer_number && !time_fraction
-    })
+/// コードは 6 桁の数字しか受け付けないので、時刻の小数部が検査値と偶然一致することがある。
+/// 行頭の時刻の欄 (subscriber が書くもので、アプリの値は入らない) だけを除く。
+fn without_line_timestamps(logs: &str) -> String {
+    logs.split_inclusive('\n')
+        .map(without_line_timestamp)
+        .collect()
+}
+
+/// 行が tracing の「時刻 レベル」で始まるときだけ、時刻を除いた残りを返す。
+fn without_line_timestamp(line: &str) -> &str {
+    const SHAPE: &[u8] = b"0000-00-00T00:00:00.000000Z";
+    let Some((timestamp, rest)) = line.split_at_checked(SHAPE.len()) else {
+        return line;
+    };
+    let is_timestamp = timestamp.bytes().zip(SHAPE).all(|(byte, &shape)| {
+        if shape == b'0' {
+            byte.is_ascii_digit()
+        } else {
+            byte == shape
+        }
+    });
+    let level = rest.trim_start_matches(' ');
+    let has_level = rest.starts_with(' ')
+        && ["TRACE ", "DEBUG ", "INFO ", "WARN ", "ERROR "]
+            .iter()
+            .any(|name| level.starts_with(name));
+    if is_timestamp && has_level {
+        rest
+    } else {
+        line
+    }
 }
 
 fn assert_code_absent(capture: &LogCapture) {
     let logs = capture.text();
     assert!(
-        !contains_code(&logs),
+        !without_line_timestamps(&logs).contains(CODE),
         "`code` leaked into the tracing output:\n{logs}"
     );
 }
 
 #[test]
-fn auth_mail_code_leak_check_skips_unrelated_digits_but_finds_the_code() {
-    for leaked in [
-        CODE.to_string(),
-        format!("code={CODE}"),
-        format!("code: \"{CODE}\""),
-        format!("body: \"\\n{CODE}\\r\\n\""),
-        format!("<p>{CODE}</p>"),
-        format!("reply 250 {CODE}."),
-        format!("2026-01-01T17:29:12.{CODE}Z WARN code={CODE}"),
-    ] {
-        assert!(contains_code(&leaked), "{leaked}");
+fn auth_mail_code_leak_check_skips_only_the_leading_log_timestamp() {
+    let found = |logs: &str| without_line_timestamps(logs).contains(CODE);
+
+    // 実際の subscriber が書く行の時刻が除かれる。
+    let capture = LogCapture::start();
+    tracing::info!("capture self-check");
+    let stripped = without_line_timestamps(&capture.text());
+    assert!(stripped.starts_with("  INFO "), "{stripped}");
+
+    for level in ["TRACE", "DEBUG", " INFO", " WARN", "ERROR"] {
+        let line = format!("2026-01-01T17:29:12.{CODE}Z {level} connecting\n");
+        assert!(!found(&format!("{line}{line}")), "{line}");
     }
-    for unrelated in [
-        format!("2026-01-01T17:29:12.{CODE}Z  INFO"),
-        format!("at=2026-01-01 17:29:12.{CODE} +00:00:00"),
+    for leaked in [
+        format!("2026-01-01T17:29:12.{CODE}Z  WARN code={CODE}\n"),
+        format!("2026-01-01T17:29:12.000000Z  INFO at=2026-01-01T17:29:12.{CODE}Z\n"),
+        format!("first line\nat 17:29:12.{CODE}\n"),
+        format!("first line\n2026-01-01T17:29:12.{CODE}Z\n"),
         format!("outbox_id=71{CODE}"),
+        format!("url=%20{CODE}"),
         format!("elapsed_secs=0.000{CODE}5"),
     ] {
-        assert!(!contains_code(&unrelated), "{unrelated}");
+        assert!(found(&leaked), "{leaked}");
     }
 }
 
