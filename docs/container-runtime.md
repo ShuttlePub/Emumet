@@ -108,7 +108,7 @@ image has none, so provide them in the container environment.
 | `HYDRA_ISSUER_URL` | `http://localhost:4444` (warns) | Issuer of the access tokens; JWKS is fetched from it at start-up. |
 | `EXPECTED_AUDIENCE` | `emumet` (warns) | Required JWT audience. (`.env.example` sets `account` for the Ory development stack; the code default is `emumet`.) |
 | `HYDRA_ADMIN_URL` | `http://localhost:4445` | Hydra admin API (login/consent). |
-| `KRATOS_PUBLIC_URL`, `KRATOS_ADMIN_URL` | `http://localhost:4433`, `http://localhost:4434/` | Kratos. |
+| `KRATOS_PUBLIC_URL`, `KRATOS_ADMIN_URL` | `http://localhost:4433`, `http://localhost:4434/` | Kratos. Every login needs both (`docs/auth-assurance.md`). |
 | `KETO_READ_URL`, `KETO_WRITE_URL` | `http://localhost:4466`, `http://localhost:4467` | Keto. |
 | `PUBLIC_BASE_URL` | `http://localhost:8080` | Public origin used to build ActivityPub IDs and signatures. |
 | `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `MEDIA_PUBLIC_BASE_URL` | development values (`http://localhost:9000`, `us-east-1`, `emumet-media`, `emumetdevelop`, `emumet-develop-secret`, ...) | Media storage. The secret default is a development credential: always set your own. |
