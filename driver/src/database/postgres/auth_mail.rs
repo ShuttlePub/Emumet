@@ -2,8 +2,9 @@ use crate::database::{PostgresConnection, PostgresDatabase};
 use crate::ConvertError;
 use error_stack::Report;
 use kernel::interfaces::repository::{
-    AuthMailFinish, AuthMailLeaseCandidate, AuthMailPermitRecord, AuthMailRepository,
-    DependOnAuthMailRepository, NewAuthMailOutbox, NewAuthMailPermit, OutboxInsert,
+    AuthMailContent, AuthMailFinish, AuthMailLeaseCandidate, AuthMailPermitRecord,
+    AuthMailRepository, DependOnAuthMailRepository, NewAuthMailOutbox, NewAuthMailPermit,
+    NewRegistrationNotice, OutboxInsert,
 };
 use kernel::prelude::entity::{AbandonReason, AuthMailPurpose, OutboxStatus};
 use kernel::KernelError;
@@ -20,6 +21,7 @@ pub struct PostgresAuthMailRepository;
 struct LeaseRow {
     id: i64,
     status: String,
+    kind: String,
     purpose: Option<String>,
     recipient: Option<String>,
     code: Option<String>,
@@ -231,6 +233,34 @@ impl AuthMailRepository for PostgresAuthMailRepository {
         })
     }
 
+    async fn insert_registration_notice(
+        &self,
+        executor: &mut Self::Connection,
+        notice: NewRegistrationNotice<'_>,
+    ) -> error_stack::Result<OutboxInsert, KernelError> {
+        let con: &mut PgConnection = executor;
+        let inserted = sqlx::query(
+            "INSERT INTO auth_mail_outbox \
+             (kind, permit_id, purpose, status, recipient, recipient_hash, code_expires_at, \
+              next_attempt_at, received_at) \
+             VALUES ('registration_exists', $1, 'registration', 'pending', $2, $3, $4, $5, $5) \
+             ON CONFLICT (permit_id) DO NOTHING",
+        )
+        .bind(notice.permit_id)
+        .bind(notice.recipient)
+        .bind(notice.recipient_hash)
+        .bind(notice.expires_at)
+        .bind(notice.received_at)
+        .execute(con)
+        .await
+        .convert_error()?;
+        Ok(if inserted.rows_affected() == 1 {
+            OutboxInsert::Inserted
+        } else {
+            OutboxInsert::Conflict
+        })
+    }
+
     async fn insert_captured(
         &self,
         executor: &mut Self::Connection,
@@ -296,7 +326,7 @@ impl AuthMailRepository for PostgresAuthMailRepository {
     ) -> error_stack::Result<Option<AuthMailLeaseCandidate>, KernelError> {
         let con: &mut PgConnection = executor;
         let row = sqlx::query_as::<_, LeaseRow>(
-            "SELECT id, status, purpose, recipient, code, attempts, code_expires_at \
+            "SELECT id, status, kind, purpose, recipient, code, attempts, code_expires_at \
              FROM auth_mail_outbox \
              WHERE status IN ('pending', 'retry_wait', 'sending') \
                AND next_attempt_at <= clock_timestamp() \
@@ -316,7 +346,11 @@ impl AuthMailRepository for PostgresAuthMailRepository {
                     .and_then(AuthMailPurpose::parse)
                     .ok_or_else(invalid)?,
                 recipient: row.recipient.ok_or_else(invalid)?,
-                code: row.code.ok_or_else(invalid)?,
+                content: match row.kind.as_str() {
+                    "code" => AuthMailContent::Code(row.code.ok_or_else(invalid)?),
+                    "registration_exists" => AuthMailContent::RegistrationExists,
+                    _ => return Err(invalid()),
+                },
                 attempts: row.attempts,
                 code_expires_at: row.code_expires_at.ok_or_else(invalid)?,
             })

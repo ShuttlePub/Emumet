@@ -8,6 +8,7 @@
 //! 時刻の判定はすべて、宛先の lock または行 lock を取った後の DB 時刻 (`clock_timestamp()`) で行う。
 //! コード・宛先・permit_id・hash はログに出さない。
 
+pub mod registration;
 pub mod template;
 
 #[cfg(test)]
@@ -21,9 +22,10 @@ use kernel::interfaces::database::{
     DatabaseConnection, DependOnDatabaseConnection, TransactionManager,
 };
 use kernel::interfaces::repository::{
-    record_provider_result, AuthMailClass, AuthMailFinish, AuthMailRepository, AuthMailTransport,
-    DependOnAuthMailRepository, DependOnAuthMailTransport, EnforcementProbeId, NewAuthMailOutbox,
-    NewAuthMailPermit, NotAttempted, OutboxInsert, RegistrationGateRepository,
+    record_provider_result, AuthMailClass, AuthMailContent, AuthMailFinish, AuthMailRepository,
+    AuthMailTransport, DependOnAuthMailRepository, DependOnAuthMailTransport,
+    DependOnRegistrationSourceRepository, EnforcementProbeId, NewAuthMailOutbox, NewAuthMailPermit,
+    NotAttempted, OutboxInsert, RegistrationGateRepository, RegistrationSourceRepository,
 };
 use kernel::prelude::entity::{
     auth_mail_backoff, decide_lease, evaluate, evaluate_permit, format_retry_at, is_six_digit_code,
@@ -43,12 +45,18 @@ type Connection<T> =
 
 /// この unit が使う依存の束 (blanket impl)。
 pub trait AuthMailDeps:
-    RegistrationProtectionDeps + DependOnAuthMailRepository + DependOnAuthMailTransport
+    RegistrationProtectionDeps
+    + DependOnAuthMailRepository
+    + DependOnAuthMailTransport
+    + DependOnRegistrationSourceRepository
 {
 }
 
 impl<T> AuthMailDeps for T where
-    T: RegistrationProtectionDeps + DependOnAuthMailRepository + DependOnAuthMailTransport
+    T: RegistrationProtectionDeps
+        + DependOnAuthMailRepository
+        + DependOnAuthMailTransport
+        + DependOnRegistrationSourceRepository
 {
 }
 
@@ -128,7 +136,7 @@ pub struct LeasedAuthMail {
     pub attempts: i16,
     lease_token: String,
     recipient: String,
-    code: String,
+    content: AuthMailContent,
     /// これを過ぎたら接続せずに終える (`exp − m` を `lease` の前に取った単調時計から求めた値)。
     start_before: std::time::Instant,
 }
@@ -444,7 +452,7 @@ async fn lease_in<T: AuthMailDeps>(
                 attempts: attempt,
                 lease_token: token,
                 recipient: candidate.recipient,
-                code: candidate.code,
+                content: candidate.content,
                 window: start_window(candidate.code_expires_at, now),
             })
         }
@@ -460,7 +468,7 @@ enum LeaseStep {
         attempts: i16,
         lease_token: String,
         recipient: String,
-        code: String,
+        content: AuthMailContent,
         window: time::Duration,
     },
 }
@@ -488,7 +496,7 @@ pub async fn lease_next_auth_mail<T: AuthMailDeps>(
             attempts,
             lease_token,
             recipient,
-            code,
+            content,
             window,
         } => {
             let window = std::time::Duration::try_from(window).unwrap_or_default();
@@ -498,7 +506,7 @@ pub async fn lease_next_auth_mail<T: AuthMailDeps>(
                 attempts,
                 lease_token,
                 recipient,
-                code,
+                content,
                 start_before: (t0 + window).into_std(),
             })
         }
@@ -513,7 +521,10 @@ pub async fn deliver_leased_auth_mail<T: AuthMailDeps>(
     let transport = deps.auth_mail_transport();
     let delivery = match transport.site_host() {
         Some(host) => {
-            let mail = template::render(leased.purpose, &leased.code, &host);
+            let mail = match &leased.content {
+                AuthMailContent::Code(code) => template::render(leased.purpose, code, &host),
+                AuthMailContent::RegistrationExists => template::render_registration_exists(&host),
+            };
             transport
                 .send_auth_mail(&leased.recipient, &mail, leased.start_before)
                 .await
@@ -633,7 +644,7 @@ pub async fn take_captured_code<T: AuthMailDeps>(
         .await
 }
 
-/// 掃除。4 つの処理は、それぞれ 1 transaction で最大 `AUTH_MAIL_CLEANUP_BATCH` 件を扱い、
+/// 掃除。5 つの処理は、それぞれ 1 transaction で最大 `AUTH_MAIL_CLEANUP_BATCH` 件を扱い、
 /// その件数ちょうどなら続けて次を処理する (周期ごとの上限ではない)。`stop` が真なら中断する。
 pub async fn run_auth_mail_cleanup<T: AuthMailDeps>(
     deps: &T,
@@ -645,6 +656,7 @@ pub async fn run_auth_mail_cleanup<T: AuthMailDeps>(
         CleanupStep::ExpireCaptured,
         CleanupStep::PurgePermits,
         CleanupStep::PurgeOutbox,
+        CleanupStep::PurgeSources,
     ] {
         loop {
             let tx_deps = deps.clone();
@@ -674,6 +686,12 @@ pub async fn run_auth_mail_cleanup<T: AuthMailDeps>(
                                     .purge_outbox(executor, AUTH_MAIL_CLEANUP_BATCH)
                                     .await
                             }
+                            CleanupStep::PurgeSources => {
+                                tx_deps
+                                    .registration_source_repository()
+                                    .purge_passes(executor, AUTH_MAIL_CLEANUP_BATCH)
+                                    .await
+                            }
                         }
                     })
                 })
@@ -693,6 +711,7 @@ enum CleanupStep {
     ExpireCaptured,
     PurgePermits,
     PurgeOutbox,
+    PurgeSources,
 }
 
 pub trait AuthMailUseCase: AuthMailDeps {

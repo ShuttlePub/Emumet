@@ -420,6 +420,7 @@ impl Harness {
         )
         .await
         .unwrap()
+        .with_kratos_admin_url(super::ADMIN.to_string())
         .with_registration_fixture(&source(&smtp, true, true), &siteverify)
         .with_password_provider(driver::crypto::FilePasswordProvider::with_paths(
             key_file.path(),

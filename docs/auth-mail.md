@@ -11,11 +11,11 @@ code lives in `kernel/src/entity/auth_mail.rs`, `application/src/service/auth_ma
 
 | Variable | Default | Rule |
 | --- | --- | --- |
-| `AUTH_MAIL_COURIER_LISTEN` | `127.0.0.1:8082` | One internal listener for `/courier/messages` and `/auth-mail/permits`. Never part of the public router or `openapi.json`. |
+| `AUTH_MAIL_COURIER_LISTEN` | `127.0.0.1:8082` | One internal listener for `/courier/messages`, `/auth-mail/permits`, `/auth-mail/registration-sources` and `/auth-mail/registration-notices` (the last two: `docs/auth-assurance.md`). Never part of the public router or `openapi.json`. |
 | `AUTH_MAIL_COURIER_SECRET` / `_FILE` | none | Exactly one of the two. At least 32 visible ASCII bytes. |
 | `AUTH_MAIL_PERMIT_SECRET` / `_FILE` | none | Same rule. Equal to the courier secret is a configuration error. |
 | `AUTH_MAIL_COURIER_ALLOWED_PEERS` | `127.0.0.1,::1` | Peers allowed on `/courier/messages`. |
-| `AUTH_MAIL_PERMIT_ALLOWED_PEERS` | `127.0.0.1,::1` | Peers allowed on `/auth-mail/permits` (the BFF). |
+| `AUTH_MAIL_PERMIT_ALLOWED_PEERS` | `127.0.0.1,::1` | Peers allowed on the `/auth-mail/*` endpoints (the BFF). |
 | `AUTH_MAIL_SITE_HOST` | none (required) | `host[:port]` of the screen where the user types the code, as shown in the browser's address bar. It is put into the warning line of every mail. |
 
 SMTP itself is configured with the existing `REGISTRATION_SMTP_*` / `REGISTRATION_EMAIL_FROM`
@@ -101,6 +101,16 @@ nothing (state and readiness).
 Only failures before the recipient is presented (connection, TLS, authentication, `MAIL FROM`) are
 recorded into the e-mail readiness (with the adapter's observation time). Success, failures after
 the recipient was presented and unknown results are not recorded.
+
+## Notice to a registered address (C-68)
+
+A sign-up with a registered address mails a notice instead of a code
+(`POST /auth-mail/registration-notices`, `docs/auth-assurance.md`). Its outbox row has
+`kind = 'registration_exists'`, purpose `registration`, no code and the permit's expiry (permit +
+600 s); only rows of this kind may be live without a code. Sending, retries, retention and logs are
+those of a code mail. Subject `このアドレスは登録済みです`; body `このアドレスはすでに登録されています。`,
+the link `ログインはこちら` to `https://<AUTH_MAIL_SITE_HOST>/login` (`http` for `localhost`, no token)
+and `新規登録の操作があったため送信 · 心当たりがなければ無視してください`.
 
 ## Retention and cleanup
 

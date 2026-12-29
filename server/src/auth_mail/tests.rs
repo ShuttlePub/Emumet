@@ -1174,6 +1174,74 @@ fn echoing(parts: &[&str]) -> String {
     format!("{REPLY_MARKER} {}", parts.join(" "))
 }
 
+/// コードは 6 桁の数字しか受け付けないので、時刻の小数部が検査値と偶然一致することがある。
+/// 行頭の時刻の欄 (subscriber が書くもので、アプリの値は入らない) だけを除く。
+fn without_line_timestamps(logs: &str) -> String {
+    logs.split_inclusive('\n')
+        .map(without_line_timestamp)
+        .collect()
+}
+
+/// 行が tracing の「時刻 レベル」で始まるときだけ、時刻を除いた残りを返す。
+fn without_line_timestamp(line: &str) -> &str {
+    const SHAPE: &[u8] = b"0000-00-00T00:00:00.000000Z";
+    let Some((timestamp, rest)) = line.split_at_checked(SHAPE.len()) else {
+        return line;
+    };
+    let is_timestamp = timestamp.bytes().zip(SHAPE).all(|(byte, &shape)| {
+        if shape == b'0' {
+            byte.is_ascii_digit()
+        } else {
+            byte == shape
+        }
+    });
+    let level = rest.trim_start_matches(' ');
+    let has_level = rest.starts_with(' ')
+        && ["TRACE ", "DEBUG ", "INFO ", "WARN ", "ERROR "]
+            .iter()
+            .any(|name| level.starts_with(name));
+    if is_timestamp && has_level {
+        rest
+    } else {
+        line
+    }
+}
+
+fn assert_code_absent(capture: &LogCapture) {
+    let logs = capture.text();
+    assert!(
+        !without_line_timestamps(&logs).contains(CODE),
+        "`code` leaked into the tracing output:\n{logs}"
+    );
+}
+
+#[test]
+fn auth_mail_code_leak_check_skips_only_the_leading_log_timestamp() {
+    let found = |logs: &str| without_line_timestamps(logs).contains(CODE);
+
+    // 実際の subscriber が書く行の時刻が除かれる。
+    let capture = LogCapture::start();
+    tracing::info!("capture self-check");
+    let stripped = without_line_timestamps(&capture.text());
+    assert!(stripped.starts_with("  INFO "), "{stripped}");
+
+    for level in ["TRACE", "DEBUG", " INFO", " WARN", "ERROR"] {
+        let line = format!("2026-01-01T17:29:12.{CODE}Z {level} connecting\n");
+        assert!(!found(&format!("{line}{line}")), "{line}");
+    }
+    for leaked in [
+        format!("2026-01-01T17:29:12.{CODE}Z  WARN code={CODE}\n"),
+        format!("2026-01-01T17:29:12.000000Z  INFO at=2026-01-01T17:29:12.{CODE}Z\n"),
+        format!("first line\nat 17:29:12.{CODE}\n"),
+        format!("first line\n2026-01-01T17:29:12.{CODE}Z\n"),
+        format!("outbox_id=71{CODE}"),
+        format!("url=%20{CODE}"),
+        format!("elapsed_secs=0.000{CODE}5"),
+    ] {
+        assert!(found(&leaked), "{leaked}");
+    }
+}
+
 #[test_with::env(DATABASE_URL)]
 #[tokio::test]
 async fn auth_mail_listener_and_real_adapter_never_log_values_codes_or_leases() {
@@ -1352,7 +1420,6 @@ async fn auth_mail_listener_and_real_adapter_never_log_values_codes_or_leases() 
     }
     for (label, value) in [
         ("domain", "mail.example"),
-        ("code", CODE),
         ("request_url", REQUEST_URL),
         ("request flow id", "leak-flow-id-5a9b"),
         ("courier secret", COURIER_SECRET),
@@ -1369,6 +1436,7 @@ async fn auth_mail_listener_and_real_adapter_never_log_values_codes_or_leases() 
         .map(|(label, value)| (label.as_str(), value.as_str()))
         .collect();
     capture.assert_absent(&forbidden);
+    assert_code_absent(&capture);
 }
 
 #[test_with::env(DATABASE_URL)]
@@ -1416,10 +1484,10 @@ async fn auth_mail_starttls_handshake_failure_through_the_real_adapter_logs_only
     capture.assert_absent(&[
         ("recipient", recipient),
         ("local part", "leak-tls"),
-        ("code", CODE),
         ("permit_id", permit_id.as_str()),
         ("request_url", REQUEST_URL),
         ("smtp password", SMTP_PASSWORD),
         ("site host", SITE_HOST),
     ]);
+    assert_code_absent(&capture);
 }

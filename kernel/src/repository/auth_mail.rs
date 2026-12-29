@@ -72,13 +72,29 @@ pub enum OutboxInsert {
     Conflict,
 }
 
+/// 送るメールの中身。コードを持つので Debug を実装しない。
+pub enum AuthMailContent {
+    Code(String),
+    /// 登録済みのアドレスでの新規登録への案内。コードを持たない。
+    RegistrationExists,
+}
+
+/// `insert_registration_notice` が積む行。
+pub struct NewRegistrationNotice<'a> {
+    pub permit_id: &'a str,
+    pub recipient: &'a str,
+    pub recipient_hash: &'a str,
+    pub expires_at: OffsetDateTime,
+    pub received_at: OffsetDateTime,
+}
+
 /// lease を取る対象 (行 lock 済み)。コードを持つので Debug を実装しない。
 pub struct AuthMailLeaseCandidate {
     pub id: i64,
     pub status: OutboxStatus,
     pub purpose: AuthMailPurpose,
     pub recipient: String,
-    pub code: String,
+    pub content: AuthMailContent,
     pub attempts: i16,
     pub code_expires_at: OffsetDateTime,
 }
@@ -158,6 +174,13 @@ pub trait AuthMailRepository: Sync + Send + 'static {
         &self,
         executor: &mut Self::Connection,
         row: &NewAuthMailOutbox,
+    ) -> impl Future<Output = error_stack::Result<OutboxInsert, KernelError>> + Send;
+
+    /// 登録済みの案内をすぐ送れる状態で積む。`permit_id` の一意制約にぶつかれば何も書かない。
+    fn insert_registration_notice(
+        &self,
+        executor: &mut Self::Connection,
+        notice: NewRegistrationNotice<'_>,
     ) -> impl Future<Output = error_stack::Result<OutboxInsert, KernelError>> + Send;
 
     /// 予約アドレスの captured。`code_expires_at` は INSERT の文の中の `clock_timestamp() + ttl`。

@@ -1,0 +1,176 @@
+//! Ory Kratos admin API client: which credentials an identity has now, and whether an address is
+//! already registered.
+//!
+//! Request URLs carry identity ids and addresses, so errors are reported without them.
+
+use kernel::interfaces::auth_assurance::{
+    IdentityCredentialReader, IdentityCredentials, RegisteredIdentifierLookup,
+};
+use kernel::interfaces::login_consent::{UpstreamError, UpstreamErrorKind};
+use reqwest::Client;
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::time::Duration;
+use url::Url;
+
+const REQUEST_DEADLINE: Duration = Duration::from_millis(2500);
+
+#[derive(Clone)]
+pub struct KratosAdminClient {
+    admin_url: Url,
+    http_client: Client,
+}
+
+impl KratosAdminClient {
+    /// Create a new client. Panics if `admin_url` is not a valid URL.
+    pub fn new(admin_url: String) -> Self {
+        let admin_url = Url::parse(admin_url.trim_end_matches('/'))
+            .ok()
+            .filter(|url| !url.cannot_be_a_base())
+            .unwrap_or_else(|| panic!("KRATOS_ADMIN_URL is not a valid URL ({admin_url})"));
+        Self {
+            admin_url,
+            http_client: Client::builder()
+                .timeout(REQUEST_DEADLINE)
+                .build()
+                .expect("Kratos admin HTTP client configuration"),
+        }
+    }
+
+    fn identities_url(&self, identity_id: Option<&str>) -> Url {
+        let mut url = self.admin_url.clone();
+        if let Ok(mut segments) = url.path_segments_mut() {
+            segments.pop_if_empty().push("admin").push("identities");
+            if let Some(identity_id) = identity_id {
+                segments.push(identity_id);
+            }
+        }
+        url
+    }
+
+    async fn get<T: serde::de::DeserializeOwned>(
+        &self,
+        url: Url,
+        query: &[(&str, &str)],
+    ) -> Result<T, UpstreamError> {
+        self.http_client
+            .get(url)
+            .query(query)
+            .send()
+            .await
+            .map_err(upstream_error)?
+            .error_for_status()
+            .map_err(upstream_error)?
+            .json()
+            .await
+            .map_err(upstream_error)
+    }
+}
+
+fn upstream_error(error: reqwest::Error) -> UpstreamError {
+    let error = error.without_url();
+    let kind = if let Some(status) = error.status() {
+        UpstreamErrorKind::Status(status.as_u16())
+    } else if error.is_decode() {
+        UpstreamErrorKind::InvalidResponse
+    } else {
+        UpstreamErrorKind::Unreachable
+    };
+    UpstreamError::new(kind, format!("Kratos admin request failed: {error}"))
+}
+
+#[derive(Deserialize)]
+struct WireIdentity {
+    #[serde(default)]
+    credentials: HashMap<String, WireCredential>,
+}
+
+#[derive(Deserialize)]
+struct WireCredential {
+    #[serde(default)]
+    config: Option<WireCredentialConfig>,
+}
+
+#[derive(Deserialize)]
+struct WireCredentialConfig {
+    #[serde(default)]
+    recovery_codes: Option<Vec<WireRecoveryCode>>,
+    #[serde(default)]
+    credentials: Option<Vec<serde_json::Value>>,
+}
+
+#[derive(Deserialize)]
+struct WireRecoveryCode {
+    #[serde(default)]
+    used_at: Option<serde_json::Value>,
+}
+
+impl IdentityCredentialReader for KratosAdminClient {
+    async fn read_credentials(
+        &self,
+        identity_id: &str,
+    ) -> Result<IdentityCredentials, UpstreamError> {
+        let identity: WireIdentity = self
+            .get(
+                self.identities_url(Some(identity_id)),
+                &[
+                    ("include_credential", "lookup_secret"),
+                    ("include_credential", "passkey"),
+                ],
+            )
+            .await?;
+        let unused_lookup_codes = match identity.credentials.get("lookup_secret") {
+            None => None,
+            Some(lookup) => {
+                let codes = lookup
+                    .config
+                    .as_ref()
+                    .and_then(|config| config.recovery_codes.as_ref())
+                    .ok_or_else(|| {
+                        UpstreamError::new(
+                            UpstreamErrorKind::InvalidResponse,
+                            "Kratos admin answered without the recovery codes",
+                        )
+                    })?;
+                let unused = codes
+                    .iter()
+                    .filter(|code| {
+                        code.used_at
+                            .as_ref()
+                            .is_none_or(|at| at.as_str() == Some(""))
+                    })
+                    .count();
+                Some(unused as u32)
+            }
+        };
+        let has_passkey = identity.credentials.get("passkey").is_some_and(|passkey| {
+            // A credential whose last key was removed does not count.
+            passkey
+                .config
+                .as_ref()
+                .and_then(|config| config.credentials.as_ref())
+                .is_none_or(|keys| !keys.is_empty())
+        });
+        Ok(IdentityCredentials {
+            has_passkey,
+            has_totp: identity.credentials.contains_key("totp"),
+            unused_lookup_codes,
+        })
+    }
+}
+
+impl RegisteredIdentifierLookup for KratosAdminClient {
+    async fn is_registered(&self, identifier: &str) -> Result<bool, UpstreamError> {
+        let identities: Vec<serde_json::Value> = self
+            .get(
+                self.identities_url(None),
+                &[("credentials_identifier", identifier)],
+            )
+            .await?;
+        Ok(!identities.is_empty())
+    }
+}
+
+#[cfg(test)]
+#[path = "kratos_admin/tests.rs"]
+mod tests;

@@ -8,6 +8,7 @@
     "prefix": "registration_guard::kratos_e2e::",
     "timeout_secs": 1200,
     "ids": [
+      "registration_guard::kratos_e2e::real_kratos_assurance",
       "registration_guard::kratos_e2e::real_kratos_code_flow_limits",
       "registration_guard::kratos_e2e::real_kratos_courier_redelivery",
       "registration_guard::kratos_e2e::real_kratos_d15_q01_through_q11",
@@ -59,6 +60,7 @@
       "link_consent::case47_a_consent_completed_between_the_unlink_commit_and_the_revocation_check_keeps_the_pair",
       "link_consent::case48_the_private_setting_off_cancels_and_stops_real_deliveries_with_and_without_the_collection",
       "link_consent::case49_a_consent_continued_by_another_account_keeps_the_original_request",
+      "login_assurance::ea8_a_recovery_code_identity_needs_its_second_step_to_log_in",
       "operator::case24_profile_bulk_redeliver_and_discard_via_cli_with_competing_workers",
       "operator::case28_redelivery_near_the_retention_limit_has_a_fresh_signature_keeps_expiry_and_bytes",
       "ory_outage::case20_ory_stopped_or_unresponsive_relay_keeps_working_and_protected_apis_fail_closed",

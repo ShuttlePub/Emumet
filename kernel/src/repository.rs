@@ -22,6 +22,7 @@ mod profile_remote_actor_cache;
 mod registration_enforcement_probe;
 mod registration_gate;
 mod registration_protection;
+mod registration_source;
 mod remote_account;
 mod webhook_delivery;
 
@@ -49,5 +50,6 @@ pub use self::profile_remote_actor_cache::*;
 pub use self::registration_enforcement_probe::*;
 pub use self::registration_gate::*;
 pub use self::registration_protection::*;
+pub use self::registration_source::*;
 pub use self::remote_account::*;
 pub use self::webhook_delivery::*;
