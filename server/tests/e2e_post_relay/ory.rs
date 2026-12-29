@@ -113,7 +113,8 @@ async fn ensure_client() {
     );
 }
 
-async fn kratos_login(email: &str) -> String {
+/// A code login of `email`; returns the value of the identity session cookie.
+pub async fn kratos_login(email: &str) -> String {
     let address = email.to_ascii_lowercase();
     let lock = LOGINS
         .lock()
@@ -205,6 +206,96 @@ async fn kratos_login(email: &str) -> String {
             })
         })
         .expect("no Kratos session cookie")
+}
+
+/// Where an authorization request of this identity session ends at the client, with either an
+/// authorization code or the error of the login.
+pub async fn authorize(session: &str) -> Url {
+    ensure_client().await;
+    let start = format!(
+        "{HYDRA_PUBLIC}/oauth2/auth?client_id={CLIENT_ID}&response_type=code&scope=openid&redirect_uri={REDIRECT_URI}&audience=account&state=t1-state"
+    );
+    walk(session, &start, &mut Jar::new(), |url| {
+        url.port() == Some(9999)
+    })
+    .await
+}
+
+/// A Kratos browser flow of an identity session.
+pub struct BrowserFlow {
+    kind: &'static str,
+    id: String,
+    csrf_cookie: String,
+    csrf: String,
+    /// The session cookie value, replaced when Kratos issues another one.
+    pub session: String,
+}
+
+fn set_cookie(response: &reqwest::Response, prefix: &str) -> Option<String> {
+    response
+        .headers()
+        .get_all(SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|c| c.starts_with(prefix))
+        .map(|c| c.split(';').next().unwrap().to_string())
+}
+
+impl BrowserFlow {
+    pub async fn start(session: &str, kind: &'static str, query: &str) -> Self {
+        let init = Client::new()
+            .get(format!(
+                "{KRATOS_PUBLIC}/self-service/{kind}/browser{query}"
+            ))
+            .header("accept", "application/json")
+            .header(COOKIE, format!("ory_kratos_session={session}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(init.status(), StatusCode::OK, "{kind}{query}");
+        let csrf_cookie = set_cookie(&init, "csrf_token").expect("no csrf cookie");
+        let flow: serde_json::Value = init.json().await.unwrap();
+        let csrf = flow["ui"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["attributes"]["name"] == "csrf_token")
+            .and_then(|n| n["attributes"]["value"].as_str())
+            .expect("csrf node")
+            .to_string();
+        Self {
+            kind,
+            id: flow["id"].as_str().expect("flow id").to_string(),
+            csrf_cookie,
+            csrf,
+            session: session.to_string(),
+        }
+    }
+
+    pub async fn submit(&mut self, mut body: serde_json::Value) -> serde_json::Value {
+        body["csrf_token"] = json!(self.csrf);
+        let response = Client::new()
+            .post(format!(
+                "{KRATOS_PUBLIC}/self-service/{}?flow={}",
+                self.kind, self.id
+            ))
+            .header("accept", "application/json")
+            .header(
+                COOKIE,
+                format!("{}; ory_kratos_session={}", self.csrf_cookie, self.session),
+            )
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        if let Some(cookie) = set_cookie(&response, "ory_kratos_session=") {
+            self.session = cookie.trim_start_matches("ory_kratos_session=").to_string();
+        }
+        let answer: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{}: {answer}", self.kind);
+        answer
+    }
 }
 
 async fn hydra_flow(session: &str) -> String {

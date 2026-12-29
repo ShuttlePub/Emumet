@@ -1,8 +1,9 @@
 use super::{LoginConsentError, REMEMBER_FOR_SECS};
+use crate::service::auth_assurance::{assess, AssuranceDeps};
+use kernel::interfaces::auth_assurance::{AssuranceSession, AssuranceSessionReader};
 use kernel::interfaces::login_consent::{
-    AcceptLogin, DependOnIdentitySessionVerifier, DependOnOAuth2FlowGateway,
-    IdentitySessionVerifier, LoginChallenge, LoginContext, OAuth2FlowGateway, RedirectTarget,
-    Rejection, VerifiedSession,
+    AcceptLogin, DependOnOAuth2FlowGateway, IdentitySessionVerifier, LoginChallenge, LoginContext,
+    OAuth2FlowGateway, RedirectTarget, Rejection, VerifiedSession,
 };
 use std::future::Future;
 
@@ -44,17 +45,39 @@ pub(crate) async fn verified_session<V: IdentitySessionVerifier>(
     }
 }
 
-pub trait LoginUseCase:
-    'static + Sync + Send + DependOnOAuth2FlowGateway + DependOnIdentitySessionVerifier
-{
+/// [`verified_session`] with the authentication history the assurance evaluation needs.
+async fn assurance_session<R: AssuranceSessionReader>(
+    reader: &R,
+    cookie_header: &str,
+) -> Option<AssuranceSession> {
+    let Some(cookie) = session_cookie(cookie_header) else {
+        tracing::warn!("oauth2/login: no ory_kratos_session cookie found");
+        return None;
+    };
+    match reader.read_session(cookie).await {
+        Ok(Some(session)) if session.active => Some(session),
+        Ok(_) => {
+            tracing::warn!("oauth2/login: identity session invalid or expired");
+            None
+        }
+        Err(e) => {
+            tracing::error!("Identity session verification request failed: {e}");
+            None
+        }
+    }
+}
+
+pub trait LoginUseCase: DependOnOAuth2FlowGateway + AssuranceDeps {
     /// Completes the provider's login challenge.
     ///
     /// * A challenge the provider already authenticated (`skip`) is accepted as is.
     /// * Otherwise the identity session cookie picked out of `cookie_header` (the raw `Cookie`
     ///   header, empty when absent; the other cookies are dropped here) decides. A verified session
-    ///   is accepted with its identity id as the subject and its email as the login context. Any
-    ///   other outcome, including an identity provider that is down, rejects the login with
-    ///   `login_required`.
+    ///   that the assurance evaluation (`service::auth_assurance`) counts as a completed login is
+    ///   accepted with its identity id as the subject and its email as the login context. One that
+    ///   still needs a second step is rejected with `second_step_required`. Any other outcome,
+    ///   including an identity provider that is down and a session that cannot be judged, rejects
+    ///   the login with `login_required`. No access token is involved.
     ///
     /// Failures of the OAuth2 provider itself are returned as errors.
     fn login<'a>(
@@ -88,23 +111,29 @@ pub trait LoginUseCase:
                     });
             }
 
-            let Some(session) =
-                verified_session(self.identity_session_verifier(), cookie_header).await
-            else {
-                return gateway
-                    .reject_login(
-                        challenge,
-                        &Rejection {
-                            error: "login_required".to_string(),
-                            error_description: Some("No valid Kratos session found.".to_string()),
-                        },
-                    )
-                    .await
-                    .map_err(|e| {
-                        tracing::error!("Failed to reject login at the OAuth2 provider: {e}");
-                        LoginConsentError::Upstream(e)
-                    });
+            let session = assurance_session(self.assurance_session_reader(), cookie_header).await;
+            let judged = match &session {
+                Some(session) => assess(self, session, false).await.ok(),
+                None => None,
             };
+            let (Some(session), Some(assurance)) = (session, judged) else {
+                return reject(
+                    gateway,
+                    challenge,
+                    "login_required",
+                    "No valid Kratos session found.",
+                )
+                .await;
+            };
+            if !assurance.login_satisfied {
+                return reject(
+                    gateway,
+                    challenge,
+                    "second_step_required",
+                    "A second step is required.",
+                )
+                .await;
+            }
 
             gateway
                 .accept_login(
@@ -127,9 +156,27 @@ pub trait LoginUseCase:
     }
 }
 
-impl<T> LoginUseCase for T where
-    T: 'static + Sync + Send + DependOnOAuth2FlowGateway + DependOnIdentitySessionVerifier
-{
+impl<T> LoginUseCase for T where T: DependOnOAuth2FlowGateway + AssuranceDeps {}
+
+async fn reject<G: OAuth2FlowGateway>(
+    gateway: &G,
+    challenge: &LoginChallenge,
+    error: &str,
+    description: &str,
+) -> Result<RedirectTarget, LoginConsentError> {
+    gateway
+        .reject_login(
+            challenge,
+            &Rejection {
+                error: error.to_string(),
+                error_description: Some(description.to_string()),
+            },
+        )
+        .await
+        .map_err(|e| {
+            tracing::error!("Failed to reject login at the OAuth2 provider: {e}");
+            LoginConsentError::Upstream(e)
+        })
 }
 
 #[cfg(test)]

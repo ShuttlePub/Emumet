@@ -8,6 +8,7 @@ use kernel::interfaces::database::{
 use std::time::Duration;
 
 const AUTH_MAIL_MIGRATION: i64 = 20261223000001;
+const REGISTRATION_NOTICE_MIGRATION: i64 = 20261226000002;
 const HASH: &str = "hash-for-tests";
 
 async fn captured(pool: &sqlx::PgPool) -> i64 {
@@ -20,8 +21,12 @@ async fn captured(pool: &sqlx::PgPool) -> i64 {
 #[test_with::env(DATABASE_URL)]
 #[tokio::test]
 async fn auth_mail_migration_applies_after_every_other_migration() {
-    // E4 の migration だけを後から適用する (他の migration は適用済みで、データがある DB)。
-    let iso = IsolatedDatabase::create_without_migration(AUTH_MAIL_MIGRATION).await;
+    // E4 の migration (とその表を変更する後続) だけを後から適用する (他の migration は適用済みの DB)。
+    let iso = IsolatedDatabase::create_without_migrations(&[
+        AUTH_MAIL_MIGRATION,
+        REGISTRATION_NOTICE_MIGRATION,
+    ])
+    .await;
     sqlx::query("SELECT 1 FROM auth_mail_outbox LIMIT 1")
         .execute(&iso.pool)
         .await

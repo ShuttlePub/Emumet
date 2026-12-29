@@ -98,12 +98,20 @@ impl Emumet {
             uuid::Uuid::new_v4().simple()
         ));
         let output = std::fs::File::create(&log).unwrap();
-        let (hydra_issuer, hydra_admin, kratos, keto_r, keto_w) = match &config.ory {
-            Some(u) => (u.clone(), u.clone(), u.clone(), u.clone(), u.clone()),
+        let (hydra_issuer, hydra_admin, kratos, kratos_admin, keto_r, keto_w) = match &config.ory {
+            Some(u) => (
+                u.clone(),
+                u.clone(),
+                u.clone(),
+                u.clone(),
+                u.clone(),
+                u.clone(),
+            ),
             None => (
                 format!("{HYDRA_PUBLIC}/"),
                 HYDRA_ADMIN.to_string(),
                 KRATOS_PUBLIC.to_string(),
+                KRATOS_ADMIN.to_string(),
                 KETO_READ.to_string(),
                 KETO_WRITE.to_string(),
             ),
@@ -127,6 +135,7 @@ impl Emumet {
                 config.hydra_admin.clone().unwrap_or(hydra_admin),
             )
             .env("KRATOS_PUBLIC_URL", kratos)
+            .env("KRATOS_ADMIN_URL", kratos_admin)
             .env("KETO_READ_URL", keto_r)
             .env("KETO_WRITE_URL", keto_w)
             .env("EXPECTED_AUDIENCE", "account")

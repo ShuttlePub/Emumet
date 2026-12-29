@@ -1,6 +1,7 @@
-//! 4 用途の認証メールの件名と本文 (承認モックの C-52)。
+//! 認証メールの件名と本文。4 用途のコードのメール (承認モックの C-52) と、登録済みのアドレスへの
+//! 案内 (C-68)。C-68 はコードを持たず、リンクはログイン画面を開くだけでトークンを持たない。
 //!
-//! 本文は 4 用途で共通の 3 つの要素をこの順で並べる: コード、「Emumet (host) 以外の画面には入力しない
+//! コードのメールの本文は 4 用途で共通の 3 つの要素をこの順で並べる: コード、「Emumet (host) 以外の画面には入力しない
 //! でください」、「10 分有効 · 心当たりがなければ無視してください」。用途で変えるのは件名だけ。
 //! 新しい文言・リンク・画像は入れない。
 
@@ -29,6 +30,32 @@ fn escape_html(value: &str) -> String {
         }
     }
     escaped
+}
+
+pub fn render_registration_exists(site_host: &str) -> RenderedMail {
+    let scheme = if site_host == "localhost" || site_host.starts_with("localhost:") {
+        "http"
+    } else {
+        "https"
+    };
+    let link = format!("{scheme}://{site_host}/login");
+    let notice = "このアドレスはすでに登録されています。";
+    let action = "ログインはこちら";
+    let reason = "新規登録の操作があったため送信 · 心当たりがなければ無視してください";
+    let text = format!("{notice}\n\n{action}: {link}\n\n{reason}\n");
+    let html = format!(
+        "<!DOCTYPE html>\n<html lang=\"ja\">\n<body>\n\
+         <p>{notice}</p>\n\
+         <p><a href=\"{link}\">{action}</a></p>\n\
+         <p>{reason}</p>\n\
+         </body>\n</html>\n",
+        link = escape_html(&link),
+    );
+    RenderedMail {
+        subject: "このアドレスは登録済みです".to_string(),
+        text,
+        html,
+    }
 }
 
 pub fn render(purpose: AuthMailPurpose, code: &str, site_host: &str) -> RenderedMail {

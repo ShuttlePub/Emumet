@@ -19,6 +19,9 @@ use application::service::registration_protection::RegistrationProtectionReadine
 use driver::registration_enforcement_probe::{HttpKratosEnforcementProbe, ProbeTargetSettings};
 use fixtures::{Rule, Step};
 use harness::*;
+use kernel::interfaces::auth_assurance::{
+    DependOnRegisteredIdentifierLookup, RegisteredIdentifierLookup,
+};
 use passkey::Passkey;
 use reqwest::StatusCode as Http;
 use serde_json::{json, Value};
@@ -1381,4 +1384,278 @@ async fn real_kratos_q08_smtp_failure() {
     println!("D15 q08_smtp_off_passkey_login_and_later_delivery ok");
     app.fresh(Expect::ACCEPT).await;
     finish_checks(&app).await;
+}
+
+// ---- T5: the assurance evaluation on real Kratos sessions (E5). ----
+
+/// What the two assurance routes say about the identity session kept by `client`.
+async fn assurance(app: &Harness, client: &reqwest::Client) -> (Value, Value) {
+    let mut answers = Vec::new();
+    for path in ["/auth/login-assurance", "/api/v1/auth/assurance"] {
+        let response = client
+            .get(format!("{APP}{path}"))
+            .bearer_auth(&app.token)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(status, Http::OK, "{path}: {body}");
+        answers.push(body);
+    }
+    let holder = answers.pop().unwrap();
+    (answers.pop().unwrap(), holder)
+}
+
+/// A browser code login; the returned client keeps the identity session cookie.
+async fn browser_code_login(app: &Harness, email: &str) -> reqwest::Client {
+    // Past the permit interval of the address.
+    app.execute("UPDATE auth_mail_permits SET created_at = created_at - interval '61 seconds'")
+        .await;
+    let sent = app.send("login", true, email).await;
+    let (status, body) = app.finish(&sent, json!({})).await;
+    assert_eq!(status, Http::OK, "{body}");
+    sent.flow.client
+}
+
+async fn submitted(app: &Harness, flow: &Flow, body: Value) -> Value {
+    let (status, body) = app.submit(flow, body).await;
+    assert_eq!(status, Http::OK, "{body}");
+    body
+}
+
+/// Stands in for the OAuth2 provider, which this stack does not run: a pending login request.
+async fn mock_login_request(app: &Harness) {
+    let done = json!({"redirect_to": "http://client.invalid/"});
+    for (verb, route, answer) in [
+        (
+            "GET",
+            "/admin/oauth2/auth/requests/login",
+            json!({
+                "challenge": "t5", "skip": false, "subject": "", "client": null,
+                "requested_scope": ["openid"],
+                "requested_access_token_audience": ["account"],
+                "request_url": "http://client.invalid/"
+            }),
+        ),
+        (
+            "PUT",
+            "/admin/oauth2/auth/requests/login/accept",
+            done.clone(),
+        ),
+        ("PUT", "/admin/oauth2/auth/requests/login/reject", done),
+    ] {
+        wiremock::Mock::given(wiremock::matchers::method(verb))
+            .and(wiremock::matchers::path(route))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(answer))
+            .mount(&app.provider)
+            .await;
+    }
+}
+
+/// What `GET /oauth2/login` tells the OAuth2 provider about the identity session of `client`:
+/// `accept`, or the error of the rejection.
+async fn login_judgement(app: &Harness, client: &reqwest::Client) -> String {
+    let response = client
+        .get(format!("{APP}/oauth2/login?login_challenge=t5"))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_redirection(), "{}", response.status());
+    let requests = app.provider.received_requests().await.unwrap();
+    let answer = requests
+        .iter()
+        .rev()
+        .find(|request| {
+            request
+                .url
+                .path()
+                .starts_with("/admin/oauth2/auth/requests/login/")
+        })
+        .expect("an answer to the login request");
+    if answer.url.path().ends_with("/accept") {
+        return "accept".to_string();
+    }
+    let body: Value = serde_json::from_slice(&answer.body).unwrap();
+    body["error"]
+        .as_str()
+        .expect("a rejection error")
+        .to_string()
+}
+
+async fn authenticated_at(client: &reqwest::Client) -> time::OffsetDateTime {
+    let body: Value = client
+        .get(format!("{PUBLIC}/sessions/whoami"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let at = body["authenticated_at"].as_str().expect("authenticated_at");
+    time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339).unwrap()
+}
+
+/// A re-authentication by mailed code on the session `client` already holds (`refresh=true`).
+async fn refresh_by_code(app: &Harness, client: &reqwest::Client, email: &str) {
+    app.execute("UPDATE auth_mail_permits SET created_at = created_at - interval '61 seconds'")
+        .await;
+    let response = client
+        .get(format!("{PUBLIC}/self-service/login/browser?refresh=true"))
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), Http::OK);
+    let flow = Flow {
+        client: client.clone(),
+        json: response.json().await.unwrap(),
+        kind: "login",
+        browser: true,
+    };
+    let permit_id = app.permit_id("reauth", email).await;
+    let known = app.known_mails();
+    app.request_code(&flow, email, Some(&permit_id)).await;
+    let code = app.receive_code(email, &known).await;
+    let sent = Sent {
+        flow,
+        email: email.to_string(),
+        code,
+        permit_id,
+    };
+    let (status, body) = app.finish(&sent, json!({})).await;
+    assert_eq!(status, Http::OK, "{body}");
+}
+
+#[ignore = "dedicated real Kratos fixture; run e2e/registration-enforcement/run.sh"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_kratos_assurance() {
+    // The permission fake of this stack answers every subject as an admin.
+    let mut app = Harness::start().await;
+    let email = address("assurance");
+    let identity = app.create_identity(&email).await;
+    app.sign_in_as(&identity);
+    mock_login_request(&app).await;
+
+    // A code alone completes a login while no second step is configured.
+    let client = browser_code_login(&app, &email).await;
+    assert_eq!(login_judgement(&app, &client).await, "accept");
+    let (login, holder) = assurance(&app, &client).await;
+    assert_eq!(
+        login,
+        json!({"next": "authorize", "second_step_methods": [], "recovery_codes_left": null})
+    );
+    assert_eq!(holder["second_step_configured"], false);
+    assert_eq!(holder["has_passkey"], false);
+    assert_eq!(holder["admin_entry"], "setup");
+    assert!(holder["verified_until"].is_null(), "{holder}");
+
+    let settings = app.flow_with(client.clone(), "settings", true).await;
+    let generated = submitted(
+        &app,
+        &settings,
+        json!({"method": "lookup_secret", "lookup_secret_regenerate": true}),
+    )
+    .await;
+    let codes: Vec<String> = generated["ui"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["attributes"]["id"] == "lookup_secret_codes")
+        .and_then(|node| node["attributes"]["text"]["context"]["secrets"].as_array())
+        .expect("recovery codes")
+        .iter()
+        .map(|secret| secret["text"].as_str().unwrap().to_string())
+        .collect();
+    submitted(
+        &app,
+        &settings,
+        json!({"method": "lookup_secret", "lookup_secret_confirm": true}),
+    )
+    .await;
+
+    // With recovery codes, a new code login asks for the second step.
+    let client = browser_code_login(&app, &email).await;
+    let (login, holder) = assurance(&app, &client).await;
+    assert_eq!(
+        login,
+        json!({
+            "next": "second_step",
+            "second_step_methods": ["lookup_secret"],
+            "recovery_codes_left": codes.len()
+        })
+    );
+    assert_eq!(holder["second_step_pending"], true);
+    assert_eq!(holder["admin_entry"], "reauth");
+    assert!(holder["verified_until"].is_null(), "{holder}");
+    assert_eq!(login_judgement(&app, &client).await, "second_step_required");
+
+    let response = client
+        .get(format!("{PUBLIC}/self-service/login/browser?aal=aal2"))
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), Http::OK);
+    let second = Flow {
+        client: client.clone(),
+        json: response.json().await.unwrap(),
+        kind: "login",
+        browser: true,
+    };
+    submitted(
+        &app,
+        &second,
+        json!({"method": "lookup_secret", "lookup_secret": codes[0]}),
+    )
+    .await;
+    let (login, holder) = assurance(&app, &client).await;
+    assert_eq!(login["next"], "authorize");
+    assert_eq!(login["recovery_codes_left"], codes.len() - 1);
+    assert_eq!(holder["strong_satisfied"], true);
+    assert_eq!(holder["second_step_pending"], false);
+    assert_eq!(holder["admin_entry"], "enter");
+    assert!(!holder["verified_until"].is_null(), "{holder}");
+    assert_eq!(login_judgement(&app, &client).await, "accept");
+
+    // A new code on the same session moves `authenticated_at` and asks for the second step again,
+    // although Kratos keeps the session at aal2.
+    let before = authenticated_at(&client).await;
+    refresh_by_code(&app, &client, &email).await;
+    assert!(authenticated_at(&client).await > before);
+    let (login, holder) = assurance(&app, &client).await;
+    assert_eq!(login["next"], "second_step");
+    assert_eq!(holder["second_step_pending"], true);
+    assert_eq!(holder["strong_satisfied"], false);
+    assert_eq!(login_judgement(&app, &client).await, "second_step_required");
+
+    // A passkey needs no second step.
+    let settings = app.flow_with(client.clone(), "settings", true).await;
+    let create = node(&settings.json, "passkey_create_data").expect("passkey settings");
+    let (mut authenticator, credential) = Passkey::create(&create);
+    submitted(
+        &app,
+        &settings,
+        json!({"method": "passkey", "passkey_settings_register": credential}),
+    )
+    .await;
+    let passkey = app.flow("login", true).await;
+    let challenge = node(&passkey.json, "passkey_challenge").expect("passkey login");
+    submitted(
+        &app,
+        &passkey,
+        json!({"method": "passkey", "passkey_login": authenticator.assert(&challenge)}),
+    )
+    .await;
+    let (login, holder) = assurance(&app, &passkey.client).await;
+    assert_eq!(login["next"], "authorize");
+    assert_eq!(holder["has_passkey"], true);
+    assert_eq!(holder["strong_satisfied"], true);
+    assert_eq!(login_judgement(&app, &passkey.client).await, "accept");
+
+    // The lookup behind the notice for a registered address.
+    let module = app.module();
+    let lookup = module.registered_identifier_lookup();
+    assert!(lookup.is_registered(&email).await.unwrap());
+    assert!(!lookup.is_registered(&address("nobody")).await.unwrap());
 }

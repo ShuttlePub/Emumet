@@ -104,7 +104,10 @@ fn load_routes_from_openapi() -> Vec<RouteCase> {
             if !HTTP_METHODS.contains(&key.as_str()) {
                 continue;
             }
-            let requires_auth = is_authed(operation.get("security"));
+            // The login assurance takes the identity session cookie, which is not a documented
+            // security scheme, and answers 401 without it.
+            let requires_auth =
+                is_authed(operation.get("security")) || path_template == "/auth/login-assurance";
             let concrete_path = replace_path_params(path_template);
             let query_params: Vec<String> = operation
                 .get("parameters")

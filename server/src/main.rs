@@ -1,5 +1,6 @@
 mod api;
 mod auth;
+mod auth_assurance_guard;
 mod auth_mail;
 mod cutover;
 mod error;

@@ -1,4 +1,5 @@
 pub mod activitypub;
+mod auth_assurance;
 mod config;
 mod crypto;
 mod database;
@@ -35,6 +36,9 @@ pub mod prelude {
 
 #[cfg(feature = "interfaces")]
 pub mod interfaces {
+    pub mod auth_assurance {
+        pub use crate::auth_assurance::*;
+    }
     pub mod post_relay {
         pub use crate::post_relay::*;
     }
@@ -458,6 +462,13 @@ macro_rules! impl_database_delegation {
             type AuthMailRepository = <$db_type as $crate::interfaces::repository::DependOnAuthMailRepository>::AuthMailRepository;
             fn auth_mail_repository(&self) -> &Self::AuthMailRepository {
                 $crate::interfaces::repository::DependOnAuthMailRepository::auth_mail_repository(&self.$field)
+            }
+        }
+
+        impl $crate::interfaces::repository::DependOnRegistrationSourceRepository for $impl_type {
+            type RegistrationSourceRepository = <$db_type as $crate::interfaces::repository::DependOnRegistrationSourceRepository>::RegistrationSourceRepository;
+            fn registration_source_repository(&self) -> &Self::RegistrationSourceRepository {
+                $crate::interfaces::repository::DependOnRegistrationSourceRepository::registration_source_repository(&self.$field)
             }
         }
 
