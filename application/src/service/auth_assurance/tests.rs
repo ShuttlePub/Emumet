@@ -3,6 +3,8 @@
 
 use super::*;
 use driver::kratos::assurance_session_from_whoami;
+use kernel::interfaces::login_consent::UpstreamError;
+use kernel::KernelError;
 use serde_json::{json, Value};
 use time::format_description::well_known::Rfc3339;
 use time::macros::datetime;
@@ -383,4 +385,99 @@ fn only_a_single_session_cookie_is_accepted() {
     );
     assert_eq!(single_session_cookie("ory_kratos_session_x=tok"), None);
     assert_eq!(single_session_cookie(""), None);
+}
+
+/// Fails to read one of its own records, or neither.
+struct FailingRecords {
+    totp_change_fails: bool,
+    permit_record_fails: bool,
+}
+
+fn records_failure() -> error_stack::Report<KernelError> {
+    error_stack::Report::new(KernelError::Internal)
+}
+
+impl AssuranceRecords for FailingRecords {
+    async fn permit_record(&self, _: &str) -> error_stack::Result<AdminEntryRecord, KernelError> {
+        if self.permit_record_fails {
+            return Err(records_failure());
+        }
+        Ok(AdminEntryRecord::Absent)
+    }
+
+    async fn totp_change(&self, _: &str) -> error_stack::Result<TotpChange, KernelError> {
+        if self.totp_change_fails {
+            return Err(records_failure());
+        }
+        Ok(TotpChange::None)
+    }
+}
+
+/// A working identity provider in front of the records under test.
+struct Deps(FailingRecords);
+
+impl AssuranceSessionReader for Deps {
+    async fn read_session(&self, _: &str) -> Result<Option<AssuranceSession>, UpstreamError> {
+        Ok(None)
+    }
+}
+
+impl IdentityCredentialReader for Deps {
+    async fn read_credentials(&self, _: &str) -> Result<IdentityCredentials, UpstreamError> {
+        Ok(passkey())
+    }
+}
+
+impl DependOnAssuranceSessionReader for Deps {
+    type AssuranceSessionReader = Self;
+    fn assurance_session_reader(&self) -> &Self {
+        self
+    }
+}
+
+impl DependOnIdentityCredentialReader for Deps {
+    type IdentityCredentialReader = Self;
+    fn identity_credential_reader(&self) -> &Self {
+        self
+    }
+}
+
+impl DependOnAssuranceRecords for Deps {
+    type AssuranceRecords = FailingRecords;
+    fn assurance_records(&self) -> &FailingRecords {
+        &self.0
+    }
+}
+
+impl DependOnReauthWindow for Deps {
+    fn reauth_window(&self) -> ReauthWindow {
+        ReauthWindow::default()
+    }
+}
+
+#[tokio::test]
+async fn a_record_that_cannot_be_read_leaves_the_session_unjudged() {
+    // (o) The routes answer `Unavailable` with 503.
+    let mut current = session(&[(Passkey, 0)]);
+    let now = OffsetDateTime::now_utc();
+    current.authenticated_at = Some(now);
+    current.authentication_methods[0].completed_at = Some(now);
+    for (totp_change_fails, permit_record_fails, is_admin, judged) in [
+        (false, false, true, true),
+        (true, false, false, false),
+        (false, true, true, false),
+    ] {
+        let deps = Deps(FailingRecords {
+            totp_change_fails,
+            permit_record_fails,
+        });
+        let result = deps.assess_session(&current, is_admin).await;
+        match result {
+            Ok(_) => assert!(judged),
+            Err(error) => {
+                assert!(!judged);
+                assert_eq!(error, AssuranceError::Unavailable);
+            }
+        }
+    }
 }

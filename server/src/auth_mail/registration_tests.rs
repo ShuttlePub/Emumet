@@ -28,6 +28,10 @@ async fn stack() -> Stack {
 }
 
 async fn stack_with_kratos(kratos: String) -> Stack {
+    stack_allowing(kratos, IpAddr::from(Ipv4Addr::LOCALHOST)).await
+}
+
+async fn stack_allowing(kratos: String, permit_peer: IpAddr) -> Stack {
     kernel::ensure_generator_initialized();
     let iso = IsolatedDatabase::create().await;
     let database: PostgresDatabase = iso.database.clone();
@@ -47,7 +51,7 @@ async fn stack_with_kratos(kratos: String) -> Stack {
         courier_secret: COURIER_SECRET.to_string(),
         permit_secret: PERMIT_SECRET.to_string(),
         courier_peers: vec![IpAddr::from(Ipv4Addr::LOCALHOST)],
-        permit_peers: vec![IpAddr::from(Ipv4Addr::LOCALHOST)],
+        permit_peers: vec![permit_peer],
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -237,6 +241,27 @@ async fn auth_mail_registration_notices_answer_by_registration_and_permit() {
             .0;
         assert_eq!(status, 400, "{body}");
     }
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn auth_mail_registration_paths_reject_peers_outside_the_allowlist() {
+    let stack = stack_allowing(
+        "http://localhost:65535".to_string(),
+        IpAddr::from(Ipv4Addr::new(192, 0, 2, 1)),
+    )
+    .await;
+    for (path, body) in [
+        (SOURCES, json!({ "source_hash": "a" })),
+        (
+            NOTICES,
+            json!({ "permit_id": "0".repeat(32), "recipient": "a@mail.example" }),
+        ),
+    ] {
+        let status = post(stack.addr, path, Some(PERMIT_SECRET), &body).await.0;
+        assert_eq!(status, 403, "{path}");
+    }
+    assert_eq!(stack.rows("a").await, 0);
 }
 
 #[test]
