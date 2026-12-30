@@ -1,4 +1,3 @@
-use crate::kratos::KratosRegistrationFlowDirectory;
 use application::key_ops::pool::KeyOpsPools;
 use application::key_ops::runtime::{DependOnKeyRuntime, KeyRuntime};
 use driver::crypto::{
@@ -10,6 +9,7 @@ use driver::http_signing::{HttpSignatureVerifierImpl, HttpSignerImpl};
 use driver::hydra::HydraAdminClient;
 use driver::keto::KetoClient;
 use driver::kratos::KratosSessionClient;
+use driver::kratos_admin::KratosAdminClient;
 use driver::link_consent_seal::HmacLinkConsentSealer;
 use driver::profile_delivery::{HttpProfileDeliverySender, HttpRemoteActorResolver};
 #[cfg(test)]
@@ -17,6 +17,10 @@ use driver::registration_protection::SmtpSettings;
 use driver::registration_protection::{HttpTurnstileVerifier, SmtpEmailTransport};
 use driver::storage::{NoopProfileMediaCopyGateway, S3ImageStorage};
 use driver::webhook::{AeadWebhookSecretCipher, HttpWebhookSender};
+use kernel::interfaces::auth_assurance::{
+    DependOnAssuranceRecords, DependOnAssuranceSessionReader, DependOnIdentityCredentialReader,
+    DependOnReauthWindow, DependOnRegisteredIdentifierLookup, NoAssuranceRecords, ReauthWindow,
+};
 use kernel::interfaces::config::{
     DependOnHydraAuthorizeEndpoint, DependOnPublicBaseUrl, HydraAuthorizeEndpoint, PublicBaseUrl,
 };
@@ -32,11 +36,11 @@ use kernel::interfaces::login_consent::{
 };
 use kernel::interfaces::permission::{DependOnPermissionChecker, DependOnPermissionWriter};
 use kernel::interfaces::repository::{
-    DependOnEmailTransport, DependOnProfileDeliverySender, DependOnRegistrationFlowDirectory,
-    DependOnRegistrationProtectionPolicy, DependOnRemoteActorResolver, DependOnTurnstileVerifier,
-    DependOnWebhookSecretCipher, DependOnWebhookSender,
+    DependOnEmailTransport, DependOnProfileDeliverySender, DependOnRegistrationProtectionPolicy,
+    DependOnRemoteActorResolver, DependOnTurnstileVerifier, DependOnWebhookSecretCipher,
+    DependOnWebhookSender,
 };
-use kernel::prelude::entity::{EmailChallengePolicy, ReadinessPolicy};
+use kernel::prelude::entity::ReadinessPolicy;
 use kernel::KernelError;
 use std::sync::Arc;
 
@@ -64,6 +68,9 @@ pub struct AppModule {
     post_relay_inbox_enabled: bool,
     hydra_admin_client: HydraAdminClient,
     kratos_session_client: KratosSessionClient,
+    kratos_admin_client: KratosAdminClient,
+    assurance_records: NoAssuranceRecords,
+    reauth_window: ReauthWindow,
     keto_client: KetoClient,
     image_storage: S3ImageStorage,
     profile_media_copy_gateway: NoopProfileMediaCopyGateway,
@@ -71,9 +78,7 @@ pub struct AppModule {
     webhook_secret_cipher: AeadWebhookSecretCipher,
     turnstile_verifier: HttpTurnstileVerifier,
     email_transport: SmtpEmailTransport,
-    registration_flow_directory: KratosRegistrationFlowDirectory,
     readiness_policy: ReadinessPolicy,
-    email_challenge_policy: EmailChallengePolicy,
     profile_delivery_sender: HttpProfileDeliverySender,
     remote_actor_resolver: HttpRemoteActorResolver,
     enforcement_probe: driver::registration_enforcement_probe::HttpKratosEnforcementProbe,
@@ -108,9 +113,8 @@ fn positive_secs_from_env(key: &str) -> Option<i64> {
         .filter(|value| *value > 0)
 }
 
-/// 鮮度・TTL・rate limit のうち運用で調整する値だけ環境変数で上書きできる (既定値と根拠は
-/// docs/registration-protection-readiness.md)。
-fn registration_protection_policies_from_env() -> (ReadinessPolicy, EmailChallengePolicy) {
+/// 鮮度の値だけ環境変数で上書きできる (既定値と根拠は docs/registration-protection-readiness.md)。
+fn readiness_policy_from_env() -> ReadinessPolicy {
     let mut readiness = ReadinessPolicy::default();
     if let Some(secs) = positive_secs_from_env("REGISTRATION_PROTECTION_SUCCESS_TTL_SECS") {
         readiness.success_ttl = time::Duration::seconds(secs);
@@ -118,14 +122,24 @@ fn registration_protection_policies_from_env() -> (ReadinessPolicy, EmailChallen
     if let Some(secs) = positive_secs_from_env("REGISTRATION_PROTECTION_PROBE_MAX_AGE_SECS") {
         readiness.probe_max_age = time::Duration::seconds(secs);
     }
-    let mut email = EmailChallengePolicy::default();
-    if let Some(secs) = positive_secs_from_env("REGISTRATION_PROOF_REUSE_WINDOW_SECS") {
-        email.proof_reuse_window = time::Duration::seconds(secs);
-    }
-    if let Some(limit) = positive_secs_from_env("REGISTRATION_EMAIL_MAX_PER_SOURCE_HOUR") {
-        email.limits.source_per_hour = limit;
-    }
-    (readiness, email)
+    readiness
+}
+
+/// `AUTH_REAUTH_WINDOW_SECS` shortens how long an identity counts as recently verified (test
+/// stacks only). It can never lengthen it.
+fn reauth_window_from_env() -> ReauthWindow {
+    let Ok(value) = dotenvy::var("AUTH_REAUTH_WINDOW_SECS") else {
+        return ReauthWindow::default();
+    };
+    value
+        .trim()
+        .parse()
+        .ok()
+        .and_then(ReauthWindow::from_secs)
+        .unwrap_or_else(|| {
+            tracing::warn!("AUTH_REAUTH_WINDOW_SECS is not within 1..=900, using 900");
+            ReauthWindow::default()
+        })
 }
 
 /// The public authorization endpoint a link consent can be continued at (D121): `HYDRA_ISSUER_URL`,
@@ -200,6 +214,8 @@ impl AppModule {
             dotenvy::var("HYDRA_ADMIN_URL").unwrap_or_else(|_| "http://localhost:4445".to_string());
         let kratos_public_url = dotenvy::var("KRATOS_PUBLIC_URL")
             .unwrap_or_else(|_| "http://localhost:4433".to_string());
+        let kratos_admin_url = dotenvy::var("KRATOS_ADMIN_URL")
+            .unwrap_or_else(|_| "http://localhost:4434/".to_string());
         let keto_read_url =
             dotenvy::var("KETO_READ_URL").unwrap_or_else(|_| "http://localhost:4466".to_string());
         let keto_write_url =
@@ -215,9 +231,7 @@ impl AppModule {
             KeyOpsPools::at_startup(),
         );
         let image_storage = S3ImageStorage::from_env().await?;
-        let (readiness_policy, email_challenge_policy) =
-            registration_protection_policies_from_env();
-        let registration_flow_directory = KratosRegistrationFlowDirectory::new(&kratos_public_url);
+        let readiness_policy = readiness_policy_from_env();
 
         Ok(Self {
             home_origin_policy: driver::home_origin::HomeOriginAllowlist::from_env()?,
@@ -238,6 +252,9 @@ impl AppModule {
             hydra_authorize_endpoint: hydra_authorize_endpoint_from_env(),
             hydra_admin_client: HydraAdminClient::new(hydra_admin_url),
             kratos_session_client: KratosSessionClient::new(kratos_public_url),
+            kratos_admin_client: KratosAdminClient::new(kratos_admin_url),
+            assurance_records: NoAssuranceRecords,
+            reauth_window: reauth_window_from_env(),
             keto_client: KetoClient::new(keto_read_url, keto_write_url),
             image_storage,
             profile_media_copy_gateway: NoopProfileMediaCopyGateway,
@@ -245,9 +262,7 @@ impl AppModule {
             webhook_secret_cipher: AeadWebhookSecretCipher::from_env(),
             turnstile_verifier: HttpTurnstileVerifier::from_env(),
             email_transport: SmtpEmailTransport::from_env(),
-            registration_flow_directory,
             readiness_policy,
-            email_challenge_policy,
             profile_delivery_sender: profile_delivery_sender(),
             remote_actor_resolver: remote_actor_resolver(),
             enforcement_probe:
@@ -310,7 +325,6 @@ impl AppModule {
         let image_storage = S3ImageStorage::from_env().await?;
         let public_base_url =
             dotenvy::var("PUBLIC_BASE_URL").unwrap_or_else(|_| "http://localhost:8080".to_string());
-        let registration_flow_directory = KratosRegistrationFlowDirectory::new(&kratos_public_url);
         let module = Self {
             home_origin_policy: driver::home_origin::HomeOriginAllowlist::from_env()?,
             post_relay_inbox_database: pgpool.inbox_intake_pool(),
@@ -329,7 +343,11 @@ impl AppModule {
             public_base_url: PublicBaseUrl::new(public_base_url),
             hydra_authorize_endpoint: hydra_authorize_endpoint_from_env(),
             hydra_admin_client: HydraAdminClient::new(hydra_admin_url),
+            // A fake Kratos serves the public and the admin API from one address.
+            kratos_admin_client: KratosAdminClient::new(kratos_public_url.clone()),
             kratos_session_client: KratosSessionClient::new(kratos_public_url),
+            assurance_records: NoAssuranceRecords,
+            reauth_window: ReauthWindow::default(),
             keto_client: KetoClient::new(keto_read_url, keto_write_url),
             image_storage,
             profile_media_copy_gateway: NoopProfileMediaCopyGateway,
@@ -343,9 +361,7 @@ impl AppModule {
             email_transport: SmtpEmailTransport::new(SmtpSettings::from_source(
                 &driver::registration_protection::EnvSource::new(),
             )),
-            registration_flow_directory,
             readiness_policy: ReadinessPolicy::default(),
-            email_challenge_policy: EmailChallengePolicy::default(),
             profile_delivery_sender: HttpProfileDeliverySender::new(),
             remote_actor_resolver: HttpRemoteActorResolver::new(),
             enforcement_probe:
@@ -552,6 +568,40 @@ impl DependOnIdentitySessionVerifier for AppModule {
     }
 }
 
+impl DependOnAssuranceSessionReader for AppModule {
+    type AssuranceSessionReader = KratosSessionClient;
+    fn assurance_session_reader(&self) -> &Self::AssuranceSessionReader {
+        &self.kratos_session_client
+    }
+}
+
+impl DependOnIdentityCredentialReader for AppModule {
+    type IdentityCredentialReader = KratosAdminClient;
+    fn identity_credential_reader(&self) -> &Self::IdentityCredentialReader {
+        &self.kratos_admin_client
+    }
+}
+
+impl DependOnRegisteredIdentifierLookup for AppModule {
+    type RegisteredIdentifierLookup = KratosAdminClient;
+    fn registered_identifier_lookup(&self) -> &Self::RegisteredIdentifierLookup {
+        &self.kratos_admin_client
+    }
+}
+
+impl DependOnAssuranceRecords for AppModule {
+    type AssuranceRecords = NoAssuranceRecords;
+    fn assurance_records(&self) -> &Self::AssuranceRecords {
+        &self.assurance_records
+    }
+}
+
+impl DependOnReauthWindow for AppModule {
+    fn reauth_window(&self) -> ReauthWindow {
+        self.reauth_window
+    }
+}
+
 impl DependOnPermissionChecker for AppModule {
     type PermissionChecker = KetoClient;
     fn permission_checker(&self) -> &Self::PermissionChecker {
@@ -648,21 +698,9 @@ impl kernel::interfaces::repository::DependOnAuthMailTransport for AppModule {
     }
 }
 
-impl DependOnRegistrationFlowDirectory for AppModule {
-    type RegistrationFlowDirectory = KratosRegistrationFlowDirectory;
-
-    fn registration_flow_directory(&self) -> &Self::RegistrationFlowDirectory {
-        &self.registration_flow_directory
-    }
-}
-
 impl DependOnRegistrationProtectionPolicy for AppModule {
     fn readiness_policy(&self) -> ReadinessPolicy {
         self.readiness_policy
-    }
-
-    fn email_challenge_policy(&self) -> EmailChallengePolicy {
-        self.email_challenge_policy
     }
 }
 
@@ -736,7 +774,14 @@ impl AppModule {
         kratos_public_url: String,
     ) -> Self {
         self.hydra_admin_client = HydraAdminClient::new(hydra_admin_url);
+        self.kratos_admin_client = KratosAdminClient::new(kratos_public_url.clone());
         self.kratos_session_client = KratosSessionClient::new(kratos_public_url);
+        self
+    }
+
+    /// For a real Kratos, whose admin API has its own address.
+    pub(crate) fn with_kratos_admin_url(mut self, kratos_admin_url: String) -> Self {
+        self.kratos_admin_client = KratosAdminClient::new(kratos_admin_url);
         self
     }
 }

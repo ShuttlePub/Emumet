@@ -159,11 +159,20 @@ pub trait RegistrationEnforcementProbeClient: Sync + Send + 'static {
         mode: EnforcementProbeMode,
     ) -> impl Future<Output = error_stack::Result<EnforcementProbeFlow, KernelError>> + Send;
 
-    /// True only for the structured, parsed guard denial in the public registration response.
-    fn submit(
+    /// First step of the code registration: true when Kratos reports that it sent the code.
+    fn request_code(
         &self,
         flow: &EnforcementProbeFlow,
         probe_id: &EnforcementProbeId,
+    ) -> impl Future<Output = error_stack::Result<bool, KernelError>> + Send;
+
+    /// Second step. True only for the structured, parsed guard denial in the public registration
+    /// response.
+    fn submit_code(
+        &self,
+        flow: &EnforcementProbeFlow,
+        probe_id: &EnforcementProbeId,
+        code: &str,
     ) -> impl Future<Output = error_stack::Result<bool, KernelError>> + Send;
 
     fn created_identities(

@@ -39,7 +39,8 @@ fn valid_body() -> serde_json::Value {
         "flow_id": "f68e7ed2-b053-430d-acba-22883c94c998",
         "flow_type": "api",
         "email": "test@example.com",
-        "email_proof": "secret-proof",
+        "method": "code",
+        "email_verified": true,
         "bot_token": "secret-token"
     })
 }
@@ -90,7 +91,7 @@ async fn hook_returns_only_empty_204_or_structured_403_without_sensitive_context
             let messages: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(messages["messages"][0]["instance_ptr"], "#/");
             let text = String::from_utf8_lossy(&body);
-            for sensitive in [SECRET, "secret-proof", "secret-token", "test@example.com"] {
+            for sensitive in [SECRET, "secret-token", "test@example.com"] {
                 assert!(!text.contains(sensitive));
             }
         }
@@ -109,6 +110,20 @@ async fn hook_authentication_peer_allowlist_and_strict_context_fail_closed() {
     flow["flow_id"] = "invalid-flow".into();
     let mut kind = valid_body();
     kind["flow_type"] = "login".into();
+    // Bodies of the hook before v2, and incomplete or mistyped v2 bodies.
+    let mut proof = valid_body();
+    proof["email_proof"] = "secret-proof".into();
+    let mut no_method = valid_body();
+    no_method.as_object_mut().unwrap().remove("method");
+    let mut other_method = valid_body();
+    other_method["method"] = "password".into();
+    let mut no_verified = valid_body();
+    no_verified
+        .as_object_mut()
+        .unwrap()
+        .remove("email_verified");
+    let mut text_verified = valid_body();
+    text_verified["email_verified"] = "true".into();
     for (secret, peer, body) in [
         (None, "127.0.0.1:1", valid_body().to_string()),
         (Some("incorrect"), "127.0.0.1:1", valid_body().to_string()),
@@ -117,6 +132,11 @@ async fn hook_authentication_peer_allowlist_and_strict_context_fail_closed() {
         (Some(SECRET), "127.0.0.1:1", credentials.to_string()),
         (Some(SECRET), "127.0.0.1:1", flow.to_string()),
         (Some(SECRET), "127.0.0.1:1", kind.to_string()),
+        (Some(SECRET), "127.0.0.1:1", proof.to_string()),
+        (Some(SECRET), "127.0.0.1:1", no_method.to_string()),
+        (Some(SECRET), "127.0.0.1:1", other_method.to_string()),
+        (Some(SECRET), "127.0.0.1:1", no_verified.to_string()),
+        (Some(SECRET), "127.0.0.1:1", text_verified.to_string()),
         (Some(SECRET), "127.0.0.1:1", "{".into()),
         (Some(SECRET), "127.0.0.1:1", "x".repeat(16385)),
     ] {

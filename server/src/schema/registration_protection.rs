@@ -6,36 +6,6 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use utoipa::ToSchema;
 
-#[derive(Deserialize, ToSchema)]
-pub struct CreateEmailChallengeRequest {
-    /// 所有を確認したいメールアドレス (ASCII。trim・小文字化して扱う)。
-    pub email: String,
-    /// 進行中の registration flow の ID (Kratos の flow.id)。challenge はこの flow に束縛される。
-    pub flow_id: String,
-}
-
-#[derive(Debug, Serialize, ToSchema)]
-pub struct EmailChallengeResponse {
-    /// code 確認 (`/confirm`) に使う opaque な challenge ID。
-    pub challenge_id: String,
-    #[serde(with = "time::serde::rfc3339")]
-    pub expires_at: OffsetDateTime,
-}
-
-#[derive(Deserialize, ToSchema)]
-pub struct ConfirmEmailChallengeRequest {
-    /// メールで届いた code。
-    pub code: String,
-}
-
-#[derive(Serialize, ToSchema)]
-pub struct EmailProofResponse {
-    /// 登録時に `transient_payload.email_proof` として渡す opaque proof (一度だけ表示される)。
-    pub proof: String,
-    #[serde(with = "time::serde::rfc3339")]
-    pub expires_at: OffsetDateTime,
-}
-
 #[derive(Debug, Serialize, ToSchema)]
 pub struct LastCheckResponse {
     #[serde(with = "time::serde::rfc3339")]

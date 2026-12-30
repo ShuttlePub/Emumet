@@ -109,7 +109,7 @@ impl HttpKratosEnforcementProbe {
             .flatten()
             .unwrap_or_default();
         let generation = digest(&format!(
-            "kratos-password-pre-persist-negative-v1\n{}",
+            "kratos-code-pre-persist-negative-v1\n{}",
             targets
                 .iter()
                 .map(|t| t.key.as_str())
@@ -138,6 +138,42 @@ impl HttpKratosEnforcementProbe {
 
     fn url(base: &Url, path: &str) -> error_stack::Result<Url, KernelError> {
         base.join(path).map_err(|_| failure())
+    }
+
+    /// The `code` method of the flow: without `code` Kratos mails one, with it Kratos registers.
+    async fn submit_registration(
+        &self,
+        flow: &EnforcementProbeFlow,
+        probe_id: &EnforcementProbeId,
+        code: Option<&str>,
+    ) -> error_stack::Result<Response, KernelError> {
+        let target = self.target(&flow.target_key)?;
+        let mut url = Self::url(&target.public, "self-service/registration")?;
+        url.query_pairs_mut().append_pair("flow", &flow.flow_id);
+        let mut body = json!({
+            "method": "code",
+            "traits": {"email": probe_id.email()},
+            "transient_payload": {"registration_probe_id": probe_id.as_str()}
+        });
+        if let Some(code) = code {
+            body["code"] = json!(code);
+        }
+        if let Some(csrf) = &flow.csrf_token {
+            body["csrf_token"] = json!(csrf);
+        }
+        let mut request = self
+            .client
+            .post(url)
+            .header(header::ACCEPT, "application/json")
+            .json(&body);
+        // Native API flows must not acquire browser CSRF semantics via Origin.
+        if flow.mode == EnforcementProbeMode::Browser {
+            request = request.header(header::ORIGIN, target.public.origin().ascii_serialization());
+        }
+        if let Some(cookie) = &flow.csrf_cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        request.send().await.map_err(|_| failure())
     }
 
     fn valid_identity_id(id: &str) -> bool {
@@ -203,12 +239,10 @@ impl RegistrationEnforcementProbeClient for HttpKratosEnforcementProbe {
         }
         let nodes = body["ui"]["nodes"].as_array().ok_or_else(failure)?;
         // Profile is the credential-selection screen, not a credential registration strategy.
-        if nodes.iter().any(|node| {
-            !matches!(
-                node["group"].as_str(),
-                Some("default" | "profile" | "password")
-            )
-        }) {
+        if nodes
+            .iter()
+            .any(|node| !matches!(node["group"].as_str(), Some("default" | "profile")))
+        {
             return Err(failure());
         }
         let csrf = nodes
@@ -228,38 +262,26 @@ impl RegistrationEnforcementProbeClient for HttpKratosEnforcementProbe {
         })
     }
 
-    async fn submit(
+    async fn request_code(
         &self,
         flow: &EnforcementProbeFlow,
         probe_id: &EnforcementProbeId,
     ) -> error_stack::Result<bool, KernelError> {
-        let target = self.target(&flow.target_key)?;
-        let mut url = Self::url(&target.public, "self-service/registration")?;
-        url.query_pairs_mut().append_pair("flow", &flow.flow_id);
-        let mut body = json!({
-            "method": "password",
-            // Independent entropy: reusing the email nonce here triggers Kratos'
-            // identifier-similarity password policy before the pre-persist hook.
-            "password": format!("Canary-only-{:032x}-x9!Z", rand::random::<u128>()),
-            "traits": {"email": probe_id.email()},
-            "transient_payload": {"registration_probe_id": probe_id.as_str()}
-        });
-        if let Some(csrf) = &flow.csrf_token {
-            body["csrf_token"] = json!(csrf);
+        let response = self.submit_registration(flow, probe_id, None).await?;
+        if response.status() != reqwest::StatusCode::BAD_REQUEST {
+            return Ok(false);
         }
-        let mut request = self
-            .client
-            .post(url)
-            .header(header::ACCEPT, "application/json")
-            .json(&body);
-        // Native API flows must not acquire browser CSRF semantics via Origin.
-        if flow.mode == EnforcementProbeMode::Browser {
-            request = request.header(header::ORIGIN, target.public.origin().ascii_serialization());
-        }
-        if let Some(cookie) = &flow.csrf_cookie {
-            request = request.header(header::COOKIE, cookie);
-        }
-        let response = request.send().await.map_err(|_| failure())?;
+        let body = bounded_json(response).await?;
+        Ok(body["state"].as_str() == Some("sent_email"))
+    }
+
+    async fn submit_code(
+        &self,
+        flow: &EnforcementProbeFlow,
+        probe_id: &EnforcementProbeId,
+        code: &str,
+    ) -> error_stack::Result<bool, KernelError> {
+        let response = self.submit_registration(flow, probe_id, Some(code)).await?;
         if response.status() != reqwest::StatusCode::BAD_REQUEST {
             return Ok(false);
         }

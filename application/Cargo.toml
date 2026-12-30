@@ -28,6 +28,7 @@ httpdate = "1"
 url = "2.5"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 blurhash = "0.2.3"
+futures = { version = "0.3", default-features = false, features = ["alloc"] }
 
 kernel = { path = "../kernel" }
 

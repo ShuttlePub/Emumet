@@ -2,6 +2,7 @@
 //! level, which includes the cumulative-timings "metrics" line), the relay tables other than the
 //! protected body store, the operator command output or the stored counters.
 use super::db::eventually;
+use super::mail_code::shows_code;
 use super::operator::run_cli;
 use super::receiver::Behavior;
 use super::world::*;
@@ -26,10 +27,13 @@ async fn dump_tables(w: &World, skip_bodies: bool) -> String {
     out
 }
 
-fn assert_clean(what: &str, text: &str, secrets: &[(&str, String)]) {
+fn assert_clean(what: &str, text: &str, secrets: &[(&str, String)], codes: &[String]) {
     for (name, secret) in secrets {
         assert!(!secret.is_empty());
         assert!(!text.contains(secret.as_str()), "{what} leaks {name}");
+    }
+    for code in codes {
+        assert!(!shows_code(text, code), "{what} leaks a login code");
     }
 }
 
@@ -70,6 +74,12 @@ async fn case30_no_body_secret_or_actor_identifier_in_logs_audit_cli_or_counters
         202
     );
     w.receiver.wait_attempts(2, Duration::from_secs(30)).await;
+    // expedite only matches a job whose result is recorded (authorized_at IS NULL).
+    eventually("backoff recorded", Duration::from_secs(10), || async {
+        db.i64("SELECT coalesce(max(total_attempts),0)::bigint FROM post_relay_jobs").await >= 1
+            && db.i64("SELECT count(*) FROM post_relay_jobs WHERE lease_until IS NULL AND authorized_at IS NULL").await == 1
+    })
+    .await;
     super::delivery::expedite(&w).await;
     w.receiver.wait_accepted(2, Duration::from_secs(30)).await;
     w.receipts_gone().await;
@@ -139,28 +149,34 @@ async fn case30_no_body_secret_or_actor_identifier_in_logs_audit_cli_or_counters
             "master key password",
             String::from_utf8_lossy(super::emumet::MASTER_PASSWORD).to_string(),
         ),
-        ("Kratos password", super::ory::PASSWORD.to_string()),
         ("private key PEM", "PRIVATE KEY".to_string()),
         ("outer HTTP signature", signature_value),
         ("remote actor id", w.peer.actor.clone()),
         ("remote key id", w.peer.key_id.clone()),
     ]);
+    let codes = super::ory::login_codes(&a.user.email);
+    assert!(!codes.is_empty(), "no login code to look for");
     let log = w.server.logs();
     assert!(
         log.contains("post relay cumulative timings") || log.len() > 1000,
         "debug log is present"
     );
-    assert_clean("server log", &log, &secrets);
+    assert_clean("server log", &log, &secrets, &codes);
     // Tables: bodies still hold the quarantined body until discard; after discard none remain.
     assert_eq!(db.count("post_relay_bodies").await, 0);
-    assert_clean("relay tables", &dump_tables(&w, false).await, &secrets);
+    assert_clean(
+        "relay tables",
+        &dump_tables(&w, false).await,
+        &secrets,
+        &codes,
+    );
     for (name, text) in [
         ("preview stdout", &preview.stdout),
         ("preview stderr", &preview.stderr),
         ("discard stdout", &discard.stdout),
         ("discard stderr", &discard.stderr),
     ] {
-        assert_clean(name, text, &secrets);
+        assert_clean(name, text, &secrets, &codes);
     }
     // Quarantined state, before discard, is scanned too: no body outside the protected store.
     w.receiver.set_default(Behavior::Status(400));
@@ -181,11 +197,15 @@ async fn case30_no_body_secret_or_actor_identifier_in_logs_audit_cli_or_counters
         "relay tables (body store excluded)",
         &dump_tables(&w, true).await,
         &extra,
+        &[],
     );
-    assert_clean("server log (quarantined)", &w.server.logs(), &extra);
+    assert_clean("server log (quarantined)", &w.server.logs(), &extra, &[]);
     let counters: String = sqlx::query_scalar("SELECT x::text FROM post_relay_counters x")
         .fetch_one(&db.iso.pool)
         .await
         .unwrap();
     assert!(counters.starts_with("(t,"), "{counters}");
+    // The server has no canary target: nothing was sent to a Kratos (checked on the isolated
+    // database, which is gone once the world is dropped).
+    assert_eq!(db.count("registration_enforcement_canaries").await, 0);
 }

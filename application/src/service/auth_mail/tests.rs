@@ -1,22 +1,26 @@
 //! 認証メール (E4) の use case の試験。permit・到着・outbox・lease・readiness・掃除は実 PostgreSQL
 //! (試験ごとの独立 DB)、SMTP・Turnstile・Kratos は fake。`DATABASE_URL` がなければ DB の試験は skip される。
 
+use super::registration::{NoticeOutcome, RegistrationMailUseCase};
 use super::*;
 use driver::database::isolated_db::IsolatedDatabase;
 use driver::database::PostgresDatabase;
+use kernel::interfaces::auth_assurance::{
+    DependOnRegisteredIdentifierLookup, RegisteredIdentifierLookup,
+};
 use kernel::interfaces::database::{
     DatabaseConnection, DependOnTransactionManager, TransactionManager,
 };
+use kernel::interfaces::login_consent::{UpstreamError, UpstreamErrorKind};
 use kernel::interfaces::repository::{
     AuthMailDelivery, AuthMailFailureDiagnostic, BotTokenCheck, DependOnEmailTransport,
-    DependOnRegistrationFlowDirectory, DependOnRegistrationProtectionPolicy,
-    DependOnRegistrationProtectionRepository, DependOnTurnstileVerifier, EmailTransport,
-    RegistrationFlowDirectory, RegistrationFlowStatus, RegistrationProtectionRepository,
-    RenderedMail, SendPurpose, TurnstileVerifier,
+    DependOnRegistrationProtectionPolicy, DependOnRegistrationProtectionRepository,
+    DependOnTurnstileVerifier, EmailTransport, RegistrationProtectionRepository, RenderedMail,
+    SendPurpose, TurnstileVerifier,
 };
 use kernel::prelude::entity::{
-    CheckStage, ConfigGeneration, EmailChallengePolicy, ProtectionConfigSnapshot,
-    ProtectionProvider, ProviderResult, ReadinessPolicy, ReasonCode, TransportClass,
+    CheckStage, ConfigGeneration, ProtectionConfigSnapshot, ProtectionProvider, ProviderResult,
+    ReadinessPolicy, ReasonCode, TransportClass,
 };
 use kernel::test_utils::LogCapture;
 use sqlx::PgPool;
@@ -115,19 +119,6 @@ impl EmailTransport for FakeEmail {
     }
 }
 
-#[derive(Clone)]
-struct FakeFlows;
-
-impl RegistrationFlowDirectory for FakeFlows {
-    async fn lookup(
-        &self,
-        _flow_id: &str,
-        _browser_cookie: Option<&str>,
-    ) -> error_stack::Result<RegistrationFlowStatus, KernelError> {
-        Ok(RegistrationFlowStatus::NotUsable)
-    }
-}
-
 /// 送信の fake。`script` の結果を順に返し、呼び出しを記録する。
 #[derive(Clone)]
 struct FakeMail {
@@ -200,13 +191,26 @@ impl AuthMailTransport for FakeMail {
     }
 }
 
+/// `None` は照会の失敗。
+#[derive(Clone)]
+struct FakeLookup(Arc<Mutex<Option<bool>>>);
+
+impl RegisteredIdentifierLookup for FakeLookup {
+    async fn is_registered(&self, _identifier: &str) -> Result<bool, UpstreamError> {
+        self.0
+            .lock()
+            .unwrap()
+            .ok_or_else(|| UpstreamError::new(UpstreamErrorKind::Unreachable, "unreachable"))
+    }
+}
+
 #[derive(Clone)]
 struct Module {
     db: PostgresDatabase,
     turnstile: FakeTurnstile,
     email: FakeEmail,
-    flows: FakeFlows,
     mail: FakeMail,
+    lookup: FakeLookup,
 }
 
 kernel::impl_database_delegation!(Module, db, PostgresDatabase);
@@ -225,19 +229,16 @@ impl DependOnEmailTransport for Module {
     }
 }
 
-impl DependOnRegistrationFlowDirectory for Module {
-    type RegistrationFlowDirectory = FakeFlows;
-    fn registration_flow_directory(&self) -> &FakeFlows {
-        &self.flows
+impl DependOnRegisteredIdentifierLookup for Module {
+    type RegisteredIdentifierLookup = FakeLookup;
+    fn registered_identifier_lookup(&self) -> &FakeLookup {
+        &self.lookup
     }
 }
 
 impl DependOnRegistrationProtectionPolicy for Module {
     fn readiness_policy(&self) -> ReadinessPolicy {
         ReadinessPolicy::default()
-    }
-    fn email_challenge_policy(&self) -> EmailChallengePolicy {
-        EmailChallengePolicy::default()
     }
 }
 
@@ -276,8 +277,8 @@ impl Fixture {
             email: FakeEmail {
                 snapshot: snapshot(Protection::Email, "e1"),
             },
-            flows: FakeFlows,
             mail: FakeMail::new(),
+            lookup: FakeLookup(Arc::new(Mutex::new(Some(true)))),
         };
         Self { module, iso }
     }
@@ -1657,4 +1658,144 @@ async fn auth_mail_cleanup_settles_overdue_sending_rows_and_leaves_live_ones() {
             ("pending".to_string(), None),
         ]
     );
+}
+
+// ---- 登録済みの案内 (E5) ----------------------------------------------------------------------
+
+async fn notify(f: &Fixture, permit_id: &str, to: &NormalizedEmail) -> NoticeOutcome {
+    f.module
+        .notify_registered(permit_id, to, REMAINING)
+        .await
+        .unwrap()
+}
+
+#[test]
+fn auth_mail_registration_exists_template_matches_the_snapshot() {
+    let mail = template::render_registration_exists("emumet.example");
+    assert_eq!(mail.subject, "このアドレスは登録済みです");
+    assert_eq!(mail.text, include_str!("snapshots/registration-exists.txt"));
+    assert_eq!(
+        mail.html,
+        include_str!("snapshots/registration-exists.html")
+    );
+    for host in ["localhost", "localhost:3000"] {
+        let local = template::render_registration_exists(host);
+        assert!(local.text.contains(&format!("http://{host}/login")));
+        assert!(local
+            .html
+            .contains(&format!("href=\"http://{host}/login\"")));
+    }
+    let other = template::render_registration_exists("localhost.example");
+    assert!(other.text.contains("https://localhost.example/login"));
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn auth_mail_registration_notice_uses_the_permit_and_is_sent_without_a_code() {
+    let capture = LogCapture::start();
+    tracing::info!("capture self-check");
+    capture.assert_sees("capture self-check");
+    let f = Fixture::new().await;
+    f.open_registration_gate().await;
+    let to = email("taken");
+    let permit = f.allowed(AuthMailPurpose::Registration, &to).await;
+
+    assert_eq!(notify(&f, &permit, &to).await, NoticeOutcome::Notified);
+
+    assert_eq!(f.only_row().await, ("pending".into(), None));
+    assert_eq!(
+        f.count(
+            "SELECT count(*) FROM auth_mail_outbox o JOIN auth_mail_permits p USING (permit_id) \
+             WHERE o.kind = 'registration_exists' AND o.code IS NULL AND o.purpose = 'registration' \
+             AND o.code_expires_at = p.created_at + interval '600 seconds' \
+             AND p.consumed_at IS NOT NULL",
+        )
+        .await,
+        1
+    );
+    deliver_leased_auth_mail(&f.module, lease(&f).await)
+        .await
+        .unwrap();
+
+    assert_eq!(f.only_row().await, ("sent".into(), None));
+    assert_eq!(
+        f.count("SELECT count(*) FROM auth_mail_outbox WHERE recipient IS NULL")
+            .await,
+        1
+    );
+    let sent = f.module.mail.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, to.as_str());
+    assert_eq!(sent[0].1, template::render_registration_exists(HOST));
+    let logs = capture.text();
+    for secret in [to.as_str(), permit.as_str(), recipient_hash(&to).as_str()] {
+        assert!(!logs.contains(secret), "log leaks {secret}: {logs}");
+    }
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn auth_mail_registration_notice_writes_nothing_for_an_unregistered_address() {
+    let f = Fixture::new().await;
+    f.open_registration_gate().await;
+    let to = email("new");
+    let permit = f.allowed(AuthMailPurpose::Registration, &to).await;
+    *f.module.lookup.0.lock().unwrap() = Some(false);
+
+    assert_eq!(notify(&f, &permit, &to).await, NoticeOutcome::NotRegistered);
+    assert_eq!(f.count("SELECT count(*) FROM auth_mail_outbox").await, 0);
+    f.arrive(courier("registration_code_valid", &to, Some(&permit), None))
+        .await;
+    assert_eq!(f.only_row().await, ("pending".into(), None));
+
+    *f.module.lookup.0.lock().unwrap() = None;
+    assert!(f
+        .module
+        .notify_registered(&permit, &to, REMAINING)
+        .await
+        .is_err());
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn auth_mail_registration_notice_refuses_a_permit_it_cannot_use() {
+    let f = Fixture::new().await;
+    f.open_registration_gate().await;
+    let to = email("refused");
+    let permit = f.allowed(AuthMailPurpose::Registration, &to).await;
+    let login = f.allowed(AuthMailPurpose::Login, &email("login")).await;
+
+    for (permit_id, recipient) in [
+        ("not-a-permit", &to),
+        ("0123456789abcdef0123456789abcdef", &to),
+        (permit.as_str(), &email("someone-else")),
+        (login.as_str(), &email("login")),
+    ] {
+        assert_eq!(
+            notify(&f, permit_id, recipient).await,
+            NoticeOutcome::PermitRejected,
+            "{permit_id}"
+        );
+    }
+    assert_eq!(f.count("SELECT count(*) FROM auth_mail_outbox").await, 0);
+    assert_eq!(
+        f.count("SELECT count(*) FROM auth_mail_permits WHERE consumed_at IS NOT NULL")
+            .await,
+        0
+    );
+
+    f.age_permits(601).await;
+    assert_eq!(
+        notify(&f, &permit, &to).await,
+        NoticeOutcome::PermitRejected
+    );
+    assert_eq!(f.count("SELECT count(*) FROM auth_mail_outbox").await, 0);
+    f.age_permits(-3).await;
+    assert_eq!(notify(&f, &permit, &to).await, NoticeOutcome::Notified);
+    assert_eq!(
+        notify(&f, &permit, &to).await,
+        NoticeOutcome::PermitRejected,
+        "a used permit"
+    );
+    assert_eq!(f.count("SELECT count(*) FROM auth_mail_outbox").await, 1);
 }

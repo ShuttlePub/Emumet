@@ -12,9 +12,10 @@
     "flows": {
       "registration": {
         "enabled": true,
+        "lifespan": "1h",
         "ui_url": "http://localhost:3000/registration",
         "after": {
-          "password": {
+          "code": {
             "hooks": [
               {
                 "hook": "web_hook",
@@ -36,32 +37,103 @@
                   },
                   "emit_analytics_event": false
                 }
+              },
+              {
+                "hook": "session"
+              }
+            ]
+          },
+          "passkey": {
+            "hooks": [
+              {
+                "hook": "web_hook",
+                "config": {
+                  "url": "http://127.0.0.1:8081/registration/pre-persist",
+                  "method": "POST",
+                  "auth": {
+                    "type": "api_key",
+                    "config": {
+                      "name": "Authorization",
+                      "value": "__EMUMET_REGISTRATION_GUARD_BEARER__",
+                      "in": "header"
+                    }
+                  },
+                  "body": "file:///etc/config/kratos/registration-hook-passkey.jsonnet",
+                  "response": {
+                    "parse": true,
+                    "ignore": false
+                  },
+                  "emit_analytics_event": false
+                }
               }
             ]
           }
         }
       },
       "login": {
+        "lifespan": "1h",
         "ui_url": "http://localhost:3000/login"
+      },
+      "settings": {
+        "privileged_session_max_age": "15m",
+        "required_aal": "aal1"
+      },
+      "recovery": {
+        "enabled": false
+      },
+      "verification": {
+        "enabled": false
       }
     },
     "methods": {
       "password": {
-        "enabled": true
+        "enabled": false
+      },
+      "link": {
+        "enabled": false
+      },
+      "profile": {
+        "enabled": false
       },
       "code": {
         "enabled": true,
-        "passwordless_enabled": false
+        "passwordless_enabled": true,
+        "config": {
+          "lifespan": "10m"
+        }
       },
       "oidc": {
         "enabled": false
       },
       "passkey": {
-        "enabled": false
+        "enabled": true,
+        "config": {
+          "rp": {
+            "display_name": "Emumet",
+            "id": "localhost",
+            "origins": [
+              "http://localhost:3000"
+            ]
+          }
+        }
       },
       "webauthn": {
         "enabled": false
+      },
+      "totp": {
+        "enabled": true,
+        "config": {
+          "issuer": "Emumet"
+        }
+      },
+      "lookup_secret": {
+        "enabled": true
       }
+    }
+  },
+  "session": {
+    "whoami": {
+      "required_aal": "aal1"
     }
   },
   "identity": {
@@ -77,8 +149,22 @@
     "level": "info"
   },
   "courier": {
-    "smtp": {
-      "connection_uri": "smtp://localhost:1025/?skip_ssl_verify=true"
+    "delivery_strategy": "http",
+    "message_retries": 5,
+    "http": {
+      "request_config": {
+        "url": "http://127.0.0.1:8082/courier/messages",
+        "method": "POST",
+        "body": "file:///etc/config/kratos/courier.jsonnet",
+        "auth": {
+          "type": "api_key",
+          "config": {
+            "name": "Authorization",
+            "value": "__EMUMET_AUTH_MAIL_COURIER_BEARER__",
+            "in": "header"
+          }
+        }
+      }
     }
   }
 }

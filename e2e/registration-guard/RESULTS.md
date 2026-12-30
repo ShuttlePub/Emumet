@@ -1,5 +1,7 @@
 # 実証結果 — E15b
 
+> password の時代の独立した観測で、E3 (`auth-renewal-kratos`) 以降の設定の証拠ではない。今の RC-D の受入は [registration-enforcement](../registration-enforcement/README.md) の CI と [RESULTS.md](../registration-enforcement/RESULTS.md)。
+
 ## 実行条件と結論
 
 2026-11-10、**全 suite exit 0**。registration/regression **29ケース** + captcha schema拒否、

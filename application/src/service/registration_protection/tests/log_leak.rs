@@ -1,5 +1,5 @@
-//! 保護の経路 (確認コードの発行・検証・最終送信・bot token の検証・provider 障害・maintenance) は、
-//! 登録者のメールアドレス・確認コード・email proof・bot token・送信元アドレスを tracing に出さない。
+//! 保護の経路 (最終送信・bot token の検証・canary の配送・provider 障害・maintenance) は、
+//! 登録者のメールアドレス・確認コード・bot token・送信元アドレスを tracing に出さない。
 //! 実 PostgreSQL + fake provider。失敗・拒否・障害の経路を含めて全レベルのログを検査する。
 
 use super::*;
@@ -27,57 +27,24 @@ fn timeout_fault(at: OffsetDateTime) -> ProviderResult {
 
 #[test_with::env(DATABASE_URL)]
 #[tokio::test]
-async fn protection_flows_never_log_emails_codes_proofs_tokens_or_source_addresses() {
+async fn protection_flows_never_log_emails_codes_tokens_or_source_addresses() {
     let capture = LogCapture::start();
     let f = Fixture::new().await;
-    f.ready_for_issuing().await;
-    f.set_flow(FLOW, Duration::hours(1));
+    f.ready_and_open().await;
 
-    let issued = f
-        .module
-        .issue_registration_email_challenge(&f.issue_request(APPLICANT, FLOW, SOURCE))
-        .await
-        .unwrap();
-    let IssueOutcome::Issued { challenge_id, .. } = issued else {
-        panic!("{issued:?}");
-    };
-    let (sent_to, code) = f.last_sent();
-    assert_eq!(sent_to, APPLICANT.to_ascii_lowercase());
-    let wrong = if code == "00000000" {
-        "11111111"
-    } else {
-        "00000000"
-    };
-    for attempt in [wrong, "", "not-a-code"] {
-        let outcome = f
-            .module
-            .confirm_registration_email_challenge(&challenge_id, attempt)
-            .await
-            .unwrap();
-        assert!(matches!(outcome, ConfirmOutcome::Rejected));
-    }
-    let ConfirmOutcome::Confirmed { proof, .. } = f
-        .module
-        .confirm_registration_email_challenge(&challenge_id, &code)
-        .await
-        .unwrap()
-    else {
-        panic!("expected proof");
-    };
-
-    // 最終送信: 受理・bot token の不足・proof の不足・不正な proof。
-    for (proof_value, token) in [
-        (Some(proof.as_str()), Some(BOT_TOKEN)),
-        (Some(proof.as_str()), None),
-        (None, Some(BOT_TOKEN)),
-        (Some("not-a-proof-QQQQ7777"), Some(BAD_BOT_TOKEN)),
+    // 最終送信: 受理・bot token の不足・未確認のメール・不正な token。
+    for (email_verified, token) in [
+        (true, Some(BOT_TOKEN)),
+        (true, None),
+        (false, Some(BOT_TOKEN)),
+        (false, Some(BAD_BOT_TOKEN)),
     ] {
         let verdict = f
             .module
             .enforce_registration(RegistrationAttempt {
                 flow_id: FLOW,
                 email: APPLICANT,
-                email_proof: proof_value,
+                email_verified,
                 bot_token: token,
             })
             .await
@@ -91,17 +58,19 @@ async fn protection_flows_never_log_emails_codes_proofs_tokens_or_source_address
         .module
         .verify_registration_bot_token(BAD_BOT_TOKEN, Some(SOURCE))
         .await;
+    // 固定 canary への実送信 (確認コードを含むメール)。
+    f.module
+        .verify_registration_protection(&f.admin(), Protection::Email)
+        .await
+        .unwrap();
+    let (_, code) = f.last_sent();
 
-    // provider 障害 (メール送信・Siteverify の timeout) と、障害下の発行・検証・maintenance。
+    // provider 障害 (メール送信・Siteverify の timeout) と、障害下の検証・maintenance。
     let at = OffsetDateTime::now_utc();
-    *f.module.email.send.lock().unwrap() = timeout_fault(at);
+    *f.module.email.canary_send.lock().unwrap() = timeout_fault(at);
     *f.module.turnstile.verify.lock().unwrap() = timeout_fault(at);
     *f.module.email.probe.lock().unwrap() = timeout_fault(at);
     *f.module.turnstile.probe.lock().unwrap() = timeout_fault(at);
-    let _ = f
-        .module
-        .issue_registration_email_challenge(&f.issue_request(OTHER_APPLICANT, FLOW, SOURCE))
-        .await;
     let _ = f
         .module
         .verify_registration_bot_token(BOT_TOKEN, Some(SOURCE))
@@ -111,7 +80,7 @@ async fn protection_flows_never_log_emails_codes_proofs_tokens_or_source_address
         .enforce_registration(RegistrationAttempt {
             flow_id: FLOW,
             email: OTHER_APPLICANT,
-            email_proof: Some(proof.as_str()),
+            email_verified: true,
             bot_token: Some(BOT_TOKEN),
         })
         .await;
@@ -126,7 +95,6 @@ async fn protection_flows_never_log_emails_codes_proofs_tokens_or_source_address
         ("applicant local part", "leak.applicant"),
         ("second applicant email", OTHER_APPLICANT),
         ("confirmation code", code.as_str()),
-        ("email proof", proof.as_str()),
         ("bot token", BOT_TOKEN),
         ("rejected bot token", BAD_BOT_TOKEN),
         ("source address", SOURCE),

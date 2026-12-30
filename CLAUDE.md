@@ -55,7 +55,7 @@ Use `podman-compose up` (or `docker-compose up`) to start all required services:
 podman-compose up -d
 ```
 
-This starts: PostgreSQL, Redis, Ory Kratos, and Ory Hydra.
+This starts: PostgreSQL, Redis, Ory Kratos, Ory Hydra and mailpit.
 
 ### Manual startup (alternative)
 
@@ -72,8 +72,9 @@ Required for message queue (rikka-mq).
 
 - **Kratos** (identity management): http://localhost:4433 (public), http://localhost:4434 (admin)
   - Self-service registration enabled
-  - Identity schema: email + password
-  - Test user: testuser@example.com / testuser
+  - Sign-up and login with a mailed code or a passkey (no password); the codes arrive in mailpit: http://localhost:8025
+  - Test user: testuser@example.com (seeded without credentials, log in with a code)
+  - A database from the password era keeps the old test user: recreate the stack with `down -v`
 - **Hydra** (OAuth2/OIDC): http://localhost:4444 (public), http://localhost:4445 (admin)
   - Login/Consent Provider: Emumet server (GET /oauth2/login, GET/POST /oauth2/consent)
   - JWT issuer
@@ -87,6 +88,7 @@ Copy `.env.example` to `.env`:
 - `HYDRA_ISSUER_URL` — Hydra public URL for JWT validation (default: http://localhost:4444/)
 - `HYDRA_ADMIN_URL` — Hydra admin URL for Login/Consent API (default: http://localhost:4445/)
 - `KRATOS_PUBLIC_URL` — Kratos public URL for session verification (default: http://localhost:4433/)
+- `KRATOS_ADMIN_URL` — Kratos admin URL, needed by every login (default: http://localhost:4434/; `docs/auth-assurance.md`)
 - `EXPECTED_AUDIENCE` — Expected JWT audience claim (default in the code: `emumet`; `.env.example` sets `account` for the Ory development stack)
 - `EMUMET_FILE_LOG_ENABLED` — development only: `true` additionally writes `./logs/debug.log.<date>`. Unset or `false` writes no file (stdout is the log of record); any other value or an unwritable `./logs` is a start-up error. Read from the process environment only, **not** from `.env` (so put it on the command line, e.g. `EMUMET_FILE_LOG_ENABLED=true cargo run -p server`). See `docs/container-runtime.md`
 - `REDIS_URL` or `REDIS_HOST` — Redis connection for message queue
@@ -187,7 +189,7 @@ JWT validation middleware (`server/src/auth.rs`):
 - `AuthClaims` → `OidcAuthInfo` → `resolve_auth_account_id` (find-or-create AuthHost + AuthAccount)
 
 OAuth2 Login/Consent Provider (routes in `server/src/route/oauth2/` only convert HTTP; the logic is `application::service::login_consent`, reached through `OAuth2Api`; Hydra / Kratos are reached through the `kernel::interfaces::login_consent` ports implemented by `driver::hydra` / `driver::kratos`):
-- GET /oauth2/login — Kratos session → Hydra login accept (any Kratos verification failure rejects the login with `login_required`; Hydra failures are 502)
+- GET /oauth2/login — Kratos session → Hydra login accept when the assurance evaluation (`application::service::auth_assurance`, `docs/auth-assurance.md`) counts it as a completed login; `second_step_required` when it still needs a second step; any Kratos failure or unjudgeable session rejects with `login_required`; Hydra failures are 502
 - GET /oauth2/consent — skip check → redirect or show consent
 - POST /oauth2/consent — accept/reject with scope validation
 

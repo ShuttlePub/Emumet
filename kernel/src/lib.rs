@@ -1,4 +1,5 @@
 pub mod activitypub;
+mod auth_assurance;
 mod config;
 mod crypto;
 mod database;
@@ -35,6 +36,9 @@ pub mod prelude {
 
 #[cfg(feature = "interfaces")]
 pub mod interfaces {
+    pub mod auth_assurance {
+        pub use crate::auth_assurance::*;
+    }
     pub mod post_relay {
         pub use crate::post_relay::*;
     }
@@ -461,6 +465,13 @@ macro_rules! impl_database_delegation {
             }
         }
 
+        impl $crate::interfaces::repository::DependOnRegistrationSourceRepository for $impl_type {
+            type RegistrationSourceRepository = <$db_type as $crate::interfaces::repository::DependOnRegistrationSourceRepository>::RegistrationSourceRepository;
+            fn registration_source_repository(&self) -> &Self::RegistrationSourceRepository {
+                $crate::interfaces::repository::DependOnRegistrationSourceRepository::registration_source_repository(&self.$field)
+            }
+        }
+
         impl $crate::interfaces::repository::DependOnRegistrationEnforcementProbeRepository for $impl_type {
             type RegistrationEnforcementProbeRepository = <$db_type as $crate::interfaces::repository::DependOnRegistrationEnforcementProbeRepository>::RegistrationEnforcementProbeRepository;
             fn registration_enforcement_probe_repository(&self) -> &Self::RegistrationEnforcementProbeRepository {
@@ -479,13 +490,6 @@ macro_rules! impl_database_delegation {
             type RegistrationProtectionRepository = <$db_type as $crate::interfaces::repository::DependOnRegistrationProtectionRepository>::RegistrationProtectionRepository;
             fn registration_protection_repository(&self) -> &Self::RegistrationProtectionRepository {
                 $crate::interfaces::repository::DependOnRegistrationProtectionRepository::registration_protection_repository(&self.$field)
-            }
-        }
-
-        impl $crate::interfaces::repository::DependOnRegistrationEmailChallengeRepository for $impl_type {
-            type RegistrationEmailChallengeRepository = <$db_type as $crate::interfaces::repository::DependOnRegistrationEmailChallengeRepository>::RegistrationEmailChallengeRepository;
-            fn registration_email_challenge_repository(&self) -> &Self::RegistrationEmailChallengeRepository {
-                $crate::interfaces::repository::DependOnRegistrationEmailChallengeRepository::registration_email_challenge_repository(&self.$field)
             }
         }
 

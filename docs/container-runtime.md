@@ -46,6 +46,25 @@ are described in [releasing.md](releasing.md).
   runs out first, the process is killed (SIGKILL) and the shutdown was not clean. Exit code on a
   clean stop is 0.
 
+## Network exposure
+
+Towards users and the Internet, expose neither Kratos nor the internal listeners: Kratos' public API
+is reached only through the BFF (the development compose binds it to `127.0.0.1`), and the Kratos
+admin API never leaves the private network.
+
+Internal traffic, allowed over a shared private network or loopback:
+
+| From → to | Used for |
+| --- | --- |
+| BFF → Kratos public | Self-service flows of the users. |
+| Emumet → Kratos public | Session verification (whoami) of the OAuth2 login. |
+| Emumet → Kratos public and admin (per probe target) | Registration enforcement canary. |
+| Kratos → Emumet courier receiver (`AUTH_MAIL_COURIER_LISTEN`) | Authentication mail. |
+| Kratos → Emumet registration hook (`REGISTRATION_HOOK_LISTEN`) | Guard before an identity is persisted. |
+
+The two Kratos → Emumet hops must be loopback or HTTPS (the configuration renderer refuses
+anything else).
+
 ## Logging
 
 stdout is the log of record. The built-in default filter is
@@ -89,7 +108,7 @@ image has none, so provide them in the container environment.
 | `HYDRA_ISSUER_URL` | `http://localhost:4444` (warns) | Issuer of the access tokens; JWKS is fetched from it at start-up. |
 | `EXPECTED_AUDIENCE` | `emumet` (warns) | Required JWT audience. (`.env.example` sets `account` for the Ory development stack; the code default is `emumet`.) |
 | `HYDRA_ADMIN_URL` | `http://localhost:4445` | Hydra admin API (login/consent). |
-| `KRATOS_PUBLIC_URL`, `KRATOS_ADMIN_URL` | `http://localhost:4433`, `http://localhost:4434/` | Kratos. |
+| `KRATOS_PUBLIC_URL`, `KRATOS_ADMIN_URL` | `http://localhost:4433`, `http://localhost:4434/` | Kratos. Every login needs both (`docs/auth-assurance.md`). |
 | `KETO_READ_URL`, `KETO_WRITE_URL` | `http://localhost:4466`, `http://localhost:4467` | Keto. |
 | `PUBLIC_BASE_URL` | `http://localhost:8080` | Public origin used to build ActivityPub IDs and signatures. |
 | `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `MEDIA_PUBLIC_BASE_URL` | development values (`http://localhost:9000`, `us-east-1`, `emumet-media`, `emumetdevelop`, `emumet-develop-secret`, ...) | Media storage. The secret default is a development credential: always set your own. |
@@ -109,9 +128,8 @@ image has none, so provide them in the container environment.
 | `REGISTRATION_WEBHOOK_ENCRYPTION_KEY` / `_FILE` | see the linked document | Needed to create or replace webhook secrets. See `docs/registration-gate-webhook.md`. |
 | `REGISTRATION_WEBHOOK_URL`, `REGISTRATION_WEBHOOK_SECRET` / `_FILE` | unset (feature not used) | Legacy single webhook destination. |
 | `REGISTRATION_TURNSTILE_*` (`ENABLED`, `SITE_KEY`, `SECRET` / `SECRET_FILE`, `EXPECTED_HOSTNAME`, `EXPECTED_ACTION`, `TOKEN_MAX_AGE_SECS`) | see the linked document | Cloudflare Turnstile. See `docs/registration-protection-readiness.md`. |
-| `REGISTRATION_EMAIL_*`, `REGISTRATION_SMTP_*` (`ENABLED`, `FROM`, `CANARY_ADDRESS`, `SMTP_HOST`, `_PORT`, `_TLS`, `_USERNAME`, `_PASSWORD` / `_PASSWORD_FILE`) | see the linked document | Email proof. Same document. |
-| `REGISTRATION_EMAIL_TRUSTED_PROXY_IPS` | empty | Reverse proxies whose forwarded address is trusted. |
-| `REGISTRATION_PROTECTION_SUCCESS_TTL_SECS`, `REGISTRATION_PROTECTION_PROBE_MAX_AGE_SECS`, `REGISTRATION_PROOF_REUSE_WINDOW_SECS`, `REGISTRATION_EMAIL_MAX_PER_SOURCE_HOUR` | built-in policy | Positive integers only; anything else is ignored. |
+| `REGISTRATION_EMAIL_*`, `REGISTRATION_SMTP_*` (`ENABLED`, `FROM`, `CANARY_ADDRESS`, `SMTP_HOST`, `_PORT`, `_TLS`, `_USERNAME`, `_PASSWORD` / `_PASSWORD_FILE`) | see the linked document | SMTP of the protection canary and of the authentication mail. Same document. |
+| `REGISTRATION_PROTECTION_SUCCESS_TTL_SECS`, `REGISTRATION_PROTECTION_PROBE_MAX_AGE_SECS` | built-in policy | Positive integers only; anything else is ignored. |
 | `REGISTRATION_ENFORCEMENT_ENABLED` | `false` | Registration hook listener (preparation only). Needs a hook secret (`REGISTRATION_HOOK_SECRET` or `_FILE`). Also `REGISTRATION_HOOK_LISTEN` (default `127.0.0.1:8081`: unreachable from outside the container unless changed), `REGISTRATION_HOOK_ALLOWED_PEERS` (`127.0.0.1,::1`), `REGISTRATION_PROTECTION_POLL_SECS` (`30`). |
 | `REGISTRATION_ENFORCEMENT_PROBE_TARGETS`, `REGISTRATION_ENFORCEMENT_PROBE_PERIOD_SECS` | Kratos URLs above, `30` | Kratos enforcement probe. |
 | `AUTH_MAIL_COURIER_SECRET` / `_FILE`, `AUTH_MAIL_PERMIT_SECRET` / `_FILE` | unset (listener not started) | Authentication mail internal listener (courier receiver and permit endpoint). Both secrets are needed; see `docs/auth-mail.md`. |

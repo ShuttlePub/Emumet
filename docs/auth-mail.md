@@ -11,11 +11,11 @@ code lives in `kernel/src/entity/auth_mail.rs`, `application/src/service/auth_ma
 
 | Variable | Default | Rule |
 | --- | --- | --- |
-| `AUTH_MAIL_COURIER_LISTEN` | `127.0.0.1:8082` | One internal listener for `/courier/messages` and `/auth-mail/permits`. Never part of the public router or `openapi.json`. |
+| `AUTH_MAIL_COURIER_LISTEN` | `127.0.0.1:8082` | One internal listener for `/courier/messages`, `/auth-mail/permits`, `/auth-mail/registration-sources` and `/auth-mail/registration-notices` (the last two: `docs/auth-assurance.md`). Never part of the public router or `openapi.json`. |
 | `AUTH_MAIL_COURIER_SECRET` / `_FILE` | none | Exactly one of the two. At least 32 visible ASCII bytes. |
 | `AUTH_MAIL_PERMIT_SECRET` / `_FILE` | none | Same rule. Equal to the courier secret is a configuration error. |
 | `AUTH_MAIL_COURIER_ALLOWED_PEERS` | `127.0.0.1,::1` | Peers allowed on `/courier/messages`. |
-| `AUTH_MAIL_PERMIT_ALLOWED_PEERS` | `127.0.0.1,::1` | Peers allowed on `/auth-mail/permits` (the BFF). |
+| `AUTH_MAIL_PERMIT_ALLOWED_PEERS` | `127.0.0.1,::1` | Peers allowed on the `/auth-mail/*` endpoints (the BFF). |
 | `AUTH_MAIL_SITE_HOST` | none (required) | `host[:port]` of the screen where the user types the code, as shown in the browser's address bar. It is put into the warning line of every mail. |
 
 SMTP itself is configured with the existing `REGISTRATION_SMTP_*` / `REGISTRATION_EMAIL_FROM`
@@ -102,6 +102,16 @@ Only failures before the recipient is presented (connection, TLS, authentication
 recorded into the e-mail readiness (with the adapter's observation time). Success, failures after
 the recipient was presented and unknown results are not recorded.
 
+## Notice to a registered address (C-68)
+
+A sign-up with a registered address mails a notice instead of a code
+(`POST /auth-mail/registration-notices`, `docs/auth-assurance.md`). Its outbox row has
+`kind = 'registration_exists'`, purpose `registration`, no code and the permit's expiry (permit +
+600 s); only rows of this kind may be live without a code. Sending, retries, retention and logs are
+those of a code mail. Subject `このアドレスは登録済みです`; body `このアドレスはすでに登録されています。`,
+the link `ログインはこちら` to `https://<AUTH_MAIL_SITE_HOST>/login` (`http` for `localhost`, no token)
+and `新規登録の操作があったため送信 · 心当たりがなければ無視してください`.
+
 ## Retention and cleanup
 
 Permits and outbox rows are kept for 24 hours, independently; finished rows hold no recipient or
@@ -127,6 +137,17 @@ Logged: endpoint, status class, state, reason, purpose, attempts, duration, and 
 send with the outbox id, the classified reason and the SMTP stage. Never logged: recipient, hash,
 code, permit id, request URL, secrets, lease token, SMTP reply text, the `AUTH_MAIL_SITE_HOST`
 value.
+
+## Test stacks
+
+| Stack | How codes travel |
+| --- | --- |
+| Registration enforcement (`e2e/registration-enforcement`) | Kratos HTTP courier → a proxy in the test → the in-process listener and worker above → an SMTP double in the test. |
+| Post-relay (`e2e/post-relay`) | The base compose keeps the HTTP courier (the frontend stack inherits it). `compose.emumet.yml`, used by Emumet's own run only, switches Kratos to SMTP into mailpit. |
+| Development and ActivityPub E2E (`compose.yml`) | Kratos sends over SMTP into mailpit (`http://localhost:8025`); Emumet is not involved. |
+
+The tests read a code through `server/tests/support/mail_code.rs`: the decoded `text/plain` part of
+exactly one new mail for the recipient and subject, holding exactly one six-digit number.
 
 ## Mail text (C-52)
 

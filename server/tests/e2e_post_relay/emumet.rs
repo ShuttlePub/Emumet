@@ -98,12 +98,20 @@ impl Emumet {
             uuid::Uuid::new_v4().simple()
         ));
         let output = std::fs::File::create(&log).unwrap();
-        let (hydra_issuer, hydra_admin, kratos, keto_r, keto_w) = match &config.ory {
-            Some(u) => (u.clone(), u.clone(), u.clone(), u.clone(), u.clone()),
+        let (hydra_issuer, hydra_admin, kratos, kratos_admin, keto_r, keto_w) = match &config.ory {
+            Some(u) => (
+                u.clone(),
+                u.clone(),
+                u.clone(),
+                u.clone(),
+                u.clone(),
+                u.clone(),
+            ),
             None => (
                 format!("{HYDRA_PUBLIC}/"),
                 HYDRA_ADMIN.to_string(),
                 KRATOS_PUBLIC.to_string(),
+                KRATOS_ADMIN.to_string(),
                 KETO_READ.to_string(),
                 KETO_WRITE.to_string(),
             ),
@@ -127,6 +135,7 @@ impl Emumet {
                 config.hydra_admin.clone().unwrap_or(hydra_admin),
             )
             .env("KRATOS_PUBLIC_URL", kratos)
+            .env("KRATOS_ADMIN_URL", kratos_admin)
             .env("KETO_READ_URL", keto_r)
             .env("KETO_WRITE_URL", keto_w)
             .env("EXPECTED_AUDIENCE", "account")
@@ -147,6 +156,9 @@ impl Emumet {
             .env("POST_RELAY_INBOX_ENABLED", config.inbox.to_string())
             .env("JWKS_TIMEOUT_MS", config.jwks_timeout_ms.to_string())
             .env("SERVER_SHUTDOWN_TIMEOUT_SECS", "5")
+            // Registration is not tested here: no enforcement canary target, so that no canary is
+            // sent to whatever answers at the default Kratos address.
+            .env("REGISTRATION_ENFORCEMENT_PROBE_TARGETS", "[]")
             .env("CORS_ALLOWED_ORIGINS", "*")
             .env("RUST_LOG", "info")
             .stdin(Stdio::null())

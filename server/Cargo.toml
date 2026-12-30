@@ -54,6 +54,7 @@ tower = { version = "0.5", features = ["util"] }
 rand = "0.8"
 rsa = { version = "0.9", features = ["sha2", "pem"] }
 base64 = "0.22"
+ring = "0.17"
 wiremock = "0.6"
 http-body-util = "0.1"
 test-with.workspace = true

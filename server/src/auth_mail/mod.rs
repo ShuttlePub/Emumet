@@ -4,10 +4,15 @@
 mod config;
 mod courier;
 mod permit;
+mod registration_notices;
+mod registration_sources;
+#[cfg(test)]
+mod registration_tests;
 #[cfg(test)]
 mod tests;
-mod worker;
+pub(crate) mod worker;
 
+use application::service::auth_mail::registration::{NoticeOutcome, RegistrationMailUseCase};
 use application::service::auth_mail::{AuthMailUseCase, CourierMessage, PermitOutcome};
 use axum::{
     extract::Request,
@@ -44,8 +49,45 @@ pub(crate) trait AuthMailService: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), ()>> + Send;
 }
 
+/// E5 が足す登録の 2 経路が使う use case。
+pub(crate) trait RegistrationMailService: Clone + Send + Sync + 'static {
+    fn pass_source(
+        &self,
+        source_hash: String,
+        remaining: Duration,
+    ) -> impl Future<Output = Result<bool, ()>> + Send;
+
+    fn notify(
+        &self,
+        permit_id: String,
+        recipient: NormalizedEmail,
+        remaining: Duration,
+    ) -> impl Future<Output = Result<NoticeOutcome, ()>> + Send;
+}
+
 #[derive(Clone)]
 pub(crate) struct AuthMailApi(pub(crate) Arc<crate::handler::AppModule>);
+
+impl RegistrationMailService for AuthMailApi {
+    async fn pass_source(&self, source_hash: String, remaining: Duration) -> Result<bool, ()> {
+        self.0
+            .pass_registration_source(&source_hash, remaining)
+            .await
+            .map_err(|_| ())
+    }
+
+    async fn notify(
+        &self,
+        permit_id: String,
+        recipient: NormalizedEmail,
+        remaining: Duration,
+    ) -> Result<NoticeOutcome, ()> {
+        self.0
+            .notify_registered(&permit_id, &recipient, remaining)
+            .await
+            .map_err(|_| ())
+    }
+}
 
 impl AuthMailService for AuthMailApi {
     async fn issue_permit(
@@ -96,6 +138,45 @@ pub(crate) fn router<S: AuthMailService>(config: AuthMailConfig, service: S) -> 
             }),
             service,
         })
+}
+
+#[derive(Clone)]
+pub(crate) struct RegistrationMailState<S> {
+    pub endpoint: Arc<EndpointConfig>,
+    pub service: S,
+}
+
+/// E5 が同じ listener に足す経路。`endpoint` は permit と同じ設定。
+/// fallback は [`router`] が持つので、ここには置かない。
+pub(crate) fn registration_router<S: RegistrationMailService>(
+    endpoint: EndpointConfig,
+    service: S,
+) -> Router {
+    Router::new()
+        .route(
+            "/auth-mail/registration-sources",
+            post(registration_sources::handle::<S>),
+        )
+        .route(
+            "/auth-mail/registration-notices",
+            post(registration_notices::handle::<S>),
+        )
+        .with_state(RegistrationMailState {
+            endpoint: Arc::new(endpoint),
+            service,
+        })
+}
+
+/// 内部 listener が受けるすべての経路。
+fn listener_app(config: AuthMailConfig, api: AuthMailApi) -> Router {
+    let registration = registration_router(
+        EndpointConfig {
+            secret: config.permit_secret.clone(),
+            peers: config.permit_peers.clone(),
+        },
+        api.clone(),
+    );
+    router(config, api).merge(registration)
 }
 
 /// 受信した時点の単調時計。5 秒の期限はここから数える。
@@ -167,7 +248,7 @@ async fn serve(module: Arc<crate::handler::AppModule>, mut stop: watch::Receiver
             return;
         }
     };
-    let app = router(config, AuthMailApi(module));
+    let app = listener_app(config, AuthMailApi(module));
     let result = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),

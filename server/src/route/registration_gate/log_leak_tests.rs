@@ -18,7 +18,13 @@ use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, StatusCode};
 use driver::webhook::{AeadWebhookSecretCipher, HttpWebhookSender};
-use kernel::interfaces::repository::EnforcementProbeId;
+use kernel::interfaces::database::{DatabaseConnection, DependOnDatabaseConnection};
+use kernel::interfaces::repository::{
+    DependOnRegistrationEnforcementProbeClient, DependOnRegistrationEnforcementProbeRepository,
+    DependOnRegistrationGateRepository, EnforcementCanary, EnforcementProbeId,
+    RegistrationEnforcementProbeClient, RegistrationEnforcementProbeRepository,
+    RegistrationGateRepository,
+};
 use kernel::prelude::entity::WebhookDeliveryPolicy;
 use kernel::test_utils::LogCapture;
 use std::net::SocketAddr;
@@ -392,56 +398,102 @@ async fn registration_guard_hook_never_logs_emails_proofs_tokens_or_the_shared_s
     let flow = "f68e7ed2-b053-430d-acba-22883c94c998";
     let probe_id = EnforcementProbeId::parse(&"ab".repeat(16)).unwrap();
     let canary_email = probe_id.email();
+    let old_probe_id = EnforcementProbeId::parse(&"cd".repeat(16)).unwrap();
+    let old_canary_email = old_probe_id.email();
+    prepare_canary(&app, &probe_id, flow).await;
+    prepare_canary(&app, &old_probe_id, flow).await;
+
     let valid = |email: &str| {
+        serde_json::json!({
+            "flow_id": flow, "flow_type": "api", "email": email,
+            "method": "code", "email_verified": true, "bot_token": token,
+        })
+    };
+    let mut passkey = valid(email);
+    passkey["method"] = "passkey".into();
+    let mut unverified = valid(email);
+    unverified["email_verified"] = false.into();
+    let mut canary = valid(&canary_email);
+    canary["registration_probe_id"] = probe_id.as_str().into();
+    // The hook body before v2: an email proof, no method and no verification fact.
+    let old = |email: &str| {
         serde_json::json!({
             "flow_id": flow, "flow_type": "api", "email": email,
             "email_proof": proof, "bot_token": token,
         })
     };
+    let mut old_canary = old(&old_canary_email);
+    old_canary["registration_probe_id"] = old_probe_id.as_str().into();
     let mut with_password = valid(email);
     with_password["credentials"] = serde_json::json!({"password": password});
     let mut bad_flow = valid(email);
     bad_flow["flow_id"] = "not-a-flow".into();
-    let mut canary = valid(&canary_email);
-    canary["registration_probe_id"] = probe_id.as_str().into();
 
-    for (secret, peer, body) in [
-        (Some(GUARD_SECRET), "127.0.0.1:1", valid(email).to_string()),
-        (
-            Some(GUARD_SECRET),
-            "127.0.0.1:1",
-            valid(&email.to_uppercase()).to_string(),
-        ),
-        (Some(GUARD_SECRET), "127.0.0.1:1", canary.to_string()),
-        (Some(GUARD_SECRET), "127.0.0.1:1", with_password.to_string()),
-        (Some(GUARD_SECRET), "127.0.0.1:1", bad_flow.to_string()),
-        (
-            Some(GUARD_SECRET),
-            "127.0.0.1:1",
-            format!("{{\"email\":\"{email}\""),
-        ),
-        (
-            Some("wrong-secret-OOOO5555-0123456789abcdef"),
-            "127.0.0.1:1",
-            valid(email).to_string(),
-        ),
-        (Some(GUARD_SECRET), "192.0.2.10:1", valid(email).to_string()),
-        (None, "127.0.0.1:1", valid(email).to_string()),
-    ] {
-        let response = hook
-            .clone()
-            .oneshot(hook_request(secret, peer, body))
-            .await
-            .unwrap();
-        assert!(
-            matches!(
-                response.status(),
-                StatusCode::NO_CONTENT | StatusCode::FORBIDDEN
-            ),
-            "{}",
-            response.status()
+    let send = |secret: Option<&'static str>, peer: &'static str, body: String| {
+        let hook = hook.clone();
+        async move {
+            hook.oneshot(hook_request(secret, peer, body))
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    let ok = Some(GUARD_SECRET);
+    let local = "127.0.0.1:1";
+
+    // Before the override the gate accepts nothing.
+    for body in [&passkey, &unverified, &valid(email)] {
+        assert_eq!(
+            send(ok, local, body.to_string()).await,
+            StatusCode::FORBIDDEN
         );
     }
+    let (status, _) = post_json(
+        &app,
+        &app.admin_a,
+        "/api/v1/admin/registration-gate/override",
+        serde_json::json!({"revision": gate_revision(&app).await, "acknowledge_warning": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Under the override the same normal body is accepted: the other method, the unverified
+    // address and the old body are still refused.
+    for (name, body, expected) in [
+        ("normal", valid(email).to_string(), StatusCode::NO_CONTENT),
+        (
+            "upper case",
+            valid(&email.to_uppercase()).to_string(),
+            StatusCode::NO_CONTENT,
+        ),
+        ("passkey", passkey.to_string(), StatusCode::FORBIDDEN),
+        ("unverified", unverified.to_string(), StatusCode::FORBIDDEN),
+        ("canary", canary.to_string(), StatusCode::FORBIDDEN),
+        ("old body", old(email).to_string(), StatusCode::FORBIDDEN),
+        ("old canary", old_canary.to_string(), StatusCode::FORBIDDEN),
+        (
+            "credentials",
+            with_password.to_string(),
+            StatusCode::FORBIDDEN,
+        ),
+        ("bad flow", bad_flow.to_string(), StatusCode::FORBIDDEN),
+        (
+            "truncated",
+            format!("{{\"email\":\"{email}\""),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        assert_eq!(send(ok, local, body).await, expected, "{name}");
+    }
+    let wrong = Some("wrong-secret-OOOO5555-0123456789abcdef");
+    for (secret, peer) in [(wrong, local), (ok, "192.0.2.10:1"), (None, local)] {
+        assert_eq!(
+            send(secret, peer, valid(email).to_string()).await,
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert!(canary_received(&app, &probe_id).await);
+    assert!(!canary_received(&app, &old_probe_id).await);
 
     capture.assert_sees("sqlx::query");
     capture.assert_absent(&[
@@ -451,8 +503,51 @@ async fn registration_guard_hook_never_logs_emails_proofs_tokens_or_the_shared_s
         ("registrant local part", "leak.registrant"),
         ("canary email", canary_email.as_str()),
         ("canary id", probe_id.as_str()),
+        ("old canary email", old_canary_email.as_str()),
+        ("old canary id", old_probe_id.as_str()),
         ("email proof", proof),
         ("bot token", token),
         ("submitted password", password),
     ]);
+}
+
+async fn prepare_canary(app: &GateTestApp, id: &EnforcementProbeId, flow: &str) {
+    let mut connection = app.module.database_connection().connection().await.unwrap();
+    let target_key = app
+        .module
+        .registration_enforcement_probe_client()
+        .target_keys()
+        .remove(0);
+    app.module
+        .registration_enforcement_probe_repository()
+        .prepare(
+            &mut connection,
+            &EnforcementCanary {
+                id: id.clone(),
+                target_key,
+                flow_id: flow.to_string(),
+                created_at: time::OffsetDateTime::now_utc(),
+            },
+        )
+        .await
+        .unwrap();
+}
+
+async fn canary_received(app: &GateTestApp, id: &EnforcementProbeId) -> bool {
+    let mut connection = app.module.database_connection().connection().await.unwrap();
+    app.module
+        .registration_enforcement_probe_repository()
+        .was_received(&mut connection, id)
+        .await
+        .unwrap()
+}
+
+async fn gate_revision(app: &GateTestApp) -> i64 {
+    let mut connection = app.module.database_connection().connection().await.unwrap();
+    app.module
+        .registration_gate_repository()
+        .load(&mut connection)
+        .await
+        .unwrap()
+        .revision
 }

@@ -18,6 +18,7 @@ use crate::route::account::{AccountRouter, AdminAccountRouter, OrgAccountRouter}
 use crate::route::activitypub::instance_actor::InstanceActorRouter;
 use crate::route::activitypub::profile_actor::ProfileActorRouter;
 use crate::route::activitypub::profile_inbox::ProfileInboxRouter;
+use crate::route::auth_assurance::{AuthAssuranceRouter, LoginAssuranceRouter};
 use crate::route::healthz::HealthzRouter;
 use crate::route::me::MeRouter;
 use crate::route::media::MediaRouter;
@@ -30,9 +31,7 @@ use crate::route::profile_transfer::ProfileTransferRouter;
 use crate::route::profile_username_availability::ProfileUsernameAvailabilityRouter;
 use crate::route::registration_gate::AdminRegistrationGateRouter;
 use crate::route::registration_gate_webhook::AdminRegistrationGateWebhookRouter;
-use crate::route::registration_protection::{
-    AdminRegistrationProtectionRouter, RegistrationEmailRouter,
-};
+use crate::route::registration_protection::AdminRegistrationProtectionRouter;
 use crate::route::report::{AdminReportRouter, ReportRouter};
 use crate::route::retired::RetiredRouter;
 #[cfg(feature = "test-mode")]
@@ -55,6 +54,7 @@ pub(crate) fn build_root_router(
         .route_profile_links()
         .route_reports()
         .route_me()
+        .route_auth_assurance()
         .route_media()
         .route_profile_relationships()
         .route_profile_follow_lists()
@@ -96,11 +96,12 @@ pub(crate) fn build_root_router(
         ));
 
     // Routes that do NOT require JWT auth (the start-up check /healthz, OAuth2 Login/Consent
-    // Provider, Profile WebFinger, Profile federation under /ap — the inbox is HTTP-Signature
+    // Provider, the login assurance read by the BFF before it has a token, Profile WebFinger, Profile federation under /ap — the inbox is HTTP-Signature
     // guarded, the retired Account actor paths answer 410).
     let public_routes = axum::Router::new()
         .route_healthz()
         .route_oauth2()
+        .route_login_assurance()
         .route_profile_webfinger()
         .nest(
             "/ap",
@@ -109,8 +110,7 @@ pub(crate) fn build_root_router(
                 .route_profile_actor()
                 .route_profile_inbox()
                 .route_retired_account_federation(),
-        )
-        .route_registration_email();
+        );
 
     #[cfg(feature = "test-mode")]
     let public_routes = public_routes.route_test_mode();

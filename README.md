@@ -12,12 +12,14 @@
 podman-compose up -d
 ```
 
-PostgreSQL, Redis, Ory Kratos, Ory Hydra が起動します。
+PostgreSQL, Redis, Ory Kratos, Ory Hydra, mailpit が起動します。
 
 ### Auth: Ory Kratos + Hydra
 
 - **Kratos** (Identity Management): http://localhost:4433
-  - Test user: testuser@example.com / testuser
+  - 登録とログインはメールのコードか passkey (password はありません)。コードは mailpit (http://localhost:8025) に届きます
+  - Test user: testuser@example.com (資格情報なし。コードでログインする)
+  - password の時代の volume には旧い testuser が残るので、`down -v` で作り直します
 - **Hydra** (OAuth2/OIDC): http://localhost:4444
 
 ### Environment

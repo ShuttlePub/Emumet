@@ -37,8 +37,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Validate production method coverage and renderer
-        run: python3 -m unittest discover -s tools -p test_registration_kratos.py -v
+      - name: Validate production method coverage, renderer and suite runner
+        run: |
+          python3 -m unittest discover -s tools -p test_registration_kratos.py -v
+          python3 -m unittest discover -s tools -p test_suite_runner.py -v
+          python3 tools/check_no_kratos_password.py
       - name: Real Kratos + Emumet routers + PostgreSQL D15 scenarios
         run: bash e2e/registration-enforcement/run.sh
       - name: Dedicated stack logs

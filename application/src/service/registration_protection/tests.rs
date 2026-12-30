@@ -1,5 +1,5 @@
-//! 実 DB (DATABASE_URL) を使う use case の統合テスト。provider・Kratos・Keto は fake だが、
-//! challenge/proof・readiness・E15a の gate 状態は実 PostgreSQL に保存される。
+//! 実 DB (DATABASE_URL) を使う use case の統合テスト。provider・Keto は fake だが、
+//! readiness・E15a の gate 状態は実 PostgreSQL に保存される。
 //! `test_with::env` により DATABASE_URL 未設定時は skip される (CI では driver / coverage が実行する)。
 
 use super::*;
@@ -12,16 +12,14 @@ use kernel::interfaces::permission::{
     DependOnPermissionChecker, InstanceRole, PermissionChecker, PermissionReq,
 };
 use kernel::interfaces::repository::{
-    DependOnEmailTransport, DependOnRegistrationFlowDirectory,
-    DependOnRegistrationProtectionPolicy, DependOnTurnstileVerifier, RegistrationFlowDirectory,
-    RegistrationFlowStatus,
+    DependOnEmailTransport, DependOnRegistrationGateRepository,
+    DependOnRegistrationProtectionPolicy, DependOnTurnstileVerifier, RegistrationGateRepository,
 };
 use kernel::prelude::entity::{
-    AdminState, CheckStage, EmailChallengePolicy, ProbeStatus, ProofRejection,
-    ProtectionObservation, ReadinessPolicy, RegistrationGateState,
+    AdminState, CheckStage, ProbeStatus, ProtectionObservation, ReadinessPolicy, ReadinessStatus,
+    RegistrationDecision, RegistrationGateState,
 };
 use sqlx::PgConnection;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use time::Duration;
@@ -78,7 +76,6 @@ impl TurnstileVerifier for FakeTurnstile {
 struct FakeEmail {
     snapshot: Arc<Mutex<ProtectionConfigSnapshot>>,
     canary: Option<String>,
-    send: Arc<Mutex<ProviderResult>>,
     canary_send: Arc<Mutex<ProviderResult>>,
     probe: Arc<Mutex<ProviderResult>>,
     sent: Arc<Mutex<Vec<(String, String)>>>,
@@ -97,7 +94,7 @@ impl EmailTransport for FakeEmail {
     async fn send_code(&self, to: &str, code: &str, purpose: SendPurpose) -> ProviderResult {
         self.purposes.lock().unwrap().push(purpose);
         let result = match purpose {
-            SendPurpose::Registration => *self.send.lock().unwrap(),
+            SendPurpose::Registration => panic!("Emumet mails no registrant"),
             SendPurpose::Canary => *self.canary_send.lock().unwrap(),
         };
         if matches!(
@@ -114,36 +111,6 @@ impl EmailTransport for FakeEmail {
 
     async fn probe_connection(&self) -> ProviderResult {
         *self.probe.lock().unwrap()
-    }
-}
-
-#[derive(Clone, Default)]
-struct FakeFlows {
-    flows: Arc<Mutex<HashMap<String, RegistrationFlowStatus>>>,
-    unreachable: Arc<Mutex<bool>>,
-    cookies: Arc<Mutex<Vec<Option<String>>>>,
-}
-
-impl RegistrationFlowDirectory for FakeFlows {
-    async fn lookup(
-        &self,
-        flow_id: &str,
-        browser_cookie: Option<&str>,
-    ) -> error_stack::Result<RegistrationFlowStatus, KernelError> {
-        self.cookies
-            .lock()
-            .unwrap()
-            .push(browser_cookie.map(str::to_string));
-        if *self.unreachable.lock().unwrap() {
-            return Err(Report::new(KernelError::Internal));
-        }
-        Ok(self
-            .flows
-            .lock()
-            .unwrap()
-            .get(flow_id)
-            .copied()
-            .unwrap_or(RegistrationFlowStatus::NotUsable))
     }
 }
 
@@ -174,10 +141,8 @@ struct Module {
     db: PostgresDatabase,
     turnstile: FakeTurnstile,
     email: FakeEmail,
-    flows: FakeFlows,
     permission_checker: FakePermissionChecker,
     readiness_policy: ReadinessPolicy,
-    email_policy: EmailChallengePolicy,
 }
 
 kernel::impl_database_delegation!(Module, db, PostgresDatabase);
@@ -196,13 +161,6 @@ impl DependOnEmailTransport for Module {
     }
 }
 
-impl DependOnRegistrationFlowDirectory for Module {
-    type RegistrationFlowDirectory = FakeFlows;
-    fn registration_flow_directory(&self) -> &FakeFlows {
-        &self.flows
-    }
-}
-
 impl DependOnPermissionChecker for Module {
     type PermissionChecker = FakePermissionChecker;
     fn permission_checker(&self) -> &FakePermissionChecker {
@@ -213,10 +171,6 @@ impl DependOnPermissionChecker for Module {
 impl DependOnRegistrationProtectionPolicy for Module {
     fn readiness_policy(&self) -> ReadinessPolicy {
         self.readiness_policy
-    }
-
-    fn email_challenge_policy(&self) -> EmailChallengePolicy {
-        self.email_policy
     }
 }
 
@@ -254,8 +208,7 @@ impl Fixture {
         let mut conn = db.connection().await.unwrap();
         let con: &mut PgConnection = &mut conn;
         sqlx::query(
-            "TRUNCATE registration_protection_readiness, registration_email_challenges, \
-             registration_email_send_log, registration_gate_event_reads, \
+            "TRUNCATE registration_protection_readiness, registration_gate_event_reads, \
              registration_gate_events, registration_gate_audit, registration_gate_state, \
              registration_protection_schedule",
         )
@@ -275,13 +228,11 @@ impl Fixture {
             email: FakeEmail {
                 snapshot: Arc::new(Mutex::new(config(Protection::Email, "e1"))),
                 canary: Some(CANARY.to_string()),
-                send: Arc::new(Mutex::new(accepted())),
                 canary_send: Arc::new(Mutex::new(accepted())),
                 probe: Arc::new(Mutex::new(probe_ok())),
                 sent: Arc::new(Mutex::new(Vec::new())),
                 purposes: Arc::new(Mutex::new(Vec::new())),
             },
-            flows: FakeFlows::default(),
             permission_checker: FakePermissionChecker {
                 admins: Arc::new(vec![AuthAccountId::new(ADMIN)]),
             },
@@ -289,7 +240,6 @@ impl Fixture {
                 success_ttl: Duration::hours(1),
                 probe_max_age: Duration::minutes(10),
             },
-            email_policy: EmailChallengePolicy::default(),
         };
         Self {
             module,
@@ -303,15 +253,6 @@ impl Fixture {
 
     fn set_email_snapshot(&self, snapshot: ProtectionConfigSnapshot) {
         *self.module.email.snapshot.lock().unwrap() = snapshot;
-    }
-
-    fn set_flow(&self, flow: &str, expires_in: Duration) {
-        self.module.flows.flows.lock().unwrap().insert(
-            flow.to_string(),
-            RegistrationFlowStatus::Active {
-                expires_at: now() + expires_in,
-            },
-        );
     }
 
     async fn gate(&self) -> RegistrationGateState {
@@ -406,20 +347,6 @@ impl Fixture {
         );
     }
 
-    fn issue_request<'a>(
-        &self,
-        email: &'a str,
-        flow: &'a str,
-        source: &'a str,
-    ) -> IssueRequest<'a> {
-        IssueRequest {
-            email,
-            flow_cookie: None,
-            flow_id: flow,
-            source,
-        }
-    }
-
     fn last_sent(&self) -> (String, String) {
         self.module
             .email
@@ -439,11 +366,10 @@ impl Fixture {
         self.module.email.sent.lock().unwrap().clear();
     }
 
-    async fn ready_for_issuing(&self) {
+    async fn ready_and_open(&self) {
         self.bootstrap_bot().await;
         self.bootstrap_email().await;
         self.set_gate_admin_state(AdminState::Open).await;
-        self.set_flow("flow-1", Duration::hours(1));
         self.reset_sent();
     }
 }
@@ -630,17 +556,12 @@ async fn email_becomes_operational_when_the_canary_delivery_is_accepted_without_
         ReadinessStatus::Operational
     );
     assert!(fx.gate().await.observation.email.is_effective());
-    // 実送信は固定 canary 宛の 1 通だけ。code の確認も challenge も proof も存在しない。
+    // 実送信は固定 canary 宛の 1 通だけ。code の確認は存在しない。
     assert_eq!(fx.sent_count(), 1);
     assert_eq!(fx.last_sent().0, CANARY);
     assert_eq!(
         fx.module.email.purposes.lock().unwrap().last().copied(),
         Some(SendPurpose::Canary)
-    );
-    assert_eq!(
-        fx.scalar("SELECT COUNT(*) FROM registration_email_challenges")
-            .await,
-        0
     );
 }
 
@@ -731,19 +652,6 @@ async fn classifications_map_to_the_fixed_observation_inputs() {
         fx.bot_view().await.effective.status,
         ReadinessStatus::ConfigurationInvalid
     );
-
-    let before = fx.gate().await;
-    *fx.module.email.send.lock().unwrap() = ProviderResult::attempt_rejected(
-        ReasonCode::RecipientRejected,
-        TransportClass::SmtpPermanent,
-    );
-    fx.set_gate_admin_state(AdminState::Open).await;
-    fx.set_flow("flow-r", Duration::hours(1));
-    fx.module
-        .issue_registration_email_challenge(&fx.issue_request("ghost@example.com", "flow-r", "src"))
-        .await
-        .unwrap();
-    assert_eq!(fx.gate().await.observation, before.observation);
 }
 
 #[test_with::env(DATABASE_URL)]
@@ -917,464 +825,6 @@ async fn a_configuration_change_invalidates_readiness_and_runs_back_to_unverifie
     );
 }
 
-// ---- 登録前 email challenge / proof ------------------------------------------------------------------
-
-#[test_with::env(DATABASE_URL)]
-#[tokio::test]
-async fn challenge_to_proof_to_verification_end_to_end() {
-    let fx = Fixture::new().await;
-    fx.ready_for_issuing().await;
-    let at = now();
-
-    let issued = fx
-        .module
-        .issue_registration_email_challenge_at(
-            &fx.issue_request(" Alice@Example.com ", "flow-1", "203.0.113.1"),
-            at,
-        )
-        .await
-        .unwrap();
-    let IssueOutcome::Issued {
-        challenge_id,
-        expires_at,
-    } = issued
-    else {
-        panic!("expected an issued challenge, got {issued:?}");
-    };
-    let (to, code) = fx.last_sent();
-    assert_eq!(to, "alice@example.com");
-    assert_eq!(code.len(), 8);
-    assert!(code.chars().all(|c| c.is_ascii_digit()));
-    assert!(expires_at <= at + Duration::minutes(10) + Duration::seconds(1));
-    assert_eq!(
-        fx.module
-            .verify_registration_email_proof_at("flow-1", "alice@example.com", &challenge_id, at)
-            .await
-            .unwrap(),
-        ProofVerification::Rejected(ProofRejection::Unknown),
-        "the challenge id is not a proof"
-    );
-
-    let mut conn = fx.module.database_connection().connection().await.unwrap();
-    let con: &mut PgConnection = &mut conn;
-    let rows: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT code_hash, email_hash, flow_id FROM registration_email_challenges \
-         WHERE purpose = 'registration'",
-    )
-    .fetch_all(con)
-    .await
-    .unwrap();
-    drop(conn);
-    assert_eq!(rows.len(), 1);
-    assert_ne!(rows[0].0, code);
-    assert!(!rows[0].1.contains("alice"));
-
-    assert_eq!(
-        fx.module
-            .confirm_registration_email_challenge_at(&challenge_id, "00000000", at)
-            .await
-            .unwrap(),
-        ConfirmOutcome::Rejected
-    );
-    let ConfirmOutcome::Confirmed {
-        proof,
-        expires_at: proof_expires,
-    } = fx
-        .module
-        .confirm_registration_email_challenge_at(&challenge_id, &code, at + Duration::minutes(1))
-        .await
-        .unwrap()
-    else {
-        panic!("the correct code must confirm");
-    };
-    assert!(proof_expires <= at + Duration::minutes(16));
-    assert_eq!(proof.len(), 64);
-    assert_eq!(
-        fx.module
-            .confirm_registration_email_challenge_at(
-                &challenge_id,
-                &code,
-                at + Duration::minutes(1)
-            )
-            .await
-            .unwrap(),
-        ConfirmOutcome::Rejected
-    );
-
-    let at = at + Duration::minutes(2);
-    let verify = |flow: &'static str, email: &'static str, proof: String, at| {
-        let module = fx.module.clone();
-        async move {
-            module
-                .verify_registration_email_proof_at(flow, email, &proof, at)
-                .await
-                .unwrap()
-        }
-    };
-    assert_eq!(
-        verify("flow-other", "alice@example.com", proof.clone(), at).await,
-        ProofVerification::Rejected(ProofRejection::FlowMismatch)
-    );
-    assert_eq!(
-        verify("flow-1", "bob@example.com", proof.clone(), at).await,
-        ProofVerification::Rejected(ProofRejection::EmailMismatch)
-    );
-    assert_eq!(
-        verify("flow-1", "not an email", proof.clone(), at).await,
-        ProofVerification::Rejected(ProofRejection::EmailMismatch)
-    );
-    assert_eq!(
-        verify("flow-1", "alice@example.com", format!("{proof}x"), at).await,
-        ProofVerification::Rejected(ProofRejection::Unknown),
-        "a tampered proof is unknown"
-    );
-    assert_eq!(
-        verify("flow-1", "ALICE@example.com", proof.clone(), at).await,
-        ProofVerification::Verified { replayed: false }
-    );
-    assert_eq!(
-        verify(
-            "flow-1",
-            "alice@example.com",
-            proof.clone(),
-            at + Duration::seconds(30)
-        )
-        .await,
-        ProofVerification::Verified { replayed: true }
-    );
-    assert_eq!(
-        verify(
-            "flow-1",
-            "alice@example.com",
-            proof,
-            at + Duration::seconds(61)
-        )
-        .await,
-        ProofVerification::Rejected(ProofRejection::AlreadyConsumed)
-    );
-}
-
-#[test_with::env(DATABASE_URL)]
-#[tokio::test]
-async fn issuing_is_refused_without_sending_unless_the_gate_accepts_and_email_is_operational() {
-    let fx = Fixture::new().await;
-    fx.set_flow("flow-1", Duration::hours(1));
-    assert_eq!(
-        fx.module
-            .issue_registration_email_challenge(&fx.issue_request("a@example.com", "flow-1", "s"))
-            .await
-            .unwrap(),
-        IssueOutcome::Unavailable
-    );
-    fx.bootstrap_email().await;
-    fx.reset_sent();
-    fx.set_gate_admin_state(AdminState::Closed).await;
-    assert_eq!(
-        fx.module
-            .issue_registration_email_challenge(&fx.issue_request("a@example.com", "flow-1", "s"))
-            .await
-            .unwrap(),
-        IssueOutcome::Unavailable
-    );
-    fx.set_gate_admin_state(AdminState::Open).await;
-    let stale = now() + Duration::minutes(30);
-    assert_eq!(
-        fx.module
-            .issue_registration_email_challenge_at(
-                &fx.issue_request("a@example.com", "flow-1", "s"),
-                stale
-            )
-            .await
-            .unwrap(),
-        IssueOutcome::Unavailable
-    );
-    assert_eq!(fx.sent_count(), 0);
-    assert!(matches!(
-        fx.module
-            .issue_registration_email_challenge(&fx.issue_request("a@example.com", "flow-1", "s"))
-            .await
-            .unwrap(),
-        IssueOutcome::Issued { .. }
-    ));
-    assert_eq!(fx.sent_count(), 1);
-}
-
-#[test_with::env(DATABASE_URL)]
-#[tokio::test]
-async fn issuing_validates_email_and_flow_and_limits_the_rate() {
-    let fx = Fixture::new().await;
-    fx.ready_for_issuing().await;
-    let at = now();
-    let issue = |email: &str, flow: &str, source: &str, at| {
-        let module = fx.module.clone();
-        let (email, flow, source) = (email.to_string(), flow.to_string(), source.to_string());
-        async move {
-            module
-                .issue_registration_email_challenge_at(
-                    &IssueRequest {
-                        flow_cookie: None,
-                        email: &email,
-                        flow_id: &flow,
-                        source: &source,
-                    },
-                    at,
-                )
-                .await
-                .unwrap()
-        }
-    };
-    for bad in [
-        "",
-        "no-at",
-        "a@example.com,b@example.com",
-        "a b@example.com",
-    ] {
-        assert_eq!(
-            issue(bad, "flow-1", "s", at).await,
-            IssueOutcome::InvalidEmail,
-            "{bad:?}"
-        );
-    }
-    for bad in ["", "flow with space", "../etc", &"x".repeat(65)] {
-        assert_eq!(
-            issue("a@example.com", bad, "s", at).await,
-            IssueOutcome::InvalidFlow,
-            "{bad:?}"
-        );
-    }
-    assert_eq!(
-        issue("a@example.com", "unknown-flow", "s", at).await,
-        IssueOutcome::InvalidFlow
-    );
-    fx.set_flow("flow-old", Duration::seconds(-1));
-    assert_eq!(
-        issue("a@example.com", "flow-old", "s", at).await,
-        IssueOutcome::InvalidFlow
-    );
-    *fx.module.flows.unreachable.lock().unwrap() = true;
-    assert_eq!(
-        issue("a@example.com", "flow-1", "s", at).await,
-        IssueOutcome::Unavailable
-    );
-    *fx.module.flows.unreachable.lock().unwrap() = false;
-    assert_eq!(fx.sent_count(), 0);
-
-    assert!(matches!(
-        issue("a@example.com", "flow-1", "s", at).await,
-        IssueOutcome::Issued { .. }
-    ));
-    let limited = issue("A@example.com", "flow-1", "s2", at + Duration::seconds(10)).await;
-    assert_eq!(
-        limited,
-        IssueOutcome::RateLimited {
-            retry_after_secs: 50
-        }
-    );
-    assert_eq!(fx.sent_count(), 1);
-}
-
-#[test_with::env(DATABASE_URL)]
-#[tokio::test]
-async fn send_failures_never_leave_a_confirmable_challenge_and_do_not_reveal_the_recipient() {
-    let fx = Fixture::new().await;
-    fx.ready_for_issuing().await;
-    let at = now();
-
-    *fx.module.email.send.lock().unwrap() = ProviderResult::attempt_rejected(
-        ReasonCode::RecipientRejected,
-        TransportClass::SmtpPermanent,
-    );
-    let outcome = fx
-        .module
-        .issue_registration_email_challenge_at(
-            &fx.issue_request("ghost@example.com", "flow-1", "s"),
-            at,
-        )
-        .await
-        .unwrap();
-    let IssueOutcome::Issued { challenge_id, .. } = outcome else {
-        panic!("a rejected recipient must look like any other issuance: {outcome:?}");
-    };
-    assert_eq!(
-        fx.module
-            .confirm_registration_email_challenge_at(&challenge_id, "12345678", at)
-            .await
-            .unwrap(),
-        ConfirmOutcome::Rejected
-    );
-    assert_eq!(
-        fx.email_view().await.effective.status,
-        ReadinessStatus::Operational,
-        "a recipient rejection never downs the provider"
-    );
-
-    *fx.module.email.send.lock().unwrap() = ProviderResult::configuration_invalid(
-        ReasonCode::SmtpAuthFailed,
-        TransportClass::SmtpAuthRejected,
-    );
-    let outcome = fx
-        .module
-        .issue_registration_email_challenge_at(
-            &fx.issue_request("b@example.com", "flow-1", "s"),
-            at + Duration::seconds(1),
-        )
-        .await
-        .unwrap();
-    assert!(
-        matches!(outcome, IssueOutcome::Issued { .. }),
-        "a provider failure during sending is not distinguishable from any other issuance: {outcome:?}"
-    );
-    assert_eq!(
-        fx.email_view().await.effective.status,
-        ReadinessStatus::ConfigurationInvalid
-    );
-    assert!(!fx.gate().await.observation.email.configured);
-
-    assert_eq!(
-        fx.module
-            .issue_registration_email_challenge_at(
-                &fx.issue_request("c@example.com", "flow-1", "s"),
-                at + Duration::seconds(2)
-            )
-            .await
-            .unwrap(),
-        IssueOutcome::Unavailable
-    );
-    assert_eq!(
-        fx.scalar(
-            "SELECT COUNT(*) FROM registration_email_challenges \
-             WHERE status = 'pending' AND purpose = 'registration'"
-        )
-        .await,
-        0
-    );
-}
-
-#[test_with::env(DATABASE_URL)]
-#[tokio::test]
-async fn smtp_temporary_failure_degrades_email_and_recovers_automatically() {
-    let fx = Fixture::new().await;
-    fx.ready_for_issuing().await;
-    let at = now();
-    *fx.module.email.send.lock().unwrap() = ProviderResult::temporarily_unavailable(
-        ReasonCode::SmtpTransientFailure,
-        TransportClass::SmtpTransient,
-    );
-    let outcome = fx
-        .module
-        .issue_registration_email_challenge_at(
-            &fx.issue_request("a@example.com", "flow-1", "s"),
-            at,
-        )
-        .await
-        .unwrap();
-    assert!(
-        matches!(outcome, IssueOutcome::Issued { .. }),
-        "{outcome:?}"
-    );
-    assert_eq!(
-        fx.module
-            .issue_registration_email_challenge_at(
-                &fx.issue_request("a2@example.com", "flow-1", "s"),
-                at + Duration::seconds(1)
-            )
-            .await
-            .unwrap(),
-        IssueOutcome::Unavailable,
-        "after the provider is degraded nothing more is sent (independent of the recipient)"
-    );
-    assert_eq!(
-        fx.gate().await.observation.email,
-        ProtectionObservation::new(true, ProbeStatus::Unhealthy)
-    );
-    assert!(fx.gate().await.observation.bot.is_effective());
-    *fx.module.email.send.lock().unwrap() = accepted();
-    fx.module
-        .run_registration_protection_probe(Protection::Email)
-        .await
-        .unwrap();
-    assert!(fx.gate().await.observation.email.is_effective());
-    assert!(matches!(
-        fx.module
-            .issue_registration_email_challenge(&fx.issue_request("z@example.com", "flow-1", "s"))
-            .await
-            .unwrap(),
-        IssueOutcome::Issued { .. }
-    ));
-}
-
-#[test_with::env(DATABASE_URL)]
-#[tokio::test]
-async fn generation_change_invalidates_pending_challenges_and_issued_proofs() {
-    let fx = Fixture::new().await;
-    fx.ready_for_issuing().await;
-    let at = now();
-    let IssueOutcome::Issued {
-        challenge_id: pending,
-        ..
-    } = fx
-        .module
-        .issue_registration_email_challenge_at(
-            &fx.issue_request("a@example.com", "flow-1", "s1"),
-            at,
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("issue")
-    };
-    let pending_code = fx.last_sent().1;
-    let IssueOutcome::Issued {
-        challenge_id: confirmed,
-        ..
-    } = fx
-        .module
-        .issue_registration_email_challenge_at(
-            &fx.issue_request("b@example.com", "flow-1", "s2"),
-            at,
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("issue")
-    };
-    let confirmed_code = fx.last_sent().1;
-    let ConfirmOutcome::Confirmed { proof, .. } = fx
-        .module
-        .confirm_registration_email_challenge_at(&confirmed, &confirmed_code, at)
-        .await
-        .unwrap()
-    else {
-        panic!("confirm")
-    };
-
-    fx.set_email_snapshot(config(Protection::Email, "e2"));
-    assert_eq!(
-        fx.module
-            .confirm_registration_email_challenge_at(&pending, &pending_code, at)
-            .await
-            .unwrap(),
-        ConfirmOutcome::Rejected
-    );
-    assert_eq!(
-        fx.module
-            .verify_registration_email_proof_at("flow-1", "b@example.com", &proof, at)
-            .await
-            .unwrap(),
-        ProofVerification::Rejected(ProofRejection::GenerationMismatch)
-    );
-    assert_eq!(
-        fx.module
-            .issue_registration_email_challenge_at(
-                &fx.issue_request("c@example.com", "flow-1", "s3"),
-                at
-            )
-            .await
-            .unwrap(),
-        IssueOutcome::Unavailable
-    );
-}
-
 // ---- BOT token (hook から呼ぶ内部 use case) ------------------------------------------------------------
 
 #[test_with::env(DATABASE_URL)]
@@ -1428,127 +878,7 @@ async fn bot_token_verification_records_provider_outcomes_but_not_user_rejection
 
 #[test_with::env(DATABASE_URL)]
 #[tokio::test]
-async fn the_public_response_sequence_is_identical_whatever_happens_after_the_recipient_is_presented(
-) {
-    // 宛先を提示した後の結果 (受理・RCPT 550/450/421・DATA 4xx/5xx・RCPT 後の timeout) を、公開応答の列
-    // (A への発行の応答と、その後の別宛先 B への発行の応答) から区別できない。結果は実際の SMTP 分類関数で作る。
-    use driver::registration_protection::smtp::{classify_smtp_failure, SmtpFailure, SmtpStage};
-    let failure = |stage, code: Option<u16>, timeout: bool| {
-        classify_smtp_failure(
-            SmtpFailure {
-                stage,
-                code,
-                timeout,
-                ..SmtpFailure::default()
-            },
-            SendPurpose::Registration,
-        )
-    };
-    let mut shapes = Vec::new();
-    let mut followups = Vec::new();
-    for (index, result) in [
-        accepted(),
-        failure(SmtpStage::Rcpt, Some(550), false),
-        failure(SmtpStage::Rcpt, Some(450), false),
-        failure(SmtpStage::Rcpt, Some(421), false),
-        failure(SmtpStage::Data, Some(452), false),
-        failure(SmtpStage::Data, Some(554), false),
-        failure(SmtpStage::Data, Some(500), false),
-        failure(SmtpStage::Rcpt, None, true),
-        failure(SmtpStage::Data, None, true),
-        failure(SmtpStage::Rcpt, None, false),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let fx = Fixture::new().await;
-        fx.ready_for_issuing().await;
-        *fx.module.email.send.lock().unwrap() = result;
-        let at = now();
-        let outcome = fx
-            .module
-            .issue_registration_email_challenge_at(
-                &fx.issue_request("someone@example.com", "flow-1", "s"),
-                at,
-            )
-            .await
-            .unwrap();
-        let IssueOutcome::Issued {
-            challenge_id,
-            expires_at,
-        } = outcome
-        else {
-            panic!("case {index}: {outcome:?}");
-        };
-        assert_eq!(challenge_id.len(), 32, "case {index}");
-        shapes.push(expires_at - at);
-
-        // 後続の別宛先への発行の応答も、先行宛先 A の結果によらず同じ (先行宛先の状態の判別器にならない)。
-        *fx.module.email.send.lock().unwrap() = accepted();
-        let followup = fx
-            .module
-            .issue_registration_email_challenge_at(
-                &fx.issue_request("other@example.com", "flow-1", "s2"),
-                at + Duration::seconds(1),
-            )
-            .await
-            .unwrap();
-        let IssueOutcome::Issued { expires_at, .. } = followup else {
-            panic!("case {index}: the follow-up issuance must not reveal the earlier recipient: {followup:?}");
-        };
-        followups.push(expires_at - at);
-        assert_eq!(
-            fx.email_view().await.effective.status,
-            ReadinessStatus::Operational,
-            "case {index}: a recipient-dependent result never changes the readiness"
-        );
-    }
-    assert!(shapes.windows(2).all(|pair| pair[0] == pair[1]));
-    assert!(followups.windows(2).all(|pair| pair[0] == pair[1]));
-}
-
-#[test_with::env(DATABASE_URL)]
-#[tokio::test]
-async fn a_short_lived_flow_caps_the_challenge_and_the_browser_cookie_is_forwarded() {
-    let fx = Fixture::new().await;
-    fx.ready_for_issuing().await;
-    fx.set_flow("short-flow", Duration::seconds(90));
-    let at = now();
-    let outcome = fx
-        .module
-        .issue_registration_email_challenge_at(
-            &IssueRequest {
-                email: "a@example.com",
-                flow_id: "short-flow",
-                flow_cookie: Some("csrf_token_x=1"),
-                source: "s",
-            },
-            at,
-        )
-        .await
-        .unwrap();
-    let IssueOutcome::Issued { expires_at, .. } = outcome else {
-        panic!("{outcome:?}")
-    };
-    assert!(expires_at <= at + Duration::seconds(90) + Duration::seconds(2));
-    assert!(expires_at < at + Duration::minutes(10));
-    assert_eq!(
-        fx.module
-            .flows
-            .cookies
-            .lock()
-            .unwrap()
-            .last()
-            .cloned()
-            .flatten(),
-        Some("csrf_token_x=1".to_string())
-    );
-}
-
-#[test_with::env(DATABASE_URL)]
-#[tokio::test]
-async fn a_canary_delivery_failure_makes_an_operational_email_unhealthy_while_public_failures_do_not(
-) {
+async fn a_canary_delivery_failure_makes_an_operational_email_unhealthy() {
     use driver::registration_protection::smtp::{classify_smtp_failure, SmtpFailure, SmtpStage};
     let fx = Fixture::new().await;
     fx.bootstrap_bot().await;
@@ -1560,20 +890,7 @@ async fn a_canary_delivery_failure_makes_an_operational_email_unhealthy_while_pu
         ..SmtpFailure::default()
     };
 
-    // 公開要求で同じ DATA 452 が起きても、観測は変わらない (attempt レベル)。
     fx.set_gate_admin_state(AdminState::Open).await;
-    fx.set_flow("flow-1", Duration::hours(1));
-    *fx.module.email.send.lock().unwrap() =
-        classify_smtp_failure(failure, SendPurpose::Registration);
-    fx.module
-        .issue_registration_email_challenge(&fx.issue_request("a@example.com", "flow-1", "s"))
-        .await
-        .unwrap();
-    assert_eq!(
-        fx.email_view().await.effective.status,
-        ReadinessStatus::Operational
-    );
-    assert!(fx.gate().await.observation.email.is_effective());
 
     // 管理者 canary (固定宛先) の配送で DATA 452 になれば、provider の一時障害として記録され、
     // operational だったメールは非健全 (Unhealthy) へ遷移する。
@@ -1845,64 +1162,6 @@ fn smtp_failure(
 
 #[test_with::env(DATABASE_URL)]
 #[tokio::test]
-async fn a_public_code_confirmation_does_not_clear_a_connection_failure_observed_after_the_send() {
-    use driver::registration_protection::smtp::SmtpStage;
-    let fx = Fixture::new().await;
-    fx.ready_for_issuing().await;
-    let IssueOutcome::Issued { challenge_id, .. } = fx
-        .module
-        .issue_registration_email_challenge_at(
-            &fx.issue_request("alice@example.com", "flow-1", "203.0.113.1"),
-            now(),
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("expected an issued challenge");
-    };
-    let (_, code) = fx.last_sent();
-
-    // 送信の後に、現在の接続・認証の障害が観測される。
-    *fx.module.email.probe.lock().unwrap() =
-        smtp_failure(SmtpStage::Auth, 535, SendPurpose::Canary);
-    fx.module
-        .run_registration_protection_probe(Protection::Email)
-        .await
-        .unwrap();
-    assert_eq!(
-        fx.email_view().await.effective.status,
-        ReadinessStatus::ConfigurationInvalid
-    );
-
-    // 障害前の送信に対する code 確認 (過去のメール所有) は、現在の SMTP 認証の復旧の証拠ではない。
-    let confirmed = fx
-        .module
-        .confirm_registration_email_challenge_at(&challenge_id, &code, now())
-        .await
-        .unwrap();
-    assert!(matches!(confirmed, ConfirmOutcome::Confirmed { .. }));
-    let view = fx.email_view().await;
-    assert_eq!(view.effective.status, ReadinessStatus::ConfigurationInvalid);
-    assert_eq!(view.effective.reason, ReasonCode::SmtpAuthFailed);
-    assert_eq!(
-        fx.gate().await.observation.email,
-        ProtectionObservation::UNCONFIGURED
-    );
-
-    // SMTP 対話で MAIL FROM まで検証した新しい probe だけが解除する。
-    *fx.module.email.probe.lock().unwrap() = probe_ok();
-    fx.module
-        .run_registration_protection_probe(Protection::Email)
-        .await
-        .unwrap();
-    assert_eq!(
-        fx.email_view().await.effective.status,
-        ReadinessStatus::Operational
-    );
-}
-
-#[test_with::env(DATABASE_URL)]
-#[tokio::test]
 async fn a_canary_delivery_that_began_before_a_later_failure_does_not_clear_it() {
     use driver::registration_protection::smtp::SmtpStage;
     let fx = Fixture::new().await;
@@ -1955,14 +1214,11 @@ async fn a_canary_delivery_that_began_before_a_later_failure_does_not_clear_it()
 async fn a_mail_from_failure_is_cleared_only_by_a_probe_that_verifies_mail_from() {
     use driver::registration_protection::smtp::SmtpStage;
     let fx = Fixture::new().await;
-    fx.ready_for_issuing().await;
-    *fx.module.email.send.lock().unwrap() =
-        smtp_failure(SmtpStage::MailFrom, 550, SendPurpose::Registration);
+    fx.ready_and_open().await;
+    *fx.module.email.canary_send.lock().unwrap() =
+        smtp_failure(SmtpStage::MailFrom, 550, SendPurpose::Canary);
     fx.module
-        .issue_registration_email_challenge_at(
-            &fx.issue_request("alice@example.com", "flow-1", "203.0.113.1"),
-            now(),
-        )
+        .verify_registration_protection(&fx.admin(), Protection::Email)
         .await
         .unwrap();
     let view = fx.email_view().await;

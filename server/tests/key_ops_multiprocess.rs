@@ -47,7 +47,6 @@ fn client() -> reqwest::Client {
 struct Process {
     child: Child,
     base: String,
-    log: std::path::PathBuf,
     _dir: tempfile::TempDir,
 }
 
@@ -106,7 +105,6 @@ impl Process {
         let mut server = Self {
             child,
             base: format!("http://{address}"),
-            log,
             _dir: dir,
         };
         let http = client();
@@ -137,13 +135,21 @@ impl Process {
         write_secret(&self._dir.path().join("master-key-password.next"), next);
     }
 
-    fn logs(&self) -> String {
-        std::fs::read_to_string(&self.log).unwrap_or_default()
+    async fn call(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> Value {
+        self.call_with_timeout(method, path, body, Duration::from_secs(20))
+            .await
     }
 
-    async fn call(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> Value {
+    async fn call_with_timeout(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+        timeout: Duration,
+    ) -> Value {
         let mut request = client()
             .request(method, format!("{}{path}", self.base))
+            .timeout(timeout)
             .header("x-emumet-test-token", TOKEN);
         if let Some(body) = body {
             request = request.json(&body);
@@ -151,9 +157,8 @@ impl Process {
         let response = request.send().await.unwrap();
         assert!(
             response.status().is_success(),
-            "{path}: {} {}",
-            response.status(),
-            self.logs()
+            "HTTP request failed with status {}",
+            response.status()
         );
         response.json().await.unwrap()
     }
@@ -413,10 +418,11 @@ impl Process {
     async fn reencrypt(&self, password: &[u8]) -> Value {
         let password = String::from_utf8(password.to_vec()).unwrap();
         let preview = self
-            .call(
+            .call_with_timeout(
                 reqwest::Method::POST,
                 "/__test__/keys/reencrypt/preview",
                 Some(json!({ "password": password })),
+                Duration::from_secs(60),
             )
             .await;
         assert_eq!(preview["outcome"], "preview", "{preview}");
@@ -424,7 +430,7 @@ impl Process {
             !preview.to_string().contains(&password),
             "the password must not come back"
         );
-        self.call(
+        self.call_with_timeout(
             reqwest::Method::POST,
             "/__test__/keys/reencrypt/start",
             Some(json!({
@@ -432,6 +438,7 @@ impl Process {
                 "expected_digest": preview["digest"],
                 "reason": "mp-2",
             })),
+            Duration::from_secs(60),
         )
         .await
     }

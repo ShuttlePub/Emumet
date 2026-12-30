@@ -6,84 +6,153 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = ROOT / "ory/kratos/kratos.yml"
-BODY = "file:///etc/config/kratos/registration-hook.jsonnet"
+HOOK_BODIES = {
+    "code": "file:///etc/config/kratos/registration-hook.jsonnet",
+    "passkey": "file:///etc/config/kratos/registration-hook-passkey.jsonnet",
+}
+COURIER_BODY = "file:///etc/config/kratos/courier.jsonnet"
+COURIER_URL_PLACEHOLDER = "http://127.0.0.1:8082/courier/messages"
 PLACEHOLDER = "__EMUMET_REGISTRATION_GUARD_BEARER__"
-NON_REGISTRATION = {"profile", "link", "totp", "lookup_secret"}
+COURIER_PLACEHOLDER = "__EMUMET_AUTH_MAIL_COURIER_BEARER__"
+REGISTRATION_METHODS = {"code", "passkey"}
+DISABLED_METHODS = {"password", "oidc", "webauthn", "link", "profile"}
+SECOND_FACTORS = {"totp", "lookup_secret"}
+CODE_TTL_SECONDS = 600
+DURATION_UNITS = {"ns": 1e-9, "us": 1e-6, "µs": 1e-6, "ms": 1e-3, "s": 1, "m": 60, "h": 3600}
+DURATION_PART = re.compile(r"(\d+(?:\.\d+)?)(ns|us|µs|ms|s|m|h)")
+
+
+def duration_seconds(value):
+    """A Go duration such as `10m` or `1h30m`."""
+    if not isinstance(value, str) or not re.fullmatch(f"(?:{DURATION_PART.pattern})+", value):
+        raise ValueError("flow and code lifespans must be explicit durations")
+    return sum(float(number) * DURATION_UNITS[unit] for number, unit in DURATION_PART.findall(value))
+
+
+def api_key(value):
+    return {"type": "api_key", "config": {"name": "Authorization", "in": "header", "value": value}}
+
+
+def guard_hook(hook, method):
+    config = hook["config"]
+    if (hook["hook"] != "web_hook" or config["method"] != "POST"
+            or config["body"] != HOOK_BODIES[method]
+            or config["response"] != {"parse": True, "ignore": False}
+            or config["auth"] != api_key(PLACEHOLDER)):
+        raise ValueError("registration guard contract changed")
+    return config
+
+
+def validate_methods(methods):
+    for name, method in methods.items():
+        if name not in REGISTRATION_METHODS | SECOND_FACTORS and method.get("enabled", False):
+            raise ValueError("only code and passkey registration are accepted by this contract")
+    if any(methods[name].get("enabled") is not False for name in DISABLED_METHODS):
+        raise ValueError("password, oidc, webauthn, link and profile must be explicitly disabled")
+    if not all(methods[name].get("enabled") for name in REGISTRATION_METHODS):
+        raise ValueError("code and passkey must be enabled")
+    if methods["code"].get("passwordless_enabled") is not True:
+        raise ValueError("code must be a passwordless sign-up method")
 
 
 def validate_contract(config):
     """Adding a registration method requires matching pre-persist coverage first."""
-    methods = config["selfservice"]["methods"]
-    active = []
-    for name, method in methods.items():
-        if name in NON_REGISTRATION or not method.get("enabled", False):
-            continue
-        if name == "code" and not method.get("passwordless_enabled", False):
-            continue
-        active.append(name)
-    if active != ["password"]:
-        raise ValueError("only password registration is accepted by this deployment contract")
-    hooks = config["selfservice"]["flows"]["registration"]["after"]["password"]["hooks"]
-    if len(hooks) != 1 or hooks[0]["hook"] != "web_hook":
+    selfservice = config["selfservice"]
+    validate_methods(selfservice["methods"])
+    flows = selfservice["flows"]
+    after = flows["registration"]["after"]
+    if set(after) != REGISTRATION_METHODS:
+        raise ValueError("registration after hooks must be exactly the guarded methods")
+    code, passkey = after["code"]["hooks"], after["passkey"]["hooks"]
+    if len(code) != 2 or code[1] != {"hook": "session"} or len(passkey) != 1:
         raise ValueError("registration requires the method-specific guard hook")
-    hook = hooks[0]["config"]
-    if (hook["method"] != "POST" or hook["body"] != BODY
-            or hook["response"] != {"parse": True, "ignore": False}
-            or hook["auth"] != {
-                "type": "api_key",
-                "config": {"name": "Authorization", "in": "header", "value": PLACEHOLDER},
-            }):
-        raise ValueError("registration guard contract changed")
-    return hook
+    hooks = [guard_hook(code[0], "code"), guard_hook(passkey[0], "passkey")]
+    if any(flows[name].get("enabled") is not False for name in ("recovery", "verification")):
+        raise ValueError("recovery and verification must be disabled")
+    if any(duration_seconds(flows[name].get("lifespan")) <= CODE_TTL_SECONDS
+           for name in ("registration", "login")):
+        raise ValueError("flows must outlive the code")
+    if duration_seconds(selfservice["methods"]["code"]["config"]["lifespan"]) != CODE_TTL_SECONDS:
+        raise ValueError("the code lifespan must be exactly 600 seconds")
+    courier = config["courier"]
+    request = courier["http"]["request_config"]
+    retries = courier.get("message_retries")
+    if (courier.get("delivery_strategy") != "http" or request["url"] != COURIER_URL_PLACEHOLDER
+            or request["method"] != "POST" or request["body"] != COURIER_BODY
+            or request["auth"] != api_key(COURIER_PLACEHOLDER)
+            or type(retries) is not int):
+        raise ValueError("courier contract changed")
+    if config.get("log", {}).get("leak_sensitive_values", False) is not False:
+        raise ValueError("sensitive values must not be logged")
+    return hooks
 
 
-def validate_url(value):
+def validate_url(value, path="/registration/pre-persist"):
     url = urlsplit(value)
     if (not url.hostname or url.username or url.password or url.query or url.fragment
-            or url.path != "/registration/pre-persist"):
-        raise ValueError("hook URL must name the private registration check endpoint")
+            or url.path != path):
+        raise ValueError("URL must name the private endpoint")
     loopback = False
     try:
         loopback = ipaddress.ip_address(url.hostname).is_loopback
     except ValueError:
         pass
     if url.scheme != "https" and not (url.scheme == "http" and loopback):
-        raise ValueError("non-loopback hook transport requires HTTPS")
+        raise ValueError("non-loopback transport requires HTTPS")
 
 
-def render(config, secret, hook_url):
+def validate_secret(secret):
     if len(secret) < 32 or not all(33 <= ord(c) <= 126 for c in secret):
-        raise ValueError("hook secret must contain at least 32 visible ASCII bytes")
+        raise ValueError("secrets must contain at least 32 visible ASCII bytes")
+
+
+def render(config, secret, hook_url, courier_secret, courier_url):
+    validate_secret(secret)
+    validate_secret(courier_secret)
+    if secret == courier_secret:
+        raise ValueError("the hook and courier secrets must differ")
     validate_url(hook_url)
+    validate_url(courier_url, "/courier/messages")
     config = copy.deepcopy(config)
-    hook = validate_contract(config)
-    hook["url"] = hook_url
-    hook["auth"]["config"]["value"] = "Bearer " + secret
+    for hook in validate_contract(config):
+        hook["url"] = hook_url
+        hook["auth"]["config"]["value"] = "Bearer " + secret
+    request = config["courier"]["http"]["request_config"]
+    request["url"] = courier_url
+    request["auth"]["config"]["value"] = "Bearer " + courier_secret
     return config
+
+
+def read_secret(path):
+    if path.stat().st_mode & 0o077:
+        raise ValueError("secret files must not be group/world-readable")
+    return path.read_text(encoding="ascii").strip()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--secret-file", type=Path, required=True)
+    parser.add_argument("--courier-secret-file", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--hook-url", default="http://127.0.0.1:8081/registration/pre-persist")
+    parser.add_argument("--courier-url", default=COURIER_URL_PLACEHOLDER)
     args = parser.parse_args()
     try:
-        if args.secret_file.stat().st_mode & 0o077:
-            raise ValueError("hook secret file must not be group/world-readable")
-        secret = args.secret_file.read_text(encoding="ascii").strip()
-        config = render(json.loads(TEMPLATE.read_text()), secret, args.hook_url)
+        config = render(json.loads(TEMPLATE.read_text()),
+                        read_secret(args.secret_file), args.hook_url,
+                        read_secret(args.courier_secret_file), args.courier_url)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         # Refuse overwriting another file; output contains a bearer credential.
         fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as output:
             json.dump(config, output, indent=2)
             output.write("\n")
-    except (ValueError, OSError, KeyError, UnicodeError):
+    except (ValueError, OSError, KeyError, TypeError, UnicodeError):
         parser.exit(1, "Could not render guarded Kratos config; check contract, key file and output path.\n")
     print("Rendered guarded Kratos config (secret omitted).")
 

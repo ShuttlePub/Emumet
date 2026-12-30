@@ -1,11 +1,11 @@
 mod api;
 mod auth;
+mod auth_assurance_guard;
 mod auth_mail;
 mod cutover;
 mod error;
 mod handler;
 mod instance_identity;
-mod kratos;
 mod logging;
 mod openapi;
 mod post_relay_cli;

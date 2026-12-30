@@ -1,6 +1,9 @@
 #[path = "support/auth.rs"]
 pub mod auth;
 
+#[path = "support/mail_code.rs"]
+pub mod mail_code;
+
 #[path = "support/db.rs"]
 pub mod db;
 

@@ -44,7 +44,11 @@ async fn table_names(pool: &Pool<Postgres>) -> Vec<String> {
 async fn retained_snapshot(pool: &Pool<Postgres>) -> Snapshot {
     let mut snapshot = Snapshot::new();
     for table in table_names(pool).await {
-        if RESET_TARGETS.contains(&table.as_str()) || table == LEDGER || table == "_sqlx_migrations"
+        if RESET_TARGETS.contains(&table.as_str())
+            || table == LEDGER
+            || table == "_sqlx_migrations"
+            // Dropped by a later migration (20261225000001), which `apply_reset` also applies.
+            || table.starts_with("registration_email_")
         {
             continue;
         }

@@ -23,6 +23,7 @@
 #   - cargo
 #   - openssl
 #   - curl
+#   - python3 (e2e/suite_runner.py)
 
 set -euo pipefail
 
@@ -62,6 +63,7 @@ command -v docker >/dev/null 2>&1 || { err "docker not found"; exit 1; }
 command -v cargo >/dev/null 2>&1 || { err "cargo not found"; exit 1; }
 command -v openssl >/dev/null 2>&1 || { err "openssl not found"; exit 1; }
 command -v curl >/dev/null 2>&1 || { err "curl not found (required for readiness checks)"; exit 1; }
+command -v python3 >/dev/null 2>&1 || { err "python3 not found (required for the test runner)"; exit 1; }
 command -v timeout >/dev/null 2>&1 || { err "timeout not found (required for probe timeouts)"; exit 1; }
 command -v fuser >/dev/null 2>&1 || { err "fuser not found (required for port cleanup)"; exit 1; }
 command -v ss >/dev/null 2>&1 || { err "ss not found (required for port checks)"; exit 1; }
@@ -202,6 +204,9 @@ wait_for_service "postgres" "$COMPOSE_CMD exec -T postgres pg_isready -U postgre
 echo "  - kratos..."
 wait_for_service "kratos" "curl -sf --connect-timeout 2 --max-time 5 http://localhost:4433/health/alive"
 
+echo "  - mailpit..."
+wait_for_service "mailpit" "curl -sf --connect-timeout 2 --max-time 5 http://localhost:8025/api/v1/info"
+
 echo "  - hydra..."
 wait_for_service "hydra" "curl -sf --connect-timeout 2 --max-time 5 http://localhost:4444/health/alive"
 
@@ -267,7 +272,9 @@ echo "  EMUMET_TEST_MODE_TOKEN=(set — value not logged)"
 
 # ── 9. Start Emumet server ─────────────────────────────────────────────────
 info "Starting Emumet server in test-mode (host process)..."
-cargo run -p server --features test-mode &
+# These suites do not register through Kratos: no enforcement canary target, so that the server
+# never sends a canary to the development Kratos. Set on the command line, over any .env value.
+REGISTRATION_ENFORCEMENT_PROBE_TARGETS='[]' cargo run -p server --features test-mode &
 SERVER_PID=$!
 info "  Server PID: $SERVER_PID"
 
@@ -291,7 +298,7 @@ if [ "$SUITE" = all ]; then
 # ── 10. Run basic flow E2E tests ─────────────────────────────────────────────
 # These test core CRUD operations through the external server.
 info "Running basic flow E2E tests (e2e_basic_flow)..."
-if cargo test -p server --test e2e_basic_flow -- --ignored --test-threads=1 --nocapture; then
+if python3 e2e/suite_runner.py ap-basic -- --nocapture; then
     info "  Basic flow tests: PASSED"
 else
     err "Basic flow tests failed"
@@ -301,7 +308,7 @@ fi
 
 # ── 11. Run mock AP E2E tests ──────────────────────────────────────────────
 info "Running mock AP E2E tests (e2e_ap_mock)..."
-if cargo test -p server --test e2e_ap_mock -- --ignored --test-threads=1 --nocapture; then
+if python3 e2e/suite_runner.py ap-mock -- --nocapture; then
     info "  Mock AP tests: PASSED"
 else
     err "Mock AP tests failed"
@@ -311,7 +318,7 @@ fi
 
 # ── 12. Run Iceshrimp federation test ───────────────────────────────────────
 info "Running Iceshrimp federation test (e2e_ap_iceshrimp)..."
-if cargo test -p server --test e2e_ap_iceshrimp -- --ignored --test-threads=1 --nocapture; then
+if python3 e2e/suite_runner.py ap-iceshrimp -- --nocapture; then
     info "  Iceshrimp federation test: PASSED"
 else
     err "Iceshrimp federation test failed"
@@ -321,7 +328,7 @@ fi
 
 # ── 13. Run Mastodon federation test ────────────────────────────────────────
 info "Running Mastodon federation test (e2e_ap_mastodon)..."
-if cargo test -p server --test e2e_ap_mastodon -- --ignored --test-threads=1 --nocapture; then
+if python3 e2e/suite_runner.py ap-mastodon -- --nocapture; then
     info "  Mastodon federation test: PASSED"
 else
     err "Mastodon federation test failed"
@@ -333,6 +340,8 @@ fi
 
 # ── 13b. Key lifecycle tests (K2-09), only for EMUMET_E2E_SUITE=key-rotation ─────────────
 if [ "$SUITE" = key-rotation ]; then
+    # The two tests below run privately for e2e/key-evidence-summary.sh; the list is still checked.
+    python3 e2e/suite_runner.py ap-key-rotation --check-list
     key_rotation_failed=0
     key_rotation_index=0
     for key_rotation_test in key_rotation_mastodon key_rotation_iceshrimp; do
@@ -358,6 +367,19 @@ if [ "$SUITE" = key-rotation ]; then
         exit 1
     fi
 fi
+
+# ── 13c. Canary isolation ───────────────────────────────────────────────────
+# The server ran without a canary target: it wrote no canary and the development Kratos, which
+# these suites use for real logins, holds no reserved identity.
+canaries="$($COMPOSE_CMD -f compose.yml -f compose.ap-e2e.yml exec -T postgres \
+    psql "$DATABASE_URL" -tAc 'SELECT count(*) FROM registration_enforcement_canaries' </dev/null)"
+identities="$(curl -sf --max-time 30 'http://localhost:4434/admin/identities?page_size=500')"
+if [ "$canaries" != 0 ] || [[ "$identities" == *registration-canary.invalid* ]]; then
+    err "Canary isolation failed: canary rows=$canaries (or a reserved identity exists)"
+    kill $SERVER_PID 2>/dev/null
+    exit 1
+fi
+info "Canary isolation: canary rows=0, no reserved identity"
 
 # ── 14. Cleanup ─────────────────────────────────────────────────────────────
 info "Stopping Emumet server..."

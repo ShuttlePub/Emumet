@@ -1,1029 +1,788 @@
-//! Real Kratos + production Axum routers + PostgreSQL. Only the external providers are fake.
+//! Real Kratos + production Axum routers + PostgreSQL + the E4 auth mail listener and worker. Only
+//! the external providers, the BFF and the authenticator are fake.
 //! Run via e2e/registration-enforcement/run.sh, never against a shared database.
+//!
+//! D15 rows (provider states) used by T1: 1 both protections work, 2 Bot only, 3 Email only,
+//! 4 both temporarily down, 5 both configurations lost, 6 closed by an administrator, 7 override
+//! without protection, 8 override with protection restored, 9 automatic resume after 4,
+//! 10 restored after 5 but still latched, 11 manual reopen.
 use super::*;
-use crate::auth::{
-    encode_test_jwt, generate_test_keys, AuthClaims, JwksCache, OidcConfig, OneOrMany,
-};
-use crate::handler::AppModule;
+
+mod fixtures;
+mod harness;
+#[path = "../../tests/support/mail_code.rs"]
+mod mail_code;
+mod passkey;
+
 use application::service::registration_gate_webhook::DeliverRegistrationGateWebhooksUseCase;
 use application::service::registration_protection::RegistrationProtectionReadinessUseCase;
-use base64::Engine;
-use driver::registration_protection::EnvSource;
-use kernel::interfaces::database::{DatabaseConnection, DependOnDatabaseConnection};
-use reqwest::{Client, StatusCode as HttpStatus};
+use driver::registration_enforcement_probe::{HttpKratosEnforcementProbe, ProbeTargetSettings};
+use fixtures::{Rule, Step};
+use harness::*;
+use kernel::interfaces::auth_assurance::{
+    DependOnRegisteredIdentifierLookup, RegisteredIdentifierLookup,
+};
+use passkey::Passkey;
+use reqwest::StatusCode as Http;
 use serde_json::{json, Value};
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Mutex,
-};
-use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::task::JoinHandle;
-use wiremock::{
-    matchers::{method, path},
-    Mock, MockServer, ResponseTemplate,
-};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 const PUBLIC: &str = "http://127.0.0.1:19433";
 const ADMIN: &str = "http://127.0.0.1:19434";
-const APP: &str = "http://127.0.0.1:19480";
-const SECRET: &str = "fixture-only-guard-secret-at-least-32-bytes";
-const PASSWORD: &str = "Fixture-only-Password-4281!";
-const GATE: &str = "/api/v1/admin/registration-gate";
-const HOOK_DEADLINE: Duration = Duration::from_secs(5);
-const DELAYED_OBSERVATION: Duration = Duration::from_secs(10);
+/// The WebAuthn origin of the rendered configuration.
+const ORIGIN: &str = "http://localhost:3000";
+const CLOSED: Expect = Expect {
+    decision: Decision::AdminClosed,
+    closed: true,
+    ..Expect::ACCEPT
+};
 
-#[derive(Default)]
-struct HookActivity {
-    calls: AtomicUsize,
-    inflight: AtomicUsize,
-}
-
-struct ActiveHook(Arc<HookActivity>);
-impl Drop for ActiveHook {
-    fn drop(&mut self) {
-        self.0.inflight.fetch_sub(1, Ordering::SeqCst);
-    }
+fn bot() -> Value {
+    json!({"bot_token": format!("valid-{}", uuid::Uuid::new_v4())})
 }
 
-struct Smtp {
-    port: u16,
-    mode: Arc<AtomicUsize>, // 0=healthy, 1=temporary MAIL failure, 2=config loss
-    messages: Arc<Mutex<Vec<String>>>,
-    task: JoinHandle<()>,
-}
-impl Smtp {
-    async fn start() -> Self {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let mode = Arc::new(AtomicUsize::new(0));
-        let messages = Arc::new(Mutex::new(Vec::new()));
-        let (m, mail) = (mode.clone(), messages.clone());
-        let task = tokio::spawn(async move {
-            while let Ok((socket, _)) = listener.accept().await {
-                let (mode, messages) = (m.clone(), mail.clone());
-                tokio::spawn(async move {
-                    let (read, mut write) = socket.into_split();
-                    let mut lines = BufReader::new(read).lines();
-                    write.write_all(b"220 fixture ESMTP\r\n").await.unwrap();
-                    let mut data = None::<String>;
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        let answer = if let Some(body) = data.as_mut() {
-                            if line == "." {
-                                messages.lock().unwrap().push(data.take().unwrap());
-                                "250 accepted\r\n".to_owned()
-                            } else {
-                                body.push_str(&line);
-                                body.push('\n');
-                                continue;
-                            }
-                        } else if line.starts_with("EHLO") {
-                            "250-fixture\r\n250 8BITMIME\r\n".to_owned()
-                        } else if line.starts_with("MAIL FROM") {
-                            match mode.load(Ordering::SeqCst) {
-                                1 => "451 temporary provider outage\r\n",
-                                2 => "550 sender configuration invalid\r\n",
-                                _ => "250 sender accepted\r\n",
-                            }
-                            .to_owned()
-                        } else if line == "DATA" {
-                            data = Some(String::new());
-                            "354 send data\r\n".to_owned()
-                        } else if line == "QUIT" {
-                            let _ = write.write_all(b"221 bye\r\n").await;
-                            break;
-                        } else {
-                            "250 ok\r\n".to_owned()
-                        };
-                        if write.write_all(answer.as_bytes()).await.is_err() {
-                            break;
-                        }
-                    }
-                });
-            }
-        });
-        Self {
-            port,
-            mode,
-            messages,
-            task,
-        }
-    }
-    fn code(&self) -> String {
-        let messages = self.messages.lock().unwrap();
-        let last = messages.last().expect("SMTP DATA must have been received");
-        let (headers, body) = last.split_once("\n\n").expect("MIME body");
-        let decoded = if headers
-            .to_ascii_lowercase()
-            .contains("content-transfer-encoding: base64")
-        {
-            String::from_utf8(
-                base64::engine::general_purpose::STANDARD
-                    .decode(body.split_whitespace().collect::<String>())
-                    .unwrap(),
-            )
-            .unwrap()
-        } else {
-            body.replace("=\n", "")
-        };
-        decoded
-            .split(|c: char| !c.is_ascii_digit())
-            .find(|s| s.len() == 8) // E15c CODE_DIGITS=8, not Kratos native six-digit codes.
-            .expect("eight digit Emumet code in synthetic SMTP mail")
-            .to_string()
-    }
-}
-impl Drop for Smtp {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
+async fn healthy(app: &Harness) {
+    app.email_outage(None);
+    app.bot_mode.store(BOT_HEALTHY, Ordering::SeqCst);
+    app.maintenance().await;
 }
 
-struct Harness {
-    module: AppModule,
-    source: EnvSource,
-    siteverify: String,
-    token: String,
-    config: Arc<OidcConfig>,
-    jwks: Arc<JwksCache>,
-    tasks: Vec<JoinHandle<()>>,
-    http: Client,
-    kratos_db: sqlx::PgPool,
-    denied_emails: Mutex<Vec<String>>,
-    hook_activity: Arc<HookActivity>,
+/// Both protections verified and the gate opened.
+async fn open_gate(app: &Harness) -> Window {
+    app.probe().await;
+    app.bootstrap(true, true).await;
+    // Opening clears latches: there must be none.
+    app.fresh(CLOSED).await;
+    app.command("open", false, Http::OK).await;
+    app.fresh(Expect::ACCEPT).await
 }
-impl Drop for Harness {
-    fn drop(&mut self) {
-        for task in &self.tasks {
-            task.abort();
-        }
-    }
-}
-impl Harness {
-    async fn start(&mut self) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:19480")
-            .await
-            .unwrap();
-        let root = crate::root_router::build_root_router(
-            self.module.clone(),
-            self.config.clone(),
-            self.jwks.clone(),
-        );
-        self.tasks.push(tokio::spawn(async move {
-            axum::serve(
-                listener,
-                root.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-            .unwrap();
-        }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:19481")
-            .await
-            .unwrap();
-        let guard = router(
-            GuardConfig {
-                listen: listener.local_addr().unwrap(),
-                allowed_peers: vec!["127.0.0.1".parse().unwrap()],
-                secret: SECRET.to_string(),
-                deadline: HOOK_DEADLINE,
-                period: Duration::from_secs(30),
-            },
-            GuardApi(Arc::new(self.module.clone())),
-        );
-        let activity = self.hook_activity.clone();
-        let guard = guard.layer(axum::middleware::from_fn(
-            move |request: axum::extract::Request, next: axum::middleware::Next| {
-                let activity = activity.clone();
-                async move {
-                    activity.calls.fetch_add(1, Ordering::SeqCst);
-                    activity.inflight.fetch_add(1, Ordering::SeqCst);
-                    let _active = ActiveHook(activity);
-                    next.run(request).await
-                }
-            },
-        ));
-        self.tasks.push(tokio::spawn(async move {
-            axum::serve(
-                listener,
-                guard.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-            .unwrap();
-        }));
-    }
-    async fn restart(&mut self, source: EnvSource) {
-        for task in self.tasks.drain(..) {
-            task.abort();
-            let _ = task.await;
-        }
-        self.module = self
-            .module
-            .clone()
-            .with_registration_fixture(&source, &self.siteverify);
-        self.source = source;
-        self.start().await;
-        self.module.sync_registration_observation().await.unwrap();
-        self.module
-            .refresh_registration_enforcement()
-            .await
-            .unwrap();
-    }
-    async fn get(&self, path: &str) -> Value {
-        let response = self
-            .http
-            .get(format!("{APP}{path}"))
-            .bearer_auth(&self.token)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), HttpStatus::OK, "{path}");
-        response.json().await.unwrap()
-    }
-    async fn post(&self, path: &str, body: Value, expected: HttpStatus) -> Value {
-        let response = self
-            .http
-            .post(format!("{APP}{path}"))
-            .bearer_auth(&self.token)
-            .json(&body)
-            .send()
-            .await
-            .unwrap();
-        let status = response.status();
-        let bytes = response.bytes().await.unwrap();
-        assert_eq!(
-            status,
-            expected,
-            "{path}: {}",
-            String::from_utf8_lossy(&bytes)
-        );
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
-    }
-    async fn command(&self, command: &str, ack: bool, status: HttpStatus) -> Value {
-        let state = self.get(GATE).await;
-        println!(
-            "command {command}: decision={} enforcement={} latch={}",
-            state["decision"],
-            state["observation"]["enforcement_verified"],
-            state["enforcement_lost_latch"]
-        );
-        self.post(
-            &format!("{GATE}/{command}"),
-            json!({"revision": state["revision"], "acknowledge_warning": ack}),
-            status,
+
+/// E3-2a (9): only the two known templates were mailed and E4 never refused a delivery.
+async fn finish_checks(app: &Harness) {
+    let unknown: i64 = app
+        .kratos_scalar(
+            "SELECT count(*) FROM courier_messages WHERE template_type <> $1 \
+             AND template_type <> 'registration_code_valid'",
+            "login_code_valid",
         )
-        .await
-    }
-    async fn probe(&self) {
-        // Advance only the test scheduler, not readiness/evidence. The actual probe performs
-        // both real public registrations, receipt matching, and admin non-creation checks.
-        let mut connection = self
-            .module
-            .database_connection()
-            .connection()
-            .await
-            .unwrap();
-        sqlx::query("DELETE FROM registration_enforcement_probe_schedule")
-            .execute(&mut *connection)
-            .await
-            .unwrap();
-        drop(connection);
-        assert!(self
-            .module
-            .run_registration_enforcement_probe(time::Duration::seconds(30))
-            .await
-            .unwrap());
-    }
-    async fn maintenance(&self) {
-        let mut connection = self
-            .module
-            .database_connection()
-            .connection()
-            .await
-            .unwrap();
-        sqlx::query("DELETE FROM registration_protection_schedule")
-            .execute(&mut *connection)
-            .await
-            .unwrap();
-        drop(connection);
-        self.module
-            .run_registration_protection_maintenance(time::Duration::seconds(30))
-            .await
-            .unwrap();
-    }
-    /// d15-q05: the only bootstrap is the administrator's input-less verification. No widget token and no
-    /// canary code is supplied; the provider's real response (Siteverify's rejection of the dummy token
-    /// proving the secret valid, SMTP DATA acceptance for the fixed canary) is the evidence.
-    async fn bootstrap(&self, smtp: &Smtp, email: bool, bot: bool) {
-        if bot {
-            let result = self
-                .post(
-                    "/api/v1/admin/registration-gate/protections/bot/verify",
-                    json!({}),
-                    HttpStatus::OK,
-                )
-                .await;
-            assert_eq!(result["result"]["outcome"], "business_success");
-            assert_eq!(result["readiness"]["status"], "operational");
-            assert!(result["pending_challenge"].is_null());
-        }
-        if email {
-            let delivered = smtp.messages.lock().unwrap().len();
-            let result = self
-                .post(
-                    "/api/v1/admin/registration-gate/protections/email/verify",
-                    json!({}),
-                    HttpStatus::OK,
-                )
-                .await;
-            assert_eq!(result["result"]["outcome"], "business_success");
-            assert_eq!(result["readiness"]["status"], "operational");
-            assert!(result["pending_challenge"].is_null());
-            assert_eq!(
-                smtp.messages.lock().unwrap().len(),
-                delivered + 1,
-                "the canary was really delivered (DATA accepted)"
-            );
-        }
-        self.module.sync_registration_observation().await.unwrap();
-    }
-    async fn flow(&self, kind: &str) -> (Client, Value) {
-        let client = Client::builder()
-            .cookie_store(true)
-            .no_proxy()
-            .pool_max_idle_per_host(0)
-            .build()
-            .unwrap();
-        let response = client
-            .get(format!("{PUBLIC}/self-service/registration/{kind}"))
-            .header("Accept", "application/json")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), HttpStatus::OK);
-        (client, response.json().await.unwrap())
-    }
-    async fn proof(&self, client: &Client, flow: &Value, email: &str, smtp: &Smtp) -> String {
-        let response = client
-            .post(format!("{APP}/api/v1/registration/email-challenges"))
-            .json(&json!({"email":email,"flow_id":flow["id"]}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), HttpStatus::ACCEPTED);
-        let challenge: Value = response.json().await.unwrap();
-        let response = client
-            .post(format!(
-                "{APP}/api/v1/registration/email-challenges/{}/confirm",
-                challenge["challenge_id"].as_str().unwrap()
-            ))
-            .json(&json!({"code":smtp.code()}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), HttpStatus::OK);
-        response.json::<Value>().await.unwrap()["proof"]
+        .await;
+    assert_eq!(unknown, 0);
+    assert_eq!(app.proxy.rejected(), 0);
+}
+
+/// q08 (a): login and authenticated Account additions never touch the registration guard.
+async fn login_and_two_accounts(app: &mut Harness, phase: &str, expect: Expect) {
+    let email = address("login");
+    app.create_identity(&email).await;
+    let window = app.fresh(expect).await;
+    within(window);
+    assert_eq!(
+        app.permit("registration", &address("denied")).await["allowed"],
+        false
+    );
+    app.intact(expect).await;
+    app.wait_for_hook_quiescence().await;
+    let before = app.hook_total();
+    let delivered = app.smtp.data_count(&email);
+    let session = app.login(&email).await;
+    assert_eq!(app.smtp.data_count(&email), delivered + 1);
+    let admin = app.token.clone();
+    app.sign_in_as(
+        session["session"]["identity"]["id"]
             .as_str()
-            .unwrap()
-            .to_string()
-    }
-    async fn submit(
-        &self,
-        client: &Client,
-        flow: &Value,
-        email: &str,
-        payload: Value,
-        expected: bool,
-        form: bool,
-    ) {
-        if !expected {
-            self.denied_emails.lock().unwrap().push(email.to_string());
-        }
-        let before = self.identity_count(email).await;
-        assert_eq!(before, 0, "synthetic address must be fresh");
-        let csrf = flow["ui"]["nodes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|n| n["attributes"]["name"] == "csrf_token")
-            .map(|n| n["attributes"]["value"].clone());
-        let mut body = json!({"method":"password", "password":PASSWORD,"traits":{"email":email},"transient_payload":payload});
-        if let Some(csrf) = csrf {
-            body["csrf_token"] = csrf;
-        }
-        let request = client
-            .post(flow["ui"]["action"].as_str().unwrap())
-            .header("Accept", "application/json");
-        let response = if form {
-            let mut fields = vec![
-                ("method".to_string(), "password".to_string()),
-                ("password".into(), PASSWORD.into()),
-                ("traits.email".into(), email.into()),
-            ];
-            if let Some(csrf) = body["csrf_token"].as_str() {
-                fields.push(("csrf_token".into(), csrf.into()));
-            }
-            for (key, value) in payload.as_object().unwrap() {
-                fields.push((
-                    format!("transient_payload.{key}"),
-                    value.as_str().unwrap().to_string(),
-                ));
-            }
-            request.form(&fields).send().await.unwrap()
-        } else {
-            request.json(&body).send().await.unwrap()
-        };
-        let status = response.status();
-        assert_eq!(
-            self.identity_count(email).await,
-            i64::from(expected),
-            "identity persistence for {email}, HTTP {status}"
-        );
-        if expected {
-            assert!(status.is_success(), "{email}: {status}");
-        } else {
-            assert!(!status.is_success(), "denied {email}");
-        }
-        println!("registration {email}: created={expected} HTTP={status}");
-    }
-    async fn registration(
-        &self,
-        name: &str,
-        kind: &str,
-        email_proof: bool,
-        bot: bool,
-        smtp: &Smtp,
-        expected: bool,
-    ) {
-        let (client, flow) = self.flow(kind).await;
-        let email = format!("{name}@example.test");
-        let mut payload = json!({});
-        if email_proof {
-            payload["email_proof"] = json!(self.proof(&client, &flow, &email, smtp).await);
-        }
-        if bot {
-            payload["bot_token"] = json!(format!("valid-{}", uuid::Uuid::new_v4()));
-        }
-        self.submit(&client, &flow, &email, payload, expected, false)
-            .await;
-    }
-    async fn wait_for_hook_quiescence(&self) {
-        tokio::time::timeout(HOOK_DEADLINE * 2, async {
-            while self.hook_activity.inflight.load(Ordering::SeqCst) != 0 {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .expect("all observed hook requests must finish before post-processing checks");
-    }
-
-    async fn observe_denied_after_processing(&self, phase: &str) {
-        self.wait_for_hook_quiescence().await;
-        // Two hook deadlines and longer than the fixture's six-second Siteverify stall.
-        // A response-time absence check alone does not exclude a later persist.
-        assert!(DELAYED_OBSERVATION >= HOOK_DEADLINE * 2);
-        let denied = self.denied_emails.lock().unwrap().clone();
-        assert!(!denied.is_empty());
-        let began = std::time::Instant::now();
-        loop {
-            assert_eq!(self.hook_activity.inflight.load(Ordering::SeqCst), 0);
-            for email in &denied {
-                assert_eq!(
-                    self.identity_count(email).await,
-                    0,
-                    "late identity persistence after denied registration: {email} ({phase})"
-                );
-            }
-            if began.elapsed() >= DELAYED_OBSERVATION {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        println!(
-            "D15 denied_identity_reobserved_{phase} emails={} window_secs={} hook_inflight=0 ok",
-            denied.len(),
-            began.elapsed().as_secs()
-        );
-    }
-
-    async fn identity_count(&self, email: &str) -> i64 {
-        let rows: Value = self
-            .http
-            .get(format!("{ADMIN}/admin/identities?page_size=250"))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let admin_count = rows
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|r| r["traits"]["email"] == email)
-            .count() as i64;
-        let db_count: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM identities WHERE traits::jsonb ->> 'email' = $1",
+            .expect("real login identity"),
+    );
+    for name in ["First", "Second"] {
+        app.post(
+            "/api/v1/accounts",
+            json!({
+                "name": format!("e3-{name}-{}", uuid::Uuid::new_v4()),
+                "is_bot": false,
+                "profile_username": format!("u{}", uuid::Uuid::new_v4().simple()),
+            }),
+            Http::CREATED,
         )
-        .bind(email)
-        .fetch_one(&self.kratos_db)
-        .await
-        .unwrap();
-        assert_eq!(
-            admin_count, db_count,
-            "Kratos admin/DB persistence must agree"
-        );
-        db_count
+        .await;
     }
+    app.token = admin;
+    app.wait_for_hook_quiescence().await;
+    assert_eq!(app.hook_total(), before, "{phase}");
+    app.intact(expect).await;
+    println!("D15 q08_{phase}_login_accounts_hook_delta_zero ok");
 }
 
-fn source(smtp: &Smtp, email: bool, bot: bool) -> EnvSource {
-    EnvSource::new()
-        .with("REGISTRATION_SMTP_HOST", "127.0.0.1")
-        .with("REGISTRATION_SMTP_PORT", &smtp.port.to_string())
-        .with("REGISTRATION_SMTP_TLS", "plaintext")
-        .with("REGISTRATION_EMAIL_FROM", "guard@example.test")
-        .with("REGISTRATION_EMAIL_CANARY_ADDRESS", "canary@example.test")
-        .with(
-            "REGISTRATION_EMAIL_ENABLED",
-            if email { "true" } else { "false" },
+/// The passkey step of a browser registration flow; returns what Kratos answered.
+async fn register_passkey(app: &Harness, email: &str) -> (Http, Value) {
+    let flow = app.flow("registration", true).await;
+    let (status, step) = app
+        .submit(
+            &flow,
+            json!({"method": "profile", "traits": {"email": email}}),
         )
-        .with("REGISTRATION_TURNSTILE_SITE_KEY", "fixture-site")
-        .with("REGISTRATION_TURNSTILE_SECRET", "fixture-secret")
-        .with("REGISTRATION_TURNSTILE_EXPECTED_HOSTNAME", "guard.example")
-        .with("REGISTRATION_TURNSTILE_EXPECTED_ACTION", "register")
-        .with(
-            "REGISTRATION_TURNSTILE_ENABLED",
-            if bot { "true" } else { "false" },
-        )
-}
-
-async fn kratos_hook(enabled: bool) {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap();
-    let runtime = root.join("e2e/registration-enforcement/runtime");
-    let mut config: Value =
-        serde_json::from_slice(&std::fs::read(runtime.join("guarded.json")).unwrap()).unwrap();
-    if !enabled {
-        config["selfservice"]["flows"]["registration"]["after"]["password"]["hooks"] = json!([]);
-    }
-    std::fs::write(
-        runtime.join("kratos.json"),
-        serde_json::to_vec_pretty(&config).unwrap(),
+        .await;
+    assert_eq!(status, Http::BAD_REQUEST, "{step}");
+    let create = node(&step, "passkey_create_data").expect("passkey is offered");
+    let (_, credential) = Passkey::create(&create);
+    app.submit(
+        &flow,
+        json!({
+            "method": "passkey",
+            "passkey_register": credential,
+            "traits": {"email": email},
+        }),
     )
-    .unwrap();
-    let engine = std::env::var("REGISTRATION_E2E_ENGINE").unwrap_or_else(|_| "docker".into());
-    let output = tokio::process::Command::new(engine)
-        .args([
-            "compose",
-            "-p",
-            "emumet-registration-enforcement-e15d",
-            "-f",
-        ])
-        .arg(root.join("e2e/registration-enforcement/compose.yml"))
-        .args(["restart", "kratos"])
-        .output()
-        .await
-        .unwrap();
-    assert!(output.status.success(), "fixture restart failed");
-    let client = Client::new();
-    for _ in 0..90 {
-        if client
-            .get(format!("{PUBLIC}/health/ready"))
-            .send()
-            .await
-            .is_ok_and(|r| r.status().is_success())
-        {
-            return;
+    .await
+}
+
+/// A TCP forwarder, so that one Kratos can be probed as another target.
+async fn forwarder(to: &'static str) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                if let Ok(mut outbound) = tokio::net::TcpStream::connect(to).await {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                }
+            });
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    panic!("Kratos did not restart");
+    });
+    (url, task)
+}
+
+async fn reserved_identities(app: &Harness) -> i64 {
+    app.kratos_scalar(
+        "SELECT count(*) FROM identities WHERE traits::jsonb ->> 'email' LIKE $1",
+        "%@registration-canary.invalid",
+    )
+    .await
 }
 
 #[ignore = "dedicated real Kratos fixture; run e2e/registration-enforcement/run.sh"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn real_kratos_d15_q01_through_q11() {
-    let _ = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::ERROR)
-        .with_test_writer()
-        .try_init();
-    assert_eq!(std::env::var("REGISTRATION_KRATOS_E2E").as_deref(), Ok("1"));
-    kernel::ensure_generator_initialized();
-    // Fixed loopback URLs belong exclusively to the disposable compose project.
-    let fixture_client = Client::new();
-    let rows: Vec<Value> = fixture_client
-        .get(format!("{ADMIN}/admin/identities?page_size=250"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    for identity in rows {
-        let email = identity["traits"]["email"].as_str().unwrap();
-        assert!(
-            email.ends_with("@example.test") || email.ends_with("@registration-canary.invalid")
-        );
-        assert!(fixture_client
-            .delete(format!(
-                "{ADMIN}/admin/identities/{}",
-                identity["id"].as_str().unwrap()
-            ))
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .is_success());
-    }
-    let smtp = Smtp::start().await;
-    let provider = MockServer::start().await;
-    let mode = Arc::new(AtomicUsize::new(0));
-    let response_mode = mode.clone();
-    Mock::given(method("POST")).and(path("/siteverify")).respond_with(move |request: &wiremock::Request| {
-        match response_mode.load(Ordering::SeqCst) {
-            1 => ResponseTemplate::new(503),
-            2 => ResponseTemplate::new(200).set_body_json(json!({"success":false,"error-codes":["invalid-input-secret"]})),
-            _ => {
-                let form: std::collections::HashMap<_,_> = url::form_urlencoded::parse(&request.body).into_owned().collect();
-                if form.get("response").is_some_and(|s|s.starts_with("valid-")) {
-                    ResponseTemplate::new(200).set_body_json(json!({"success":true,"hostname":"guard.example","action":"register","challenge_ts":time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap()}))
-                } else if form.get("response").is_some_and(|s|s == "timeout") { ResponseTemplate::new(503).set_delay(Duration::from_secs(6)) }
-                else { ResponseTemplate::new(200).set_body_json(json!({"success":false,"error-codes":["invalid-input-response"]})) }
-            }
-        }
-    }).mount(&provider).await;
-    Mock::given(method("POST"))
-        .and(path("/relation-tuples/check"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"allowed":true})))
-        .mount(&provider)
-        .await;
-    Mock::given(method("PUT"))
-        .and(path("/admin/relation-tuples"))
-        .respond_with(ResponseTemplate::new(201))
-        .mount(&provider)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/webhook"))
-        .respond_with(ResponseTemplate::new(204))
-        .mount(&provider)
-        .await;
-    let siteverify = format!("{}/siteverify", provider.uri());
-    let settings = source(&smtp, false, true);
-    let key_file = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(key_file.path(), b"fixture-only-master-key-password").unwrap();
-    let module = AppModule::new_for_test_urls(
-        provider.uri(),
-        PUBLIC.to_string(),
-        provider.uri(),
-        provider.uri(),
-    )
-    .await
-    .unwrap()
-    .with_registration_fixture(&settings, &siteverify)
-    .with_password_provider(driver::crypto::FilePasswordProvider::with_paths(
-        key_file.path(),
-        key_file.path(),
-    ))
-    .await
-    .with_webhook_sender(
-        driver::webhook::HttpWebhookSender::from_values_allowing_insecure_loopback(
-            &format!("{}/webhook", provider.uri()),
-            "fixture-webhook-secret-at-least-32-bytes",
-        ),
-    );
-    let mut db = module.database_connection().connection().await.unwrap();
-    sqlx::query("TRUNCATE registration_gate_webhook_attempts, registration_gate_webhook_deliveries, registration_gate_webhook_endpoints, registration_gate_webhook_endpoint_audit, registration_gate_webhook_env_import, registration_gate_webhook_state, registration_gate_event_reads, registration_gate_events, registration_gate_audit, registration_gate_state, registration_enforcement_probe_state, registration_enforcement_probe_schedule, registration_enforcement_canaries, registration_protection_readiness, registration_email_challenges, registration_email_send_log, registration_protection_schedule CASCADE").execute(&mut *db).await.unwrap();
-    drop(db);
-    let keys = generate_test_keys();
-    let issuer = "https://issuer.e15d.example";
-    let claims = AuthClaims {
-        iss: issuer.into(),
-        sub: uuid::Uuid::new_v4().to_string(),
-        aud: OneOrMany::One("account".into()),
-        exp: (time::OffsetDateTime::now_utc().unix_timestamp() + 3600) as u64,
-    };
-    let token = encode_test_jwt(&claims, &keys.encoding_key, &keys.kid);
-    let config = Arc::new(OidcConfig {
-        issuer_url: issuer.into(),
-        expected_audience: "account".into(),
-        jwks_refetch_interval_secs: 0,
-    });
-    let jwks = Arc::new(JwksCache::new_with_jwks(issuer.into(), keys.jwk_set));
-    let kratos_db = sqlx::PgPool::connect(
-        &std::env::var("DATABASE_URL")
-            .unwrap()
-            .replace("/emumet", "/kratos"),
-    )
-    .await
-    .unwrap();
-    let mut app = Harness {
-        kratos_db,
-        denied_emails: Mutex::new(Vec::new()),
-        hook_activity: Arc::new(HookActivity::default()),
-        module,
-        source: settings,
-        siteverify,
-        token,
-        config,
-        jwks,
-        tasks: vec![],
-        http: Client::builder()
-            .no_proxy()
-            .pool_max_idle_per_host(0)
-            .build()
-            .unwrap(),
-    };
-    app.start().await;
-    // E15w enables a baseline rather than retroactively delivering old events.
-    // Start it before the scenarios, as production startup does.
-    crate::webhook_worker::prepare_baseline(&app.module)
-        .await
-        .unwrap();
+    let mut app = Harness::start().await;
+    kratos_recreation_keeps_the_database(&app).await;
+    removed_flows_and_methods(&app).await;
+
+    // ---- q05: configuration alone, or the periodic worker, never makes a protection ready. ----
     app.probe().await;
-    app.module.sync_registration_observation().await.unwrap();
-    app.command("open", false, HttpStatus::UNPROCESSABLE_ENTITY)
-        .await;
-    app.registration("q05-unverified", "api", false, true, &smtp, false)
-        .await;
-    // Configuration alone (and the periodic worker, which only renews already-verified generations) never
-    // makes a protection ready or lets the gate open.
+    app.module().sync_registration_observation().await.unwrap();
+    app.command("open", false, Http::UNPROCESSABLE_ENTITY).await;
     app.maintenance().await;
-    app.command("open", false, HttpStatus::UNPROCESSABLE_ENTITY)
-        .await;
-    app.registration(
-        "q05-unverified-after-maintenance",
-        "api",
-        false,
-        true,
-        &smtp,
-        false,
-    )
-    .await;
-    // The retired widget-token / canary-code inputs are rejected, not silently ignored.
+    app.command("open", false, Http::UNPROCESSABLE_ENTITY).await;
+    let unverified = address("q05-unverified");
+    let window = app.fresh(CLOSED).await;
+    within(window);
+    assert_eq!(
+        app.permit("registration", &unverified).await["allowed"],
+        false
+    );
+    app.intact(CLOSED).await;
     for body in [
-        json!({"token":"valid-bootstrap"}),
-        json!({"challenge_id":"x","code":"12345678"}),
+        json!({"token": "valid-bootstrap"}),
+        json!({"challenge_id": "x", "code": "12345678"}),
     ] {
         app.post(
-            "/api/v1/admin/registration-gate/protections/bot/verify",
+            &format!("{GATE}/protections/bot/verify"),
             body,
-            HttpStatus::BAD_REQUEST,
+            Http::BAD_REQUEST,
         )
         .await;
     }
-    // The administrator's input-less verification (the provider really answered) is what opens it.
-    app.bootstrap(&smtp, false, true).await;
     println!("D15 q05_api_verified_readiness ok");
-    app.command("open", false, HttpStatus::OK).await;
-    app.registration("q01-bot-only", "api", false, true, &smtp, true)
+
+    // ---- row 1: both protections (E3-2a (1)(2)(3), q01). ----
+    let window = open_gate(&app).await;
+    let email = format!("Upper-{}@Example.test", uuid::Uuid::new_v4().simple());
+    for email in [address("q01-both"), email] {
+        within(window);
+        let sent = app.send("registration", false, &email).await;
+        app.accepted(&sent, bot(), window).await;
+        assert_eq!(
+            app.outbox(&sent.permit_id).await,
+            [("sent".into(), None, 1)]
+        );
+        assert_eq!(app.smtp.data_count(&email), 1);
+    }
+    let window = app.fresh(Expect::ACCEPT).await;
+    let sent = app
+        .send("registration", true, &address("q01-bot-missing"))
         .await;
-    app.registration("q01-bot-missing", "browser", false, false, &smtp, false)
+    app.rejected(&sent, json!({}), window, RegistrationVerdict::Reject)
         .await;
-    let (browser, flow) = app.flow("browser").await;
-    app.submit(
-        &browser,
-        &flow,
-        "q01-browser-form-no-proof@example.test",
-        json!({}),
-        false,
-        true,
-    )
-    .await;
-    app.restart(source(&smtp, true, true)).await;
-    app.bootstrap(&smtp, true, false).await;
-    app.registration("q01-both", "browser", true, true, &smtp, true)
+    // A traditional browser form without the Bot token fails closed as well.
+    within(window);
+    let sent = app
+        .send("registration", true, &address("q01-browser-form"))
         .await;
-    app.registration("q01-both-missing-email", "api", false, true, &smtp, false)
+    within(window);
+    let total = app.hook_total();
+    let denied = app.hook_count("code", RegistrationVerdict::Reject);
+    let response = sent
+        .flow
+        .client
+        .post(sent.flow.action())
+        .header("Accept", "application/json")
+        .form(&[
+            ("method", "code"),
+            ("code", sent.code.as_str()),
+            ("traits.email", sent.email.as_str()),
+            ("csrf_token", &node(&sent.flow.json, "csrf_token").unwrap()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    app.intact(Expect::ACCEPT).await;
+    assert!(!response.status().is_success(), "{}", response.status());
+    app.deny(&sent.email).await;
+    assert_eq!(app.hook_total(), total + 1);
+    assert_eq!(
+        app.hook_count("code", RegistrationVerdict::Reject),
+        denied + 1
+    );
+
+    // Gate closed for a moment: a public send without a permit is suppressed (E3-2a (3)).
+    app.command("close", false, Http::OK).await;
+    let suppressed = address("no-permit");
+    let window = app.fresh(CLOSED).await;
+    within(window);
+    assert_eq!(
+        app.permit("registration", &suppressed).await["allowed"],
+        false
+    );
+    app.intact(CLOSED).await;
+    let flow = app.flow("registration", false).await;
+    app.request_code(&flow, &suppressed, None).await;
+    wait_suppressed(&app, &suppressed).await;
+    assert_eq!(app.smtp.data_count(&suppressed), 0);
+    app.deny(&suppressed).await;
+    app.fresh(CLOSED).await;
+    app.command("open", false, Http::OK).await;
+
+    // ---- rows 2 and 3: only the working side is enforced (q07). ----
+    app.email_outage(Some(Rule::Rcpt451));
+    app.maintenance().await;
+    let window = app.fresh(Expect::ACCEPT).await;
+    // Email is not operational, yet the code is delivered and the registration works.
+    let sent = app
+        .send("registration", false, &address("q07-bot-working"))
         .await;
-    app.restart(source(&smtp, true, false)).await;
-    app.registration("q01-email-only", "api", true, false, &smtp, true)
+    app.accepted(&sent, bot(), window).await;
+    within(window);
+    let sent = app
+        .send("registration", false, &address("q07-bot-required"))
         .await;
+    app.rejected(&sent, json!({}), window, RegistrationVerdict::Reject)
+        .await;
+    app.email_outage(None);
+    app.bot_mode.store(BOT_DOWN, Ordering::SeqCst);
+    app.maintenance().await;
+    let window = app.fresh(Expect::ACCEPT).await;
+    let sent = app
+        .send("registration", false, &address("q07-email-working"))
+        .await;
+    app.accepted(&sent, json!({}), window).await;
     println!("D15 q01_either_email_or_bot_and_both_effective ok");
-    app.restart(source(&smtp, false, false)).await;
-    app.registration("q02-config-loss", "api", false, false, &smtp, false)
+    println!("D15 q07_single_provider_outage_continues ok");
+
+    // ---- row 4 and 9: temporary rejection and automatic resume (q06). ----
+    healthy(&app).await;
+    let window = app.fresh(Expect::ACCEPT).await;
+    let pending = app
+        .send("registration", false, &address("q06-both-down"))
         .await;
-    app.command("open", false, HttpStatus::UNPROCESSABLE_ENTITY)
-        .await;
-    println!("D15 q02_config_loss_stops ok");
-    app.restart(source(&smtp, true, true)).await;
+    within(window);
+    let down = Expect {
+        decision: Decision::TemporaryReject,
+        ..Expect::ACCEPT
+    };
+    app.email_outage(Some(Rule::Rcpt451));
+    app.bot_mode.store(BOT_DOWN, Ordering::SeqCst);
     app.maintenance().await;
-    app.registration("q03-restored-latched", "browser", false, true, &smtp, false)
+    let window = app.fresh(down).await;
+    app.rejected(
+        &pending,
+        bot(),
+        window,
+        RegistrationVerdict::TemporarilyUnavailable,
+    )
+    .await;
+    login_and_two_accounts(&mut app, "temporary_reject", down).await;
+    healthy(&app).await;
+    let window = app.fresh(Expect::ACCEPT).await;
+    let sent = app
+        .send("registration", true, &address("q06-auto-resume"))
         .await;
-    app.command("open", false, HttpStatus::OK).await;
-    app.registration("q03-manual-reopen", "api", true, true, &smtp, true)
+    app.accepted(&sent, bot(), window).await;
+    println!("D15 q06_temporary_outage_auto_resume ok");
+
+    // ---- row 5, 10 and 11: configuration loss stays latched until reopened (q02, q03). ----
+    let window = app.fresh(Expect::ACCEPT).await;
+    let during_loss = app
+        .send("registration", false, &address("q02-config-loss"))
         .await;
-    let old = app.flow("api").await;
-    app.command("close", false, HttpStatus::OK).await;
-    app.submit(
-        &old.0,
-        &old.1,
-        "old-flow-closed@example.test",
-        json!({"bot_token":"valid-old","override":true}),
-        false,
-        false,
+    within(window);
+    let after_restore = app
+        .send("registration", true, &address("q03-restored-latched"))
+        .await;
+    within(window);
+    let lost = Expect {
+        decision: Decision::Stopped,
+        config_lost: true,
+        ..Expect::ACCEPT
+    };
+    app.email_outage(Some(Rule::Rcpt550));
+    app.bot_mode.store(BOT_BAD_SECRET, Ordering::SeqCst);
+    app.maintenance().await;
+    let window = app.fresh(lost).await;
+    app.rejected(&during_loss, bot(), window, RegistrationVerdict::Reject)
+        .await;
+    app.command("open", false, Http::UNPROCESSABLE_ENTITY).await;
+    login_and_two_accounts(&mut app, "config_lost", lost).await;
+    println!("D15 q02_config_loss_stops ok");
+    healthy(&app).await;
+    let window = app.fresh(lost).await;
+    app.rejected(&after_restore, bot(), window, RegistrationVerdict::Reject)
+        .await;
+    login_and_two_accounts(&mut app, "restored_latched", lost).await;
+    app.command("open", false, Http::OK).await;
+    let window = app.fresh(Expect::ACCEPT).await;
+    let sent = app
+        .send("registration", false, &address("q03-manual-reopen"))
+        .await;
+    app.accepted(&sent, bot(), window).await;
+
+    // ---- row 6: a flow opened before a manual closure is denied (q03, q04, (5)(ii)). ----
+    let window = app.fresh(Expect::ACCEPT).await;
+    let old = app
+        .send("registration", false, &address("old-flow-closed"))
+        .await;
+    within(window);
+    let invitation = app
+        .send("registration", false, &address("q04-fake-invitation"))
+        .await;
+    within(window);
+    app.command("close", false, Http::OK).await;
+    let window = app.fresh(CLOSED).await;
+    app.rejected(
+        &old,
+        json!({"bot_token": "valid-old", "override": true}),
+        window,
+        RegistrationVerdict::Reject,
+    )
+    .await;
+    app.rejected(
+        &invitation,
+        json!({"bot_token": "valid-invitation", "invitation": "self-asserted", "override": true}),
+        window,
+        RegistrationVerdict::Reject,
     )
     .await;
     app.maintenance().await;
-    assert_eq!(app.get(GATE).await["decision"], "admin_closed");
-    app.command("open", false, HttpStatus::OK).await;
+    app.intact(CLOSED).await;
+    login_and_two_accounts(&mut app, "admin_closed", CLOSED).await;
     println!("D15 q03_manual_reopen_and_old_flow_closure ok");
-    mode.store(1, Ordering::SeqCst);
+    println!("D15 q04_no_public_invitation_bypass_no_invitation_feature ok");
+    println!("D15 q08_login_and_authenticated_account_additions ok");
+    app.command("open", false, Http::OK).await;
+
+    // ---- row 7 and 8: override (q09, q10). ----
+    let window = app.fresh(Expect::ACCEPT).await;
+    let unprotected = app
+        .send("registration", false, &address("q09-override"))
+        .await;
+    within(window);
+    app.email_outage(Some(Rule::Rcpt451));
+    app.bot_mode.store(BOT_DOWN, Ordering::SeqCst);
     app.maintenance().await;
-    app.registration("q07-email-working", "api", true, false, &smtp, true)
-        .await;
-    app.registration("q07-email-still-required", "api", false, true, &smtp, false)
-        .await;
-    mode.store(0, Ordering::SeqCst);
-    smtp.mode.store(1, Ordering::SeqCst);
-    app.maintenance().await;
-    app.registration("q07-bot-working", "browser", false, true, &smtp, true)
-        .await;
-    println!("D15 q07_single_provider_outage_continues ok");
-    mode.store(1, Ordering::SeqCst);
-    app.maintenance().await;
-    assert_eq!(app.get(GATE).await["decision"], "temporary_reject");
-    app.registration("q06-both-down", "api", false, true, &smtp, false)
-        .await;
-    mode.store(0, Ordering::SeqCst);
-    smtp.mode.store(0, Ordering::SeqCst);
-    app.maintenance().await;
-    app.registration("q06-auto-resume", "browser", true, true, &smtp, true)
-        .await;
-    println!("D15 q06_temporary_outage_auto_resume ok");
-    app.restart(source(&smtp, false, false)).await;
-    app.command("override", false, HttpStatus::BAD_REQUEST)
-        .await;
-    app.command("override", true, HttpStatus::OK).await;
-    app.registration("q09-override-unprotected", "api", false, false, &smtp, true)
-        .await;
+    app.fresh(down).await;
+    app.command("override", false, Http::BAD_REQUEST).await;
+    app.command("override", true, Http::OK).await;
+    let overridden = Expect {
+        overridden: true,
+        ..Expect::ACCEPT
+    };
+    let window = app.fresh(overridden).await;
+    app.accepted(&unprotected, json!({}), window).await;
     println!("D15 q09_warning_ack_required ok");
     let override_before = app.get(GATE).await["override"].clone();
-    app.restart(source(&smtp, false, true)).await;
-    app.bootstrap(&smtp, false, true).await;
+    let source_now = source(&app.smtp, true, true);
+    within(window);
+    app.restart(source_now).await;
+    app.intact(overridden).await;
+    healthy(&app).await;
     assert_eq!(app.get(GATE).await["override"], override_before);
-    app.registration(
-        "q10-override-effective-missing",
-        "browser",
-        false,
-        false,
-        &smtp,
-        false,
-    )
-    .await;
-    app.registration("q10-override-effective", "api", false, true, &smtp, true)
+    let window = app.fresh(overridden).await;
+    let missing = app
+        .send("registration", true, &address("q10-effective-missing"))
         .await;
-    app.command("override/revoke", false, HttpStatus::OK).await;
+    within(window);
+    let effective = app
+        .send("registration", false, &address("q10-effective"))
+        .await;
+    app.rejected(&missing, json!({}), window, RegistrationVerdict::Reject)
+        .await;
+    app.accepted(&effective, bot(), window).await;
+    app.command("override/revoke", false, Http::OK).await;
     assert_eq!(app.get(GATE).await["override"]["active"], false);
-    app.command("close", false, HttpStatus::OK).await;
-    let (invitation_client, invitation_flow) = app.flow("api").await;
-    app.submit(
-        &invitation_client,
-        &invitation_flow,
-        "q04-fake-invitation@example.test",
-        json!({"bot_token":"valid-invitation","invitation":"self-asserted","override":true}),
-        false,
-        false,
-    )
-    .await;
-    println!("D15 q04_no_public_invitation_bypass_no_invitation_feature ok");
-    app.probe().await; // Refresh evidence before the isolated non-registration regressions.
-    for phase in ["closed", "provider_outage"] {
-        let expected_decision = if phase == "provider_outage" {
-            app.command("open", false, HttpStatus::OK).await;
-            mode.store(1, Ordering::SeqCst);
-            smtp.mode.store(1, Ordering::SeqCst);
-            app.maintenance().await;
-            app.registration("q08-outage-denied", "api", false, true, &smtp, false)
-                .await;
-            "temporary_reject"
-        } else {
-            "admin_closed"
-        };
-        assert_eq!(app.get(GATE).await["decision"], expected_decision);
-        app.wait_for_hook_quiescence().await;
-        let before = app.hook_activity.calls.load(Ordering::SeqCst);
-        // The login subject was created by the real protected registration above.
-        let flow: Value = app
-            .http
-            .get(format!("{PUBLIC}/self-service/login/api"))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let login = app.http.post(flow["ui"]["action"].as_str().unwrap()).json(&json!({"method":"password","identifier":"q01-bot-only@example.test","password":PASSWORD})).send().await.unwrap();
-        assert_eq!(login.status(), HttpStatus::OK);
-        let logged_in: Value = login.json().await.unwrap();
-        let account_claims = AuthClaims {
-            iss: claims.iss.clone(),
-            sub: logged_in["session"]["identity"]["id"]
-                .as_str()
-                .expect("real login identity")
-                .to_string(),
-            aud: OneOrMany::One("account".into()),
-            exp: claims.exp,
-        };
-        app.token = encode_test_jwt(&account_claims, &keys.encoding_key, &keys.kid);
-        for name in ["First", "Second"] {
-            app.post(
-                "/api/v1/accounts",
-                json!({
-                    "name": format!("e15d-{name}-{}", uuid::Uuid::new_v4()),
-                    "is_bot": false,
-                    "profile_username": format!("u{}", uuid::Uuid::new_v4().simple()),
-                }),
-                HttpStatus::CREATED,
-            )
-            .await;
-        }
-
-        app.wait_for_hook_quiescence().await;
-        assert_eq!(
-            app.hook_activity.calls.load(Ordering::SeqCst),
-            before,
-            "login and authenticated Account additions must not call registration hook ({phase})"
-        );
-        println!("D15 q08_{phase}_login_accounts_hook_delta_zero ok");
-        if phase == "provider_outage" {
-            mode.store(0, Ordering::SeqCst);
-            smtp.mode.store(0, Ordering::SeqCst);
-            app.maintenance().await;
-            app.command("close", false, HttpStatus::OK).await;
-        }
-    }
-    println!("D15 q08_login_and_authenticated_account_additions ok");
     println!("D15 q10_override_persists_until_revoked_and_enforces_ready_protection ok");
-    app.command("open", false, HttpStatus::OK).await;
-    let (client, flow) = app.flow("api").await;
-    let began = std::time::Instant::now();
-    app.submit(
-        &client,
-        &flow,
-        "provider-timeout@example.test",
-        json!({"bot_token":"timeout"}),
-        false,
-        false,
+
+    // A provider that does not answer is bounded and fails closed. Only Bot is effective here.
+    app.email_outage(Some(Rule::Rcpt451));
+    app.maintenance().await;
+    let window = app.fresh(Expect::ACCEPT).await;
+    let sent = app
+        .send("registration", false, &address("provider-timeout"))
+        .await;
+    let began = Instant::now();
+    // The unanswered call itself takes the only effective protection away.
+    app.rejected(
+        &sent,
+        json!({"bot_token": "timeout"}),
+        window.then(down),
+        RegistrationVerdict::TemporarilyUnavailable,
     )
     .await;
     assert!(began.elapsed() < Duration::from_secs(10));
     app.observe_denied_after_processing("timeout_drained").await;
-    app.maintenance().await;
-    // Hook deletion really creates reserved identities. Monitor persists the stop/events
-    // before cleanup; a restored hook/healthy providers never clears the stop latch.
-    app.command("override", true, HttpStatus::OK).await;
-    kratos_hook(false).await;
+    healthy(&app).await;
+
+    guard_boundaries(&mut app).await;
+    settings_change_after_sending(&mut app).await;
+    hook_removed(&mut app).await;
+    four_targets_in_one_cycle(&mut app).await;
+    notifications(&app).await;
+    app.observe_denied_after_processing("suite_finished").await;
+    finish_checks(&app).await;
+}
+
+/// E3-10 (4): replacing Kratos or starting the courier keeps the database and its contents.
+async fn kratos_recreation_keeps_the_database(app: &Harness) {
+    let email = address("survivor");
+    app.create_identity(&email).await;
+    let database = app.kratos.postgres_instance().await;
+    app.kratos.start("guarded.json").await;
+    let kratos = app.kratos.container_id("kratos").await;
+    app.kratos.start_courier().await;
+    assert_eq!(app.kratos.container_id("kratos").await, kratos);
+    assert_eq!(app.kratos.postgres_instance().await, database);
+    assert_eq!(app.identity_count(&email).await, 1);
+}
+
+/// E3-4: recovery and verification cannot be started; password is not a method.
+async fn removed_flows_and_methods(app: &Harness) {
+    for kind in ["recovery", "verification"] {
+        for mode in ["api", "browser"] {
+            let response = app
+                .http
+                .get(format!("{PUBLIC}/self-service/{kind}/{mode}"))
+                .header("Accept", "application/json")
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            assert!(
+                status == Http::BAD_REQUEST || status == Http::NOT_FOUND,
+                "{kind} {mode}: {status}"
+            );
+            println!("e3-observed {kind}_{mode}_status={}", status.as_u16());
+        }
+    }
+    let email = address("password");
+    for kind in ["login", "registration"] {
+        let flow = app.flow(kind, false).await;
+        let mut body = json!({"method": "password", "password": "Fixture-only-Password-4281!"});
+        if kind == "login" {
+            body["identifier"] = json!(email);
+        } else {
+            body["traits"] = json!({"email": email});
+        }
+        let (status, response) = app.submit(&flow, body).await;
+        assert_eq!(status, Http::NOT_FOUND, "{kind}: {response}");
+        assert!(response["session"].is_null());
+    }
+    assert_eq!(app.identity_count(&email).await, 0);
+}
+
+async fn wait_suppressed(app: &Harness, email: &str) {
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        let rows: i64 = app
+            .scalar(
+                "SELECT count(*) FROM auth_mail_outbox WHERE recipient_hash = $1 \
+                 AND status = 'suppressed' AND reason = 'no_permit_missing' AND permit_id IS NULL",
+                &recipient_hash(email),
+            )
+            .await;
+        if rows == 1 {
+            return;
+        }
+        assert!(Instant::now() < until, "no suppressed row");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// E3-2a (4): the guard's failure and boundary cases.
+async fn guard_boundaries(app: &mut Harness) {
+    let window = app.fresh(Expect::ACCEPT).await;
+    let slow = app.send("registration", false, &address("hook-slow")).await;
+    within(window);
+    app.set_hook_fault(HookFault::Slow);
+    let (status, body) = app.finish(&slow, bot()).await;
+    app.set_hook_fault(HookFault::None);
+    app.intact(window.expect).await;
+    assert!(!status.is_success(), "{body}");
+    app.wait_for_hook_quiescence().await;
+    app.deny(&slow.email).await;
+
+    let window = app.fresh(Expect::ACCEPT).await;
+    let unavailable = app.send("registration", false, &address("hook-503")).await;
+    within(window);
+    let faulted = app.hook_faulted();
+    app.set_hook_fault(HookFault::Unavailable);
+    let (status, body) = app.finish(&unavailable, bot()).await;
+    app.set_hook_fault(HookFault::None);
+    app.intact(window.expect).await;
+    assert!(!status.is_success(), "{body}");
+    assert!(app.hook_faulted() > faulted);
+    app.deny(&unavailable.email).await;
+
+    let window = app.fresh(Expect::ACCEPT).await;
+    let refused = app.send("registration", false, &address("hook-down")).await;
+    within(window);
+    app.remove_hook_listener().await;
+    // A new process has no pooled connection to the removed listener.
+    app.kratos.start("guarded.json").await;
+    within(window);
+    let (status, body) = app.finish(&refused, bot()).await;
+    app.intact(window.expect).await;
+    assert!(!status.is_success(), "{body}");
+    // The code itself is still good: what refused the registration is the unreachable hook.
+    assert!(!message_ids(&body).contains(&4_040_003), "{body}");
+    app.restore_hook().await;
+    app.deny(&refused.email).await;
+
+    let window = app.fresh(Expect::ACCEPT).await;
+    let extra = app
+        .send("registration", false, &address("extra-item"))
+        .await;
+    let mut payload = bot();
+    payload["unknown_item"] = json!("ignored");
+    app.accepted(&extra, payload, window).await;
+
+    // Changing the address after the code was sent stops before the guard.
+    let window = app.fresh(Expect::ACCEPT).await;
+    let sent = app.send("registration", false, &address("traits-a")).await;
+    within(window);
+    let other = address("traits-b");
+    let total = app.hook_total();
+    let (status, body) = app
+        .submit(
+            &sent.flow,
+            code_body(&sent.flow, &other, Some(&sent.code), bot()),
+        )
+        .await;
+    app.intact(window.expect).await;
+    assert_eq!(status, Http::BAD_REQUEST, "{body}");
+    assert!(message_ids(&body).contains(&4_000_036), "{body}");
+    assert_eq!(app.hook_total(), total);
+    app.deny(&sent.email).await;
+    app.deny(&other).await;
+
+    // A passkey registration reaches the guard and is denied there.
+    let window = app.fresh(Expect::ACCEPT).await;
+    within(window);
+    let email = address("passkey-direct");
+    let denied = app.hook_count("passkey", RegistrationVerdict::Reject);
+    let (status, body) = register_passkey(app, &email).await;
+    app.intact(window.expect).await;
+    assert!(!status.is_success(), "{body}");
+    assert_eq!(
+        app.hook_count("passkey", RegistrationVerdict::Reject),
+        denied + 1,
+        "{body}"
+    );
+    app.deny(&email).await;
+
+    // Without the verification extension the address is never confirmed, override or not.
+    app.kratos.start("kratos-unverified.json").await;
+    let window = app.fresh(Expect::ACCEPT).await;
+    let sent = app
+        .send("registration", false, &address("unverified"))
+        .await;
+    app.rejected(&sent, bot(), window, RegistrationVerdict::Reject)
+        .await;
+    app.command("override", true, Http::OK).await;
+    let overridden = Expect {
+        overridden: true,
+        ..Expect::ACCEPT
+    };
+    let window = app.fresh(overridden).await;
+    let sent = app
+        .send("registration", false, &address("unverified-override"))
+        .await;
+    app.rejected(&sent, bot(), window, RegistrationVerdict::Reject)
+        .await;
+    app.command("override/revoke", false, Http::OK).await;
+    app.kratos.start("guarded.json").await;
+    println!("E3 rc_d_guard_boundaries ok");
+}
+
+/// E3-2c (5)(i) and (7)(iii): the SMTP configuration changes between sending and submitting.
+async fn settings_change_after_sending(app: &mut Harness) {
+    let window = app.fresh(Expect::ACCEPT).await;
+    let sent = app
+        .send("registration", false, &address("smtp-changed"))
+        .await;
+    within(window);
+    let changed =
+        source(&app.smtp, true, true).with("REGISTRATION_EMAIL_FROM", "next@example.test");
+    app.restart(changed).await;
+    // The Email generation is new and unverified; the Bot protection keeps the gate accepting.
+    let window = app.fresh(Expect::ACCEPT).await;
+    let email_readiness = "SELECT row_to_json(r)::text FROM registration_protection_readiness r \
+                           WHERE r.protection = $1";
+    let before: String = app.scalar(email_readiness, "email").await;
+    app.accepted(&sent, bot(), window).await;
+    let after: String = app.scalar(email_readiness, "email").await;
+    assert_eq!(after, before, "the guard does not record Email evidence");
+    let restored = source(&app.smtp, true, true);
+    within(window);
+    app.restart(restored).await;
+    app.intact(window.expect).await;
+    app.bootstrap(true, false).await;
+    app.intact(window.expect).await;
+    println!("E3 smtp_change_after_sending ok");
+}
+
+/// E3-3 (2) on real Kratos: without the guard the canary creates identities; the monitor latches
+/// before cleaning them up.
+async fn hook_removed(app: &mut Harness) {
+    app.fresh(Expect::ACCEPT).await;
+    app.command("override", true, Http::OK).await;
+    let overridden = Expect {
+        overridden: true,
+        ..Expect::ACCEPT
+    };
+    let window = app.fresh(overridden).await;
+    let pending = app
+        .send("registration", false, &address("enforcement-latched"))
+        .await;
+    within(window);
+    let notified = app.lost_notifications().await;
+    app.kratos.start("kratos-nohook.json").await;
     app.probe().await;
-    let stopped = app.get(GATE).await;
-    assert_eq!(stopped["decision"], "stopped");
-    assert_eq!(stopped["override"]["active"], true);
-    assert_eq!(stopped["enforcement_lost_latch"], true);
-    let rows: Value = app
-        .http
-        .get(format!("{ADMIN}/admin/identities?page_size=250"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(rows
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|r| !r["traits"]["email"]
-            .as_str()
-            .unwrap()
-            .ends_with("@registration-canary.invalid")));
-    app.restart(source(&smtp, false, false)).await;
+    let stopped = Expect {
+        decision: Decision::Stopped,
+        overridden: true,
+        enforcement_lost: true,
+        ..Expect::ACCEPT
+    };
+    app.expect_lost(stopped, notified).await;
+    assert_eq!(reserved_identities(app).await, 0);
+    let restarted = source(&app.smtp, true, true);
+    // No window here: the evidence is gone on purpose.
+    app.restart(restarted).await;
+    app.expect_lost(stopped, notified).await;
     assert_eq!(app.get(GATE).await["decision"], "stopped");
-    kratos_hook(true).await;
-    app.probe().await;
-    app.registration(
-        "enforcement-restored-latched",
-        "api",
-        false,
-        false,
-        &smtp,
-        false,
-    )
-    .await;
-    app.command("open", false, HttpStatus::UNPROCESSABLE_ENTITY)
+    app.kratos.start("guarded.json").await;
+    let window = app.fresh(stopped).await;
+    app.rejected(&pending, bot(), window, RegistrationVerdict::Reject)
         .await;
-    app.command("override", false, HttpStatus::BAD_REQUEST)
+    // Resuming with no working protection needs the warning again.
+    app.email_outage(Some(Rule::Rcpt451));
+    app.bot_mode.store(BOT_DOWN, Ordering::SeqCst);
+    app.maintenance().await;
+    app.fresh(stopped).await;
+    app.command("open", false, Http::UNPROCESSABLE_ENTITY).await;
+    app.command("override", false, Http::BAD_REQUEST).await;
+    app.command("override", true, Http::OK).await;
+    let window = app.fresh(overridden).await;
+    let sent = app
+        .send("registration", false, &address("enforcement-resume"))
         .await;
-    app.command("override", true, HttpStatus::OK).await;
-    app.registration(
-        "enforcement-manual-override-resume",
-        "api",
-        false,
-        false,
-        &smtp,
-        true,
-    )
-    .await;
+    app.accepted(&sent, json!({}), window).await;
+    healthy(app).await;
+    app.command("override/revoke", false, Http::OK).await;
     println!("D15 enforcement_hook_removed_negative_canary_restart_manual_reack ok");
+}
+
+/// E3-3 (1): four targets, each through both flow types, within one cycle.
+async fn four_targets_in_one_cycle(app: &mut Harness) {
+    let mut targets = vec![ProbeTargetSettings {
+        public_url: format!("{PUBLIC}/"),
+        admin_url: format!("{ADMIN}/"),
+    }];
+    let mut forwarders = Vec::new();
+    for _ in 0..3 {
+        let (public_url, public) = forwarder("127.0.0.1:19433").await;
+        let (admin_url, admin) = forwarder("127.0.0.1:19434").await;
+        forwarders.extend([public, admin]);
+        targets.push(ProbeTargetSettings {
+            public_url,
+            admin_url,
+        });
+    }
+    let module = (*app.module())
+        .clone()
+        .with_enforcement_probe(HttpKratosEnforcementProbe::new(targets));
+    app.use_module(module);
+    app.execute("DELETE FROM auth_mail_outbox WHERE status IN ('captured', 'consumed')")
+        .await;
+    // Count only the canaries of this cycle.
+    app.execute("DELETE FROM registration_enforcement_canaries")
+        .await;
+    let permits: i64 = app
+        .scalar(
+            "SELECT count(*) FROM auth_mail_permits WHERE permit_id <> $1",
+            "",
+        )
+        .await;
+    let began = Instant::now();
+    tokio::time::timeout(Duration::from_secs(20), app.probe())
+        .await
+        .expect("one cycle stays within its limit");
+    println!("e3-metric v6_cycle_millis={}", began.elapsed().as_millis());
+    assert!(app.current_evidence().await.is_some(), "all eight paths");
+    let received: i64 = app
+        .scalar(
+            "SELECT count(*) FROM registration_enforcement_canaries \
+             WHERE received_at IS NOT NULL AND settled AND probe_id <> $1",
+            "",
+        )
+        .await;
+    assert_eq!(received, 8);
+    let consumed: i64 = app
+        .scalar(
+            "SELECT count(*) FROM auth_mail_outbox WHERE status = $1 AND code IS NULL",
+            "consumed",
+        )
+        .await;
+    assert_eq!(consumed, 8);
+    assert_eq!(
+        app.scalar::<i64>(
+            "SELECT count(*) FROM auth_mail_permits WHERE permit_id <> $1",
+            ""
+        )
+        .await,
+        permits
+    );
+    assert!(app
+        .smtp
+        .rcpt_recipients()
+        .iter()
+        .all(|r| !r.ends_with("@registration-canary.invalid")));
+    assert_eq!(reserved_identities(app).await, 0);
+    for task in forwarders {
+        task.abort();
+    }
+    println!("E3 four_targets_api_and_browser ok");
+}
+
+/// q11: the events are kept for the administrators and delivered to the Webhook.
+async fn notifications(app: &Harness) {
     let notifications = app.get(&format!("{GATE}/notifications?limit=100")).await;
     assert!(notifications["unread_count"].as_u64().unwrap() > 0);
     let text = notifications.to_string();
@@ -1039,9 +798,9 @@ async fn real_kratos_d15_q01_through_q11() {
     ] {
         assert!(text.contains(kind), "missing notification {kind}");
     }
-    app.module
+    app.module()
         .deliver_registration_gate_webhooks(
-            "e15d-test",
+            "e3-test",
             &kernel::prelude::entity::WebhookDeliveryPolicy {
                 batch_size: 100,
                 ..Default::default()
@@ -1051,7 +810,7 @@ async fn real_kratos_d15_q01_through_q11() {
         )
         .await
         .unwrap();
-    let requests = provider.received_requests().await.unwrap();
+    let requests = app.provider.received_requests().await.unwrap();
     let hooks: Vec<_> = requests
         .iter()
         .filter(|r| r.url.path() == "/webhook")
@@ -1072,5 +831,831 @@ async fn real_kratos_d15_q01_through_q11() {
         );
     }
     println!("D15 q11_persistent_notifications_unread_and_e15w_webhook ok");
-    app.observe_denied_after_processing("suite_finished").await;
+}
+
+// ---- T2: code limits and flow expiry (V4, V5, E3-2a (5)-(8)). ----
+
+/// A six-digit value that is not the code.
+fn wrong(code: &str) -> &'static str {
+    if code == "000000" {
+        "111111"
+    } else {
+        "000000"
+    }
+}
+
+const TOO_MANY: i64 = 4_000_001;
+
+async fn submit_wrong(app: &Harness, sent: &Sent, times: usize) {
+    for _ in 0..times {
+        let (status, body) = app
+            .submit(
+                &sent.flow,
+                code_body(&sent.flow, &sent.email, Some(wrong(&sent.code)), bot()),
+            )
+            .await;
+        assert_eq!(status, Http::BAD_REQUEST, "{body}");
+        assert!(!message_ids(&body).contains(&TOO_MANY), "{body}");
+    }
+}
+
+async fn submit_count(app: &Harness, flow: &Flow) -> i32 {
+    let table = if flow.kind == "registration" {
+        "selfservice_registration_flows"
+    } else {
+        "selfservice_login_flows"
+    };
+    app.kratos_scalar(
+        &format!("SELECT submit_count::int4 FROM {table} WHERE id::text = $1"),
+        flow.id(),
+    )
+    .await
+}
+
+/// The submission of the right code is refused as one attempt too many.
+async fn refused_as_too_many(app: &Harness, sent: &Sent) {
+    let (status, body) = app.finish(sent, bot()).await;
+    assert!(!status.is_success(), "{body}");
+    assert!(message_ids(&body).contains(&TOO_MANY), "{body}");
+    assert!(body["session"].is_null());
+    println!(
+        "e3-observed too_many kind={} status={} ids={:?}",
+        sent.flow.kind,
+        status.as_u16(),
+        message_ids(&body)
+    );
+}
+
+async fn login_subject(app: &Harness, label: &str) -> String {
+    let email = address(label);
+    app.create_identity(&email).await;
+    email
+}
+
+#[ignore = "dedicated real Kratos fixture; run e2e/registration-enforcement/run.sh"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_kratos_code_flow_limits() {
+    let app = Harness::start().await;
+    open_gate(&app).await;
+    for kind in ["login", "registration"] {
+        for wrong_attempts in [4, 5, 6] {
+            if kind == "registration" && wrong_attempts == 6 {
+                continue;
+            }
+            let email = if kind == "login" {
+                login_subject(&app, "limit").await
+            } else {
+                address("limit-registration")
+            };
+            let window = app.fresh(Expect::ACCEPT).await;
+            let sent = app.send(kind, false, &email).await;
+            within(window);
+            if wrong_attempts == 6 {
+                submit_wrong(&app, &sent, 5).await;
+                let (status, body) = app
+                    .submit(
+                        &sent.flow,
+                        code_body(&sent.flow, &sent.email, Some(wrong(&sent.code)), bot()),
+                    )
+                    .await;
+                assert!(!status.is_success(), "{body}");
+                assert!(message_ids(&body).contains(&TOO_MANY), "{body}");
+                assert_eq!(submit_count(&app, &sent.flow).await, 5);
+                continue;
+            }
+            submit_wrong(&app, &sent, wrong_attempts).await;
+            if wrong_attempts == 4 {
+                within(window);
+                let (status, body) = app.finish(&sent, bot()).await;
+                app.intact(window.expect).await;
+                assert_eq!(status, Http::OK, "{body}");
+                assert!(
+                    !body["session"].is_null() || kind == "registration",
+                    "{body}"
+                );
+                assert_eq!(submit_count(&app, &sent.flow).await, 5);
+                assert_eq!(app.identity_count(&email).await, 1);
+            } else {
+                within(window);
+                refused_as_too_many(&app, &sent).await;
+                app.intact(window.expect).await;
+                assert_eq!(submit_count(&app, &sent.flow).await, 5);
+                if kind == "registration" {
+                    assert_eq!(app.identity_count(&email).await, 0);
+                }
+            }
+        }
+    }
+
+    // (6) a resend keeps the count of the flow; (7) a new flow starts at zero.
+    let resent_email = login_subject(&app, "resend").await;
+    let resent = app.send("login", false, &resent_email).await;
+    submit_wrong(&app, &resent, 3).await;
+    let new_flow_email = login_subject(&app, "new-flow").await;
+    let abandoned = app.send("login", false, &new_flow_email).await;
+    submit_wrong(&app, &abandoned, 3).await;
+    tokio::time::sleep(Duration::from_secs(61)).await;
+
+    let permit = app.permit_id("login", &resent_email).await;
+    let known = app.known_mails();
+    let delivered = app.smtp.data_count(&resent_email);
+    assert_eq!(submit_count(&app, &resent.flow).await, 3);
+    let (status, body) = app
+        .submit(
+            &resent.flow,
+            json!({
+                "method": "code",
+                "resend": "code",
+                "identifier": resent_email,
+                "transient_payload": {"permit_id": permit},
+            }),
+        )
+        .await;
+    assert_eq!(status, Http::BAD_REQUEST, "{body}");
+    let code = app.receive_code(&resent_email, &known).await;
+    assert_eq!(app.smtp.data_count(&resent_email), delivered + 1);
+    assert_eq!(submit_count(&app, &resent.flow).await, 3);
+    let renewed = Sent {
+        code,
+        permit_id: permit,
+        ..resent
+    };
+    submit_wrong(&app, &renewed, 2).await;
+    refused_as_too_many(&app, &renewed).await;
+
+    let fresh_flow = app.flow("login", false).await;
+    assert_eq!(submit_count(&app, &fresh_flow).await, 0);
+    let sent = app.send_on(fresh_flow, &new_flow_email).await;
+    submit_wrong(&app, &sent, 4).await;
+    let (status, body) = app.finish(&sent, json!({})).await;
+    assert_eq!(status, Http::OK, "{body}");
+    assert!(!body["session"].is_null());
+
+    // (8) flows of one minute: sending does not extend them.
+    app.kratos.start("kratos-flow1m.json").await;
+    let window = app.fresh(Expect::ACCEPT).await;
+    let began = Instant::now();
+    let login_expired = login_subject(&app, "expired-login").await;
+    let login_control = login_subject(&app, "control-login").await;
+    let registration_expired = address("expired-registration");
+    let registration_control = address("control-registration");
+    let late_login = app.flow("login", false).await;
+    let late_registration = app.flow("registration", false).await;
+    let control_login = app.send("login", false, &login_control).await;
+    within(window);
+    let control_registration = app.send("registration", false, &registration_control).await;
+    tokio::time::sleep_until((began + Duration::from_secs(30)).into()).await;
+    let late_login = app.send_on(late_login, &login_expired).await;
+    within(window);
+    let late_registration = app.send_on(late_registration, &registration_expired).await;
+    tokio::time::sleep_until((began + Duration::from_secs(40)).into()).await;
+    let window = app.fresh(Expect::ACCEPT).await;
+    for sent in [&control_login, &control_registration] {
+        within(window);
+        let (status, body) = app.finish(sent, bot()).await;
+        app.intact(window.expect).await;
+        assert_eq!(status, Http::OK, "{body}");
+    }
+    tokio::time::sleep_until((began + Duration::from_secs(70)).into()).await;
+    let window = app.fresh(Expect::ACCEPT).await;
+    for sent in [&late_login, &late_registration] {
+        within(window);
+        let (status, body) = app.finish(sent, bot()).await;
+        app.intact(window.expect).await;
+        assert_eq!(status, Http::GONE, "{body}");
+        assert_eq!(body["error"]["id"], "self_service_flow_expired", "{body}");
+        assert!(body["session"].is_null());
+        println!(
+            "e3-observed flow_expired kind={} status={}",
+            sent.flow.kind,
+            status.as_u16()
+        );
+    }
+    assert_eq!(app.identity_count(&registration_expired).await, 0);
+    app.kratos.start("guarded.json").await;
+    app.fresh(Expect::ACCEPT).await;
+    finish_checks(&app).await;
+}
+
+// ---- T3: courier redelivery (E3-2b). ----
+
+async fn permit_row(app: &Harness, permit_id: &str) -> (bool, bool) {
+    let consumed: bool = app
+        .scalar(
+            "SELECT consumed_at IS NOT NULL FROM auth_mail_permits WHERE permit_id = $1",
+            permit_id,
+        )
+        .await;
+    let row = !app.outbox(permit_id).await.is_empty();
+    (consumed, row)
+}
+
+/// Kratos courier status: 1 queued, 2 sent, 3 processing, 4 abandoned.
+async fn wait_courier_status(app: &Harness, email: &str, expected: i32) {
+    let until = Instant::now() + Duration::from_secs(90);
+    loop {
+        let statuses: String = app
+            .kratos_scalar(
+                "SELECT coalesce(string_agg(status::text, ','), '') FROM courier_messages \
+                 WHERE recipient = $1",
+                email,
+            )
+            .await;
+        if statuses == expected.to_string() {
+            return;
+        }
+        assert!(Instant::now() < until, "courier status {statuses}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// A login code request whose courier deliveries follow `once` / `always`.
+async fn planned_send(
+    app: &Harness,
+    label: &str,
+    once: &[Step],
+    always: Option<Step>,
+) -> (String, String) {
+    let email = login_subject(app, label).await;
+    let permit = app.permit_id("login", &email).await;
+    app.proxy.plan(&permit, once, always);
+    let flow = app.flow("login", false).await;
+    app.request_code(&flow, &email, Some(&permit)).await;
+    (email, permit)
+}
+
+#[ignore = "dedicated real Kratos fixture; run e2e/registration-enforcement/run.sh"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_kratos_courier_redelivery() {
+    let app = Harness::start().await;
+    open_gate(&app).await;
+
+    // (1) one cut connection, (2) two 503 after the forward: one row, one mail.
+    for (label, once, arrivals) in [
+        ("cut", &[Step::CutAfterForward][..], 2),
+        (
+            "unavailable",
+            &[Step::UnavailableAfterForward, Step::UnavailableAfterForward][..],
+            3,
+        ),
+    ] {
+        let (email, permit) = planned_send(&app, label, once, None).await;
+        wait_courier_status(&app, &email, 2).await;
+        assert!(app.proxy.arrivals_of(&permit) >= arrivals, "{label}");
+        app.wait_outbox(&permit, "sent", Duration::from_secs(30))
+            .await;
+        assert_eq!(permit_row(&app, &permit).await, (true, true));
+        assert_eq!(app.smtp.data_count(&email), 1);
+    }
+
+    // (3a) never forwarded: Kratos gives up, nothing is stored and the permit stays unused.
+    let (email, permit) = planned_send(&app, "refused", &[], Some(Step::Refuse)).await;
+    wait_courier_status(&app, &email, 4).await;
+    println!(
+        "e3-metric v2_arrivals_until_abandoned={}",
+        app.proxy.arrivals_of(&permit)
+    );
+    assert_eq!(permit_row(&app, &permit).await, (false, false));
+    assert_eq!(app.smtp.data_count(&email), 0);
+    let abandoned: Value = app
+        .http
+        .get(format!(
+            "{ADMIN}/admin/courier/messages?status=abandoned&page_size=50"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(abandoned
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["recipient"] == email.as_str()));
+
+    // (3b) forwarded but always answered 503: abandoned in Kratos, sent once by Emumet.
+    let (email, permit) = planned_send(
+        &app,
+        "forwarded-unavailable",
+        &[],
+        Some(Step::UnavailableAfterForward),
+    )
+    .await;
+    wait_courier_status(&app, &email, 4).await;
+    app.wait_outbox(&permit, "sent", Duration::from_secs(30))
+        .await;
+    assert_eq!(app.smtp.data_count(&email), 1);
+
+    // (4) the older permit's code arrives after the newer one.
+    app.kratos.stop_courier().await;
+    let email = login_subject(&app, "reordered").await;
+    let permit_a = app.permit_id("login", &email).await;
+    app.proxy.plan(&permit_a, &[Step::Refuse], None);
+    let flow = app.flow("login", false).await;
+    app.request_code(&flow, &email, Some(&permit_a)).await;
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    let permit_b = app.permit_id("login", &email).await;
+    let flow = app.flow("login", false).await;
+    app.request_code(&flow, &email, Some(&permit_b)).await;
+    let before = app.proxy.arrivals().len();
+    app.kratos.start_courier().await;
+    for permit in [&permit_a, &permit_b] {
+        app.wait_outbox(permit, "sent", Duration::from_secs(60))
+            .await;
+        let exact: i64 = app
+            .scalar(
+                "SELECT count(*) FROM auth_mail_outbox o JOIN auth_mail_permits p USING (permit_id) \
+                 WHERE o.permit_id = $1 AND o.code_expires_at = p.created_at + interval '600 seconds'",
+                permit,
+            )
+            .await;
+        assert_eq!(exact, 1);
+    }
+    let order: Vec<(String, bool)> = app.proxy.arrivals()[before..]
+        .iter()
+        .filter_map(|a| Some((a.permit_id.clone()?, a.forwarded)))
+        .collect();
+    let p3 = [
+        (permit_a.clone(), false),
+        (permit_b.clone(), true),
+        (permit_a.clone(), true),
+    ];
+    let verdict = if order == p3 {
+        "confirmed"
+    } else {
+        "unconfirmed"
+    };
+    println!("e3-metric p3={verdict}");
+    app.fresh(Expect::ACCEPT).await;
+    finish_checks(&app).await;
+}
+
+// ---- T4: SMTP failures (q08 (b)) and login while SMTP is off (q08 (c)). ----
+
+const LOGIN_SUBJECT: &str = "ログインコード";
+
+#[ignore = "dedicated real Kratos fixture; run e2e/registration-enforcement/run.sh"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_kratos_q08_smtp_failure() {
+    let mut app = Harness::start().await;
+    open_gate(&app).await;
+    let email_readiness = "SELECT row_to_json(r)::text FROM registration_protection_readiness r \
+                           WHERE r.protection = $1";
+    let readiness: String = app.scalar(email_readiness, "email").await;
+
+    // (b) four recipients at once.
+    let mut cases = Vec::new();
+    let known = app.known_mails();
+    for (label, rule) in [
+        ("once", Rule::Rcpt451Once),
+        ("permanent", Rule::Rcpt550),
+        ("attempts", Rule::Rcpt451),
+        ("silent", Rule::DataSilentOnce),
+    ] {
+        let email = login_subject(&app, label).await;
+        app.smtp.set_rule(&email, Some(rule));
+        let permit = app.permit_id("login", &email).await;
+        let flow = app.flow("login", false).await;
+        app.request_code(&flow, &email, Some(&permit)).await;
+        cases.push((flow, email, permit));
+    }
+    let [once, permanent, attempts, silent] = <[_; 4]>::try_from(cases).ok().unwrap();
+
+    app.wait_outbox(&permanent.2, "abandoned", Duration::from_secs(30))
+        .await;
+    assert_eq!(
+        app.outbox(&permanent.2).await,
+        [("abandoned".into(), Some("permanent".into()), 1)]
+    );
+    assert_eq!(app.smtp.data_count(&permanent.1), 0);
+
+    app.wait_outbox(&once.2, "sent", Duration::from_secs(60))
+        .await;
+    assert_eq!(app.outbox(&once.2).await, [("sent".into(), None, 2)]);
+    assert_eq!(app.smtp.data_count(&once.1), 1);
+    let code = app.receive_code(&once.1, &known).await;
+    let (status, body) = app
+        .submit(&once.0, code_body(&once.0, &once.1, Some(&code), json!({})))
+        .await;
+    assert_eq!(status, Http::OK, "{body}");
+
+    // The outcome of the first attempt is unknown: the same issue may arrive twice.
+    app.wait_outbox(&silent.2, "sent", Duration::from_secs(90))
+        .await;
+    assert!(app.smtp.data_count(&silent.1) >= 1);
+    let rows: i64 = app
+        .scalar(
+            "SELECT count(*) FROM auth_mail_outbox WHERE recipient_hash = $1",
+            &recipient_hash(&silent.1),
+        )
+        .await;
+    assert_eq!(rows, 1, "a single issue");
+    let mails = app.smtp.mails();
+    let code = mail_code::duplicated_code(&mail_code::new_mails(
+        &mails,
+        &silent.1,
+        &[LOGIN_SUBJECT],
+        &known,
+    ))
+    .unwrap()
+    .expect("at least one delivery");
+    let (status, body) = app
+        .submit(
+            &silent.0,
+            code_body(&silent.0, &silent.1, Some(&code), json!({})),
+        )
+        .await;
+    assert_eq!(status, Http::OK, "{body}");
+
+    app.wait_outbox(&attempts.2, "abandoned", Duration::from_secs(300))
+        .await;
+    assert_eq!(
+        app.outbox(&attempts.2).await,
+        [("abandoned".into(), Some("attempts".into()), 5)]
+    );
+    assert_eq!(app.smtp.data_count(&attempts.1), 0);
+
+    // Expiry before the sender starts: no connection and no attempt.
+    app.stop_worker().await;
+    let email = login_subject(&app, "expired").await;
+    let permit = app.permit_id("login", &email).await;
+    let flow = app.flow("login", false).await;
+    app.request_code(&flow, &email, Some(&permit)).await;
+    app.wait_outbox(&permit, "pending", Duration::from_secs(30))
+        .await;
+    let unfinished: i64 = app
+        .scalar(
+            "SELECT count(*) FROM auth_mail_outbox \
+             WHERE status IN ('pending', 'sending', 'retry_wait') AND permit_id <> $1",
+            &permit,
+        )
+        .await;
+    assert_eq!(unfinished, 0);
+    app.execute(
+        "UPDATE auth_mail_outbox SET code_expires_at = clock_timestamp() + interval '5 seconds' \
+         WHERE status = 'pending'",
+    )
+    .await;
+    app.smtp.reset_connections();
+    app.start_worker();
+    app.wait_outbox(&permit, "abandoned", Duration::from_secs(90))
+        .await;
+    assert_eq!(
+        app.outbox(&permit).await,
+        [("abandoned".into(), Some("expired".into()), 0)]
+    );
+    assert_eq!(app.smtp.connections(), 0);
+    assert_eq!(
+        app.scalar::<String>(email_readiness, "email").await,
+        readiness,
+        "public sending failures leave the Email readiness"
+    );
+    assert!(matches!(
+        app.gate().await,
+        state if matches!(
+            kernel::prelude::entity::evaluate(&state),
+            kernel::prelude::entity::RegistrationDecision::Accept { .. }
+        )
+    ));
+    println!("D15 q08_smtp_failure_outcomes ok");
+
+    // (c) a passkey keeps working while SMTP is off; the queued code follows later.
+    let email = login_subject(&app, "passkey").await;
+    let sent = app.send("login", true, &email).await;
+    let (status, body) = app.finish(&sent, json!({})).await;
+    assert_eq!(status, Http::OK, "{body}");
+    let settings = app
+        .flow_with(sent.flow.client.clone(), "settings", true)
+        .await;
+    let create = node(&settings.json, "passkey_create_data").expect("passkey settings");
+    let (mut authenticator, credential) = Passkey::create(&create);
+    let (status, body) = app
+        .submit(
+            &settings,
+            json!({"method": "passkey", "passkey_settings_register": credential}),
+        )
+        .await;
+    assert_eq!(status, Http::OK, "{body}");
+
+    // The permit interval of the address.
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    let off = source(&app.smtp, false, true);
+    let window = app.fresh(Expect::ACCEPT).await;
+    within(window);
+    app.restart(off).await;
+    app.intact(window.expect).await;
+    app.smtp.reset_connections();
+    let permit = app.permit_id("login", &email).await;
+    let code_flow = app.flow("login", true).await;
+    let known = app.known_mails();
+    app.request_code(&code_flow, &email, Some(&permit)).await;
+    app.wait_outbox(&permit, "pending", Duration::from_secs(30))
+        .await;
+    let passkey_flow = app.flow("login", true).await;
+    let challenge = node(&passkey_flow.json, "passkey_challenge").expect("passkey login");
+    let (status, body) = app
+        .submit(
+            &passkey_flow,
+            json!({"method": "passkey", "passkey_login": authenticator.assert(&challenge)}),
+        )
+        .await;
+    assert_eq!(status, Http::OK, "{body}");
+    assert!(!body["session"].is_null());
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    assert_eq!(app.outbox(&permit).await, [("pending".into(), None, 0)]);
+    assert_eq!(app.smtp.connections(), 0);
+    let on = source(&app.smtp, true, true);
+    // Nothing probes while SMTP is off, so this is still the window taken before.
+    within(window);
+    app.restart(on).await;
+    app.intact(window.expect).await;
+    app.wait_outbox(&permit, "sent", Duration::from_secs(30))
+        .await;
+    assert_eq!(app.outbox(&permit).await, [("sent".into(), None, 1)]);
+    let code = app.receive_code(&email, &known).await;
+    let (status, body) = app
+        .submit(
+            &code_flow,
+            code_body(&code_flow, &email, Some(&code), json!({})),
+        )
+        .await;
+    assert_eq!(status, Http::OK, "{body}");
+    println!("D15 q08_smtp_off_passkey_login_and_later_delivery ok");
+    app.fresh(Expect::ACCEPT).await;
+    finish_checks(&app).await;
+}
+
+// ---- T5: the assurance evaluation on real Kratos sessions (E5). ----
+
+/// What the two assurance routes say about the identity session kept by `client`.
+async fn assurance(app: &Harness, client: &reqwest::Client) -> (Value, Value) {
+    let mut answers = Vec::new();
+    for path in ["/auth/login-assurance", "/api/v1/auth/assurance"] {
+        let response = client
+            .get(format!("{APP}{path}"))
+            .bearer_auth(&app.token)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(status, Http::OK, "{path}: {body}");
+        answers.push(body);
+    }
+    let holder = answers.pop().unwrap();
+    (answers.pop().unwrap(), holder)
+}
+
+/// A browser code login; the returned client keeps the identity session cookie.
+async fn browser_code_login(app: &Harness, email: &str) -> reqwest::Client {
+    // Past the permit interval of the address.
+    app.execute("UPDATE auth_mail_permits SET created_at = created_at - interval '61 seconds'")
+        .await;
+    let sent = app.send("login", true, email).await;
+    let (status, body) = app.finish(&sent, json!({})).await;
+    assert_eq!(status, Http::OK, "{body}");
+    sent.flow.client
+}
+
+async fn submitted(app: &Harness, flow: &Flow, body: Value) -> Value {
+    let (status, body) = app.submit(flow, body).await;
+    assert_eq!(status, Http::OK, "{body}");
+    body
+}
+
+/// Stands in for the OAuth2 provider, which this stack does not run: a pending login request.
+async fn mock_login_request(app: &Harness) {
+    let done = json!({"redirect_to": "http://client.invalid/"});
+    for (verb, route, answer) in [
+        (
+            "GET",
+            "/admin/oauth2/auth/requests/login",
+            json!({
+                "challenge": "t5", "skip": false, "subject": "", "client": null,
+                "requested_scope": ["openid"],
+                "requested_access_token_audience": ["account"],
+                "request_url": "http://client.invalid/"
+            }),
+        ),
+        (
+            "PUT",
+            "/admin/oauth2/auth/requests/login/accept",
+            done.clone(),
+        ),
+        ("PUT", "/admin/oauth2/auth/requests/login/reject", done),
+    ] {
+        wiremock::Mock::given(wiremock::matchers::method(verb))
+            .and(wiremock::matchers::path(route))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(answer))
+            .mount(&app.provider)
+            .await;
+    }
+}
+
+/// What `GET /oauth2/login` tells the OAuth2 provider about the identity session of `client`:
+/// `accept`, or the error of the rejection.
+async fn login_judgement(app: &Harness, client: &reqwest::Client) -> String {
+    let response = client
+        .get(format!("{APP}/oauth2/login?login_challenge=t5"))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_redirection(), "{}", response.status());
+    let requests = app.provider.received_requests().await.unwrap();
+    let answer = requests
+        .iter()
+        .rev()
+        .find(|request| {
+            request
+                .url
+                .path()
+                .starts_with("/admin/oauth2/auth/requests/login/")
+        })
+        .expect("an answer to the login request");
+    if answer.url.path().ends_with("/accept") {
+        return "accept".to_string();
+    }
+    let body: Value = serde_json::from_slice(&answer.body).unwrap();
+    body["error"]
+        .as_str()
+        .expect("a rejection error")
+        .to_string()
+}
+
+async fn authenticated_at(client: &reqwest::Client) -> time::OffsetDateTime {
+    let body: Value = client
+        .get(format!("{PUBLIC}/sessions/whoami"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let at = body["authenticated_at"].as_str().expect("authenticated_at");
+    time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339).unwrap()
+}
+
+/// A re-authentication by mailed code on the session `client` already holds (`refresh=true`).
+async fn refresh_by_code(app: &Harness, client: &reqwest::Client, email: &str) {
+    app.execute("UPDATE auth_mail_permits SET created_at = created_at - interval '61 seconds'")
+        .await;
+    let response = client
+        .get(format!("{PUBLIC}/self-service/login/browser?refresh=true"))
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), Http::OK);
+    let flow = Flow {
+        client: client.clone(),
+        json: response.json().await.unwrap(),
+        kind: "login",
+        browser: true,
+    };
+    let permit_id = app.permit_id("reauth", email).await;
+    let known = app.known_mails();
+    app.request_code(&flow, email, Some(&permit_id)).await;
+    let code = app.receive_code(email, &known).await;
+    let sent = Sent {
+        flow,
+        email: email.to_string(),
+        code,
+        permit_id,
+    };
+    let (status, body) = app.finish(&sent, json!({})).await;
+    assert_eq!(status, Http::OK, "{body}");
+}
+
+#[ignore = "dedicated real Kratos fixture; run e2e/registration-enforcement/run.sh"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_kratos_assurance() {
+    // The permission fake of this stack answers every subject as an admin.
+    let mut app = Harness::start().await;
+    let email = address("assurance");
+    let identity = app.create_identity(&email).await;
+    app.sign_in_as(&identity);
+    mock_login_request(&app).await;
+
+    // A code alone completes a login while no second step is configured.
+    let client = browser_code_login(&app, &email).await;
+    assert_eq!(login_judgement(&app, &client).await, "accept");
+    let (login, holder) = assurance(&app, &client).await;
+    assert_eq!(
+        login,
+        json!({"next": "authorize", "second_step_methods": [], "recovery_codes_left": null})
+    );
+    assert_eq!(holder["second_step_configured"], false);
+    assert_eq!(holder["has_passkey"], false);
+    assert_eq!(holder["admin_entry"], "setup");
+    assert!(holder["verified_until"].is_null(), "{holder}");
+
+    let settings = app.flow_with(client.clone(), "settings", true).await;
+    let generated = submitted(
+        &app,
+        &settings,
+        json!({"method": "lookup_secret", "lookup_secret_regenerate": true}),
+    )
+    .await;
+    let codes: Vec<String> = generated["ui"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["attributes"]["id"] == "lookup_secret_codes")
+        .and_then(|node| node["attributes"]["text"]["context"]["secrets"].as_array())
+        .expect("recovery codes")
+        .iter()
+        .map(|secret| secret["text"].as_str().unwrap().to_string())
+        .collect();
+    submitted(
+        &app,
+        &settings,
+        json!({"method": "lookup_secret", "lookup_secret_confirm": true}),
+    )
+    .await;
+
+    // With recovery codes, a new code login asks for the second step.
+    let client = browser_code_login(&app, &email).await;
+    let (login, holder) = assurance(&app, &client).await;
+    assert_eq!(
+        login,
+        json!({
+            "next": "second_step",
+            "second_step_methods": ["lookup_secret"],
+            "recovery_codes_left": codes.len()
+        })
+    );
+    assert_eq!(holder["second_step_pending"], true);
+    assert_eq!(holder["admin_entry"], "reauth");
+    assert!(holder["verified_until"].is_null(), "{holder}");
+    assert_eq!(login_judgement(&app, &client).await, "second_step_required");
+
+    let response = client
+        .get(format!("{PUBLIC}/self-service/login/browser?aal=aal2"))
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), Http::OK);
+    let second = Flow {
+        client: client.clone(),
+        json: response.json().await.unwrap(),
+        kind: "login",
+        browser: true,
+    };
+    submitted(
+        &app,
+        &second,
+        json!({"method": "lookup_secret", "lookup_secret": codes[0]}),
+    )
+    .await;
+    let (login, holder) = assurance(&app, &client).await;
+    assert_eq!(login["next"], "authorize");
+    assert_eq!(login["recovery_codes_left"], codes.len() - 1);
+    assert_eq!(holder["strong_satisfied"], true);
+    assert_eq!(holder["second_step_pending"], false);
+    assert_eq!(holder["admin_entry"], "enter");
+    assert!(!holder["verified_until"].is_null(), "{holder}");
+    assert_eq!(login_judgement(&app, &client).await, "accept");
+
+    // A new code on the same session moves `authenticated_at` and asks for the second step again,
+    // although Kratos keeps the session at aal2.
+    let before = authenticated_at(&client).await;
+    refresh_by_code(&app, &client, &email).await;
+    assert!(authenticated_at(&client).await > before);
+    let (login, holder) = assurance(&app, &client).await;
+    assert_eq!(login["next"], "second_step");
+    assert_eq!(holder["second_step_pending"], true);
+    assert_eq!(holder["strong_satisfied"], false);
+    assert_eq!(login_judgement(&app, &client).await, "second_step_required");
+
+    // A passkey needs no second step.
+    let settings = app.flow_with(client.clone(), "settings", true).await;
+    let create = node(&settings.json, "passkey_create_data").expect("passkey settings");
+    let (mut authenticator, credential) = Passkey::create(&create);
+    submitted(
+        &app,
+        &settings,
+        json!({"method": "passkey", "passkey_settings_register": credential}),
+    )
+    .await;
+    let passkey = app.flow("login", true).await;
+    let challenge = node(&passkey.json, "passkey_challenge").expect("passkey login");
+    submitted(
+        &app,
+        &passkey,
+        json!({"method": "passkey", "passkey_login": authenticator.assert(&challenge)}),
+    )
+    .await;
+    let (login, holder) = assurance(&app, &passkey.client).await;
+    assert_eq!(login["next"], "authorize");
+    assert_eq!(holder["has_passkey"], true);
+    assert_eq!(holder["strong_satisfied"], true);
+    assert_eq!(login_judgement(&app, &passkey.client).await, "accept");
+
+    // The lookup behind the notice for a registered address.
+    let module = app.module();
+    let lookup = module.registered_identifier_lookup();
+    assert!(lookup.is_registered(&email).await.unwrap());
+    assert!(!lookup.is_registered(&address("nobody")).await.unwrap());
 }
