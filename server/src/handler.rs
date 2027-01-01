@@ -21,6 +21,9 @@ use kernel::interfaces::auth_assurance::{
     DependOnAssuranceRecords, DependOnAssuranceSessionReader, DependOnIdentityCredentialReader,
     DependOnReauthWindow, DependOnRegisteredIdentifierLookup, NoAssuranceRecords, ReauthWindow,
 };
+use kernel::interfaces::auth_settings::{
+    DependOnIdentityAdminJudge, DependOnPasskeyCredentialReader, IdentityAdminJudge,
+};
 use kernel::interfaces::config::{
     DependOnHydraAuthorizeEndpoint, DependOnPublicBaseUrl, HydraAuthorizeEndpoint, PublicBaseUrl,
 };
@@ -71,6 +74,10 @@ pub struct AppModule {
     kratos_admin_client: KratosAdminClient,
     assurance_records: NoAssuranceRecords,
     reauth_window: ReauthWindow,
+    token_issuer_url: String,
+    /// Replaces the judgement of [`IdentityAdminJudge`] in a test.
+    #[cfg(test)]
+    identity_admin_override: Option<Arc<std::sync::atomic::AtomicBool>>,
     keto_client: KetoClient,
     image_storage: S3ImageStorage,
     profile_media_copy_gateway: NoopProfileMediaCopyGateway,
@@ -255,6 +262,9 @@ impl AppModule {
             kratos_admin_client: KratosAdminClient::new(kratos_admin_url),
             assurance_records: NoAssuranceRecords,
             reauth_window: reauth_window_from_env(),
+            token_issuer_url: crate::auth::issuer_url_from_env(),
+            #[cfg(test)]
+            identity_admin_override: None,
             keto_client: KetoClient::new(keto_read_url, keto_write_url),
             image_storage,
             profile_media_copy_gateway: NoopProfileMediaCopyGateway,
@@ -348,6 +358,8 @@ impl AppModule {
             kratos_session_client: KratosSessionClient::new(kratos_public_url),
             assurance_records: NoAssuranceRecords,
             reauth_window: ReauthWindow::default(),
+            token_issuer_url: crate::auth::issuer_url_from_env(),
+            identity_admin_override: None,
             keto_client: KetoClient::new(keto_read_url, keto_write_url),
             image_storage,
             profile_media_copy_gateway: NoopProfileMediaCopyGateway,
@@ -596,6 +608,35 @@ impl DependOnAssuranceRecords for AppModule {
     }
 }
 
+impl DependOnPasskeyCredentialReader for AppModule {
+    type PasskeyCredentialReader = KratosAdminClient;
+    fn passkey_credential_reader(&self) -> &Self::PasskeyCredentialReader {
+        &self.kratos_admin_client
+    }
+}
+
+impl IdentityAdminJudge for AppModule {
+    async fn is_admin(&self, identity_id: &str) -> error_stack::Result<bool, KernelError> {
+        #[cfg(test)]
+        if let Some(admin) = &self.identity_admin_override {
+            return Ok(admin.load(std::sync::atomic::Ordering::SeqCst));
+        }
+        application::service::auth_settings::identity_is_admin(
+            self,
+            &self.token_issuer_url,
+            identity_id,
+        )
+        .await
+    }
+}
+
+impl DependOnIdentityAdminJudge for AppModule {
+    type IdentityAdminJudge = Self;
+    fn identity_admin_judge(&self) -> &Self::IdentityAdminJudge {
+        self
+    }
+}
+
 impl DependOnReauthWindow for AppModule {
     fn reauth_window(&self) -> ReauthWindow {
         self.reauth_window
@@ -776,6 +817,25 @@ impl AppModule {
         self.hydra_admin_client = HydraAdminClient::new(hydra_admin_url);
         self.kratos_admin_client = KratosAdminClient::new(kratos_public_url.clone());
         self.kratos_session_client = KratosSessionClient::new(kratos_public_url);
+        self
+    }
+
+    /// The issuer whose access token holders [`IdentityAdminJudge`] looks for.
+    pub(crate) fn with_token_issuer(mut self, issuer_url: &str) -> Self {
+        self.token_issuer_url = issuer_url.to_string();
+        self
+    }
+
+    pub(crate) fn with_reauth_window(mut self, window: ReauthWindow) -> Self {
+        self.reauth_window = window;
+        self
+    }
+
+    pub(crate) fn with_identity_admin_judge(
+        mut self,
+        admin: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.identity_admin_override = Some(admin);
         self
     }
 

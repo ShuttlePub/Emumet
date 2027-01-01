@@ -26,14 +26,18 @@ pub struct OidcConfig {
     pub jwks_refetch_interval_secs: u64,
 }
 
+/// The issuer of the access tokens, and so the auth host their holders belong to.
+pub(crate) fn issuer_url_from_env() -> String {
+    dotenvy::var("HYDRA_ISSUER_URL").unwrap_or_else(|_| "http://localhost:4444".to_string())
+}
+
 impl OidcConfig {
     /// Initialize from environment variables `HYDRA_ISSUER_URL` and `EXPECTED_AUDIENCE`.
     pub fn from_env() -> Self {
-        let issuer_url = dotenvy::var("HYDRA_ISSUER_URL").unwrap_or_else(|_| {
-            let default = "http://localhost:4444".to_string();
-            tracing::warn!("HYDRA_ISSUER_URL not set, using default: {default}");
-            default
-        });
+        let issuer_url = issuer_url_from_env();
+        if dotenvy::var("HYDRA_ISSUER_URL").is_err() {
+            tracing::warn!("HYDRA_ISSUER_URL not set, using default: {issuer_url}");
+        }
         let expected_audience = dotenvy::var("EXPECTED_AUDIENCE").unwrap_or_else(|_| {
             let default = "emumet".to_string();
             tracing::warn!("EXPECTED_AUDIENCE not set, using default: {default}");
