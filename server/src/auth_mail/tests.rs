@@ -34,6 +34,8 @@ fn config(courier_peers: Vec<IpAddr>, permit_peers: Vec<IpAddr>) -> AuthMailConf
         permit_secret: PERMIT_SECRET.to_string(),
         courier_peers,
         permit_peers,
+        settings_hook_secret: None,
+        settings_hook_peers: Vec::new(),
     }
 }
 

@@ -218,6 +218,7 @@ Event Sourcing対象エンティティ (Account, AuthAccount, Profile, Metadata)
 ### Testing
 
 Database tests use `#[test_with::env(DATABASE_URL)]` attribute to skip when database is unavailable.
+- 試験・試験スクリプト・CI の試験 job を追加・変更・削除するときは [docs/testing-policy.md](docs/testing-policy.md) に従うこと（PR チェックリストを含む）。
 
 ### Data Cleanup (after auth migration)
 

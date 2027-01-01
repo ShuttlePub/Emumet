@@ -135,3 +135,69 @@ async fn an_answer_after_the_deadline_is_unreachable() {
         .unwrap_err();
     assert_eq!(error.kind(), UpstreamErrorKind::Unreachable);
 }
+
+async fn passkeys(body: Value) -> Result<Vec<PasskeyCredential>, UpstreamError> {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/admin/identities/identity-1"))
+        .and(query_param("include_credential", "passkey"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(&server)
+        .await;
+    KratosAdminClient::new(server.uri())
+        .read_passkeys("identity-1")
+        .await
+}
+
+#[tokio::test]
+async fn passkeys_are_read_with_ids_in_the_browser_form() {
+    // The id is standard base64 with padding, as observed from Kratos v1.3.1 (S0-5).
+    let read = passkeys(json!({"credentials": {"passkey": {"config": {"credentials": [
+        {"id": "+/8y3dOxbi9kLCugAm3Xkw==", "display_name": "", "added_at": "2027-01-01T08:50:23Z"},
+        {"id": "AQ=="}
+    ]}}}}))
+    .await
+    .unwrap();
+    assert_eq!(
+        read,
+        [
+            PasskeyCredential {
+                id: PasskeyCredentialId::parse("-_8y3dOxbi9kLCugAm3Xkw").unwrap(),
+                display_name: Some(String::new()),
+                added_at: Some(time::macros::datetime!(2027-01-01 08:50:23 UTC)),
+            },
+            PasskeyCredential {
+                id: PasskeyCredentialId::parse("AQ").unwrap(),
+                display_name: None,
+                added_at: None,
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_identity_without_a_passkey_has_none_and_an_unreadable_one_is_an_error() {
+    for none in [
+        json!({"credentials": {"code": {}}}),
+        json!({"credentials": {"passkey": {"config": {"credentials": []}}}}),
+        json!({"credentials": {"passkey": {"config": {"credentials": null}}}}),
+    ] {
+        assert_eq!(passkeys(none.clone()).await.unwrap(), [], "{none}");
+    }
+    for unreadable in [
+        json!({"credentials": {"passkey": {}}}),
+        json!({"credentials": {"passkey": {"config": {"credentials": [{"id": "-_8y"}]}}}}),
+        json!({"credentials": {"passkey": {"config": {"credentials": [{"id": ""}]}}}}),
+        json!({"credentials": {"passkey": {"config": {"credentials": [{}]}}}}),
+        json!({"credentials": {"passkey": {"config": {"credentials": [
+            {"id": "AQ==", "added_at": "yesterday"}
+        ]}}}}),
+    ] {
+        let error = passkeys(unreadable.clone()).await.unwrap_err();
+        assert_eq!(
+            error.kind(),
+            UpstreamErrorKind::InvalidResponse,
+            "{unreadable}"
+        );
+    }
+}

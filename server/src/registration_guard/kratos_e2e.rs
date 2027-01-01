@@ -16,12 +16,14 @@ mod passkey;
 
 use application::service::registration_gate_webhook::DeliverRegistrationGateWebhooksUseCase;
 use application::service::registration_protection::RegistrationProtectionReadinessUseCase;
+use driver::kratos_admin::KratosAdminClient;
 use driver::registration_enforcement_probe::{HttpKratosEnforcementProbe, ProbeTargetSettings};
 use fixtures::{Rule, Step};
 use harness::*;
 use kernel::interfaces::auth_assurance::{
-    DependOnRegisteredIdentifierLookup, RegisteredIdentifierLookup,
+    DependOnRegisteredIdentifierLookup, ReauthWindow, RegisteredIdentifierLookup,
 };
+use kernel::interfaces::auth_settings::{PasskeyCredentialId, PasskeyCredentialReader};
 use passkey::Passkey;
 use reqwest::StatusCode as Http;
 use serde_json::{json, Value};
@@ -1532,6 +1534,9 @@ async fn refresh_by_code(app: &Harness, client: &reqwest::Client, email: &str) {
 async fn real_kratos_assurance() {
     // The permission fake of this stack answers every subject as an admin.
     let mut app = Harness::start().await;
+    // This judges sessions whose passkey was added after a code alone, which the settings hook
+    // refuses; the hook is covered by `real_kratos_settings_passkey`.
+    app.kratos.start("kratos-nosettingshook.json").await;
     let email = address("assurance");
     let identity = app.create_identity(&email).await;
     app.sign_in_as(&identity);
@@ -1658,4 +1663,101 @@ async fn real_kratos_assurance() {
     let lookup = module.registered_identifier_lookup();
     assert!(lookup.is_registered(&email).await.unwrap());
     assert!(!lookup.is_registered(&address("nobody")).await.unwrap());
+}
+
+// ---- SP-5: the settings hook of the production configuration (E6a). ----
+
+/// The credential ids of the identity, as the production reader reads them.
+async fn passkey_ids(identity: &str) -> Vec<PasskeyCredentialId> {
+    KratosAdminClient::new(ADMIN.to_string())
+        .read_passkeys(identity)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|passkey| passkey.id)
+        .collect()
+}
+
+/// A new passkey submitted to a fresh settings flow of `client`; returns the authenticator, its
+/// `rawId` and what Kratos answered.
+async fn add_passkey(app: &Harness, client: &reqwest::Client) -> (Passkey, String, Http, Value) {
+    let settings = app.flow_with(client.clone(), "settings", true).await;
+    let create = node(&settings.json, "passkey_create_data").expect("passkey settings");
+    let (authenticator, credential) = Passkey::create(&create);
+    let raw_id = serde_json::from_str::<Value>(&credential).unwrap()["rawId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, body) = app
+        .submit(
+            &settings,
+            json!({"method": "passkey", "passkey_settings_register": credential}),
+        )
+        .await;
+    (authenticator, raw_id, status, body)
+}
+
+fn assert_verify_again(status: Http, body: &Value) {
+    assert!(status.is_client_error(), "{status}: {body}");
+    assert!(message_ids(body).contains(&4_000_101), "{body}");
+}
+
+#[ignore = "dedicated real Kratos fixture; run e2e/registration-enforcement/run.sh"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_kratos_settings_passkey() {
+    let app = Harness::start().await;
+    let email = address("settings-passkey");
+    let identity = app.create_identity(&email).await;
+
+    // (a) A verified general identity adds a passkey; the ids of both sides have one form.
+    app.set_admins(false);
+    let client = browser_code_login(&app, &email).await;
+    let (mut authenticator, raw_id, status, body) = add_passkey(&app, &client).await;
+    assert_eq!(status, Http::OK, "{body}");
+    let first = vec![PasskeyCredentialId::parse(&raw_id).expect("rawId")];
+    assert_eq!(passkey_ids(&identity).await, first);
+    println!("D15 sp5a_passkey_added ok");
+
+    // (b) The window is over for Emumet (Kratos still counts the session as privileged): neither
+    // an addition nor a removal is persisted.
+    let short = ReauthWindow::from_secs(5).unwrap();
+    app.use_module((*app.module()).clone().with_reauth_window(short));
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let (_, _, status, body) = add_passkey(&app, &client).await;
+    assert_verify_again(status, &body);
+    let settings = app.flow_with(client.clone(), "settings", true).await;
+    let remove = node(&settings.json, "passkey_remove").expect("the passkey can be removed");
+    let (status, body) = app
+        .submit(
+            &settings,
+            json!({"method": "passkey", "passkey_remove": remove}),
+        )
+        .await;
+    assert_verify_again(status, &body);
+    assert_eq!(passkey_ids(&identity).await, first);
+    println!("D15 sp5b_outside_the_window_refused ok");
+
+    // (c) As an admin a code alone is not enough, a passkey login is.
+    app.use_module(
+        (*app.module())
+            .clone()
+            .with_reauth_window(ReauthWindow::default()),
+    );
+    app.set_admins(true);
+    let client = browser_code_login(&app, &email).await;
+    let (_, _, status, body) = add_passkey(&app, &client).await;
+    assert_verify_again(status, &body);
+    assert_eq!(passkey_ids(&identity).await, first);
+    let login = app.flow("login", true).await;
+    let challenge = node(&login.json, "passkey_challenge").expect("passkey login");
+    submitted(
+        &app,
+        &login,
+        json!({"method": "passkey", "passkey_login": authenticator.assert(&challenge)}),
+    )
+    .await;
+    let (_, _, status, body) = add_passkey(&app, &login.client).await;
+    assert_eq!(status, Http::OK, "{body}");
+    assert_eq!(passkey_ids(&identity).await.len(), 2);
+    println!("D15 sp5c_admin_needs_more_than_a_code ok");
 }

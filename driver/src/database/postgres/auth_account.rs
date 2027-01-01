@@ -72,6 +72,29 @@ impl AuthAccountRepository for PostgresAuthAccountRepository {
         Ok(row.into())
     }
 
+    async fn find_by_client(
+        &self,
+        executor: &mut Self::Connection,
+        host_id: &AuthHostId,
+        client_id: &AuthAccountClientId,
+    ) -> error_stack::Result<Option<AuthAccount>, KernelError> {
+        let con: &mut PgConnection = executor;
+        sqlx::query_as::<_, AuthAccountRow>(
+            //language=postgresql
+            r#"
+            SELECT id, host_id, client_id
+            FROM auth_accounts
+            WHERE host_id = $1 AND client_id = $2
+            "#,
+        )
+        .bind(host_id.as_ref())
+        .bind(client_id.as_ref())
+        .fetch_optional(&mut *con)
+        .await
+        .convert_error()
+        .map(|option| option.map(|row| row.into()))
+    }
+
     async fn find_by_id(
         &self,
         executor: &mut Self::Connection,
