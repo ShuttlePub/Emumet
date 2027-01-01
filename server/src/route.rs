@@ -5,6 +5,7 @@ use axum::http::StatusCode;
 pub mod account;
 pub mod activitypub;
 pub mod auth_assurance;
+pub mod auth_settings;
 pub mod healthz;
 pub mod me;
 pub mod media;

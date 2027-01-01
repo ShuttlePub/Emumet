@@ -11,7 +11,7 @@ code lives in `kernel/src/entity/auth_mail.rs`, `application/src/service/auth_ma
 
 | Variable | Default | Rule |
 | --- | --- | --- |
-| `AUTH_MAIL_COURIER_LISTEN` | `127.0.0.1:8082` | One internal listener for `/courier/messages`, `/auth-mail/permits`, `/auth-mail/registration-sources` and `/auth-mail/registration-notices` (the last two: `docs/auth-assurance.md`). Never part of the public router or `openapi.json`. |
+| `AUTH_MAIL_COURIER_LISTEN` | `127.0.0.1:8082` | One internal listener for `/courier/messages`, `/auth-mail/permits`, `/auth-mail/registration-sources` and `/auth-mail/registration-notices` (the last two: `docs/auth-assurance.md`), and `/auth-settings/hook` when its secret is set (`docs/auth-settings.md`). Never part of the public router or `openapi.json`. |
 | `AUTH_MAIL_COURIER_SECRET` / `_FILE` | none | Exactly one of the two. At least 32 visible ASCII bytes. |
 | `AUTH_MAIL_PERMIT_SECRET` / `_FILE` | none | Same rule. Equal to the courier secret is a configuration error. |
 | `AUTH_MAIL_COURIER_ALLOWED_PEERS` | `127.0.0.1,::1` | Peers allowed on `/courier/messages`. |
@@ -30,8 +30,9 @@ leased, no attempt is consumed, rows end as `abandoned(expired)` when their code
 `error` line is logged at start-up (the value is never logged). The listener and the permit
 endpoint keep working.
 
-The listener starts only when the four secret variables are not all unset. A missing, invalid or
-equal secret pair stops only the listener (an `error` is logged); the sender and the cleanup run
+The listener starts only when the secret variables (the four above and the settings hook's two) are
+not all unset. A missing or invalid courier or permit secret, an equal pair, or an invalid settings
+hook secret stops only the listener (an `error` is logged); the sender and the cleanup run
 regardless, so rows queued through `enqueue_auth_code` are still delivered.
 
 ## `POST /auth-mail/permits` (BFF → E4)

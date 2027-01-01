@@ -13,6 +13,14 @@ pub trait AuthAccountRepository: Sync + Send + 'static {
         client_id: &AuthAccountClientId,
     ) -> impl Future<Output = error_stack::Result<AuthAccount, KernelError>> + Send;
 
+    /// Reads only; unlike [`Self::find_or_create`] an unknown pair stays unknown.
+    fn find_by_client(
+        &self,
+        executor: &mut Self::Connection,
+        host_id: &AuthHostId,
+        client_id: &AuthAccountClientId,
+    ) -> impl Future<Output = error_stack::Result<Option<AuthAccount>, KernelError>> + Send;
+
     fn find_by_id(
         &self,
         executor: &mut Self::Connection,

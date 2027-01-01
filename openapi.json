@@ -1867,6 +1867,92 @@
         ]
       }
     },
+    "/api/v1/auth/security": {
+      "get": {
+        "tags": [
+          "Auth"
+        ],
+        "description": "The credentials of the caller. The `ory_kratos_session` cookie must belong to the identity of the access token; no recent verification is needed.",
+        "operationId": "get_security",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecurityResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid access token"
+          },
+          "403": {
+            "description": "`identity_session_missing` or `subject_mismatch`"
+          },
+          "503": {
+            "description": "Nothing can be judged or an upstream failed"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/auth/settings/authorize": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "description": "Whether the caller may change its authentication settings now. The `ory_kratos_session` cookie must belong to the identity of the access token. With `passkey`, the name is stored for the credential that is about to be submitted.",
+        "operationId": "post_settings_authorize",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuthSettingsAuthorizeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthSettingsAuthorizeResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid access token"
+          },
+          "403": {
+            "description": "`reauth_required`, `identity_session_missing` or `subject_mismatch`"
+          },
+          "409": {
+            "description": "`credential_exists`"
+          },
+          "422": {
+            "description": "`invalid_op` or `invalid_name`"
+          },
+          "503": {
+            "description": "Nothing can be judged or an upstream failed"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/api/v1/images": {
       "post": {
         "tags": [
@@ -4377,6 +4463,38 @@
           }
         }
       },
+      "AuthSettingsAuthorizeRequest": {
+        "type": "object",
+        "required": [
+          "op"
+        ],
+        "properties": {
+          "op": {
+            "$ref": "#/components/schemas/AuthSettingsOperation"
+          },
+          "passkey": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ProposedPasskeyRequest",
+                "description": "Absent before the options are asked for, present before the credential is submitted."
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "AuthSettingsAuthorizeResponse": {
+        "type": "object"
+      },
+      "AuthSettingsOperation": {
+        "type": "string",
+        "enum": [
+          "passkey_add"
+        ]
+      },
       "BanAccountRequest": {
         "type": "object",
         "required": [
@@ -5210,6 +5328,29 @@
           }
         }
       },
+      "PasskeyResponse": {
+        "type": "object",
+        "required": [
+          "credential_id",
+          "name"
+        ],
+        "properties": {
+          "added_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "RFC 3339; `null` when the identity provider has no date."
+          },
+          "credential_id": {
+            "type": "string",
+            "description": "Unpadded base64url."
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
       "PatchProfileLinkBody": {
         "type": "object",
         "required": [
@@ -5802,6 +5943,24 @@
           "taken"
         ]
       },
+      "ProposedPasskeyRequest": {
+        "type": "object",
+        "required": [
+          "credential_id",
+          "name"
+        ],
+        "properties": {
+          "credential_id": {
+            "type": "string",
+            "description": "`rawId` of the WebAuthn response: base64url of 1 to 1023 bytes."
+          },
+          "name": {
+            "type": "string",
+            "description": "1 to 64 characters after trimming, without control characters."
+          }
+        },
+        "additionalProperties": false
+      },
       "ProtectionListResponse": {
         "type": "object",
         "required": [
@@ -6143,6 +6302,38 @@
           "enforcement_verified": {
             "type": "boolean",
             "description": "Current trusted deployment attestation; provider success cannot set this."
+          }
+        }
+      },
+      "SecurityResponse": {
+        "type": "object",
+        "required": [
+          "is_admin",
+          "passkeys",
+          "has_totp"
+        ],
+        "properties": {
+          "has_totp": {
+            "type": "boolean"
+          },
+          "is_admin": {
+            "type": "boolean"
+          },
+          "passkeys": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PasskeyResponse"
+            },
+            "description": "Oldest first; passkeys without a date come last."
+          },
+          "recovery_codes_left": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Unused recovery codes; `null` without recovery codes.",
+            "minimum": 0
           }
         }
       },

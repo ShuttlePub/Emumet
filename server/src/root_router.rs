@@ -19,6 +19,7 @@ use crate::route::activitypub::instance_actor::InstanceActorRouter;
 use crate::route::activitypub::profile_actor::ProfileActorRouter;
 use crate::route::activitypub::profile_inbox::ProfileInboxRouter;
 use crate::route::auth_assurance::{AuthAssuranceRouter, LoginAssuranceRouter};
+use crate::route::auth_settings::AuthSettingsRouter;
 use crate::route::healthz::HealthzRouter;
 use crate::route::me::MeRouter;
 use crate::route::media::MediaRouter;
@@ -55,6 +56,7 @@ pub(crate) fn build_root_router(
         .route_reports()
         .route_me()
         .route_auth_assurance()
+        .route_auth_settings()
         .route_media()
         .route_profile_relationships()
         .route_profile_follow_lists()
