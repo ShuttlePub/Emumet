@@ -1,16 +1,23 @@
-//! Ory Kratos admin API client: which credentials an identity has now, and whether an address is
-//! already registered.
+//! Ory Kratos admin API client: which credentials an identity has now, its passkeys, and whether
+//! an address is already registered.
 //!
 //! Request URLs carry identity ids and addresses, so errors are reported without them.
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use kernel::interfaces::auth_assurance::{
     IdentityCredentialReader, IdentityCredentials, RegisteredIdentifierLookup,
+};
+use kernel::interfaces::auth_settings::{
+    PasskeyCredential, PasskeyCredentialId, PasskeyCredentialReader,
 };
 use kernel::interfaces::login_consent::{UpstreamError, UpstreamErrorKind};
 use reqwest::Client;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::time::Duration;
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 use url::Url;
 
 const REQUEST_DEADLINE: Duration = Duration::from_millis(2500);
@@ -100,6 +107,16 @@ struct WireCredentialConfig {
 }
 
 #[derive(Deserialize)]
+struct WirePasskey {
+    /// Standard base64 with padding, unlike the base64url the browser uses.
+    id: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    added_at: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct WireRecoveryCode {
     #[serde(default)]
     used_at: Option<serde_json::Value>,
@@ -156,6 +173,57 @@ impl IdentityCredentialReader for KratosAdminClient {
             has_totp: identity.credentials.contains_key("totp"),
             unused_lookup_codes,
         })
+    }
+}
+
+fn invalid_passkey() -> UpstreamError {
+    UpstreamError::new(
+        UpstreamErrorKind::InvalidResponse,
+        "Kratos admin answered with an unreadable passkey",
+    )
+}
+
+fn passkey_credential(value: serde_json::Value) -> Result<PasskeyCredential, UpstreamError> {
+    let passkey: WirePasskey = serde_json::from_value(value).map_err(|_| invalid_passkey())?;
+    let id = STANDARD
+        .decode(&passkey.id)
+        .ok()
+        .and_then(|bytes| PasskeyCredentialId::from_bytes(&bytes))
+        .ok_or_else(invalid_passkey)?;
+    let added_at = passkey
+        .added_at
+        .map(|at| OffsetDateTime::parse(&at, &Rfc3339))
+        .transpose()
+        .map_err(|_| invalid_passkey())?;
+    Ok(PasskeyCredential {
+        id,
+        display_name: passkey.display_name,
+        added_at,
+    })
+}
+
+impl PasskeyCredentialReader for KratosAdminClient {
+    async fn read_passkeys(
+        &self,
+        identity_id: &str,
+    ) -> Result<Vec<PasskeyCredential>, UpstreamError> {
+        let identity: WireIdentity = self
+            .get(
+                self.identities_url(Some(identity_id)),
+                &[("include_credential", "passkey")],
+            )
+            .await?;
+        let Some(passkey) = identity.credentials.get("passkey") else {
+            return Ok(Vec::new());
+        };
+        let config = passkey.config.as_ref().ok_or_else(invalid_passkey)?;
+        config
+            .credentials
+            .iter()
+            .flatten()
+            .cloned()
+            .map(passkey_credential)
+            .collect()
     }
 }
 

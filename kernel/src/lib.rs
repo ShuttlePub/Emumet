@@ -1,5 +1,6 @@
 pub mod activitypub;
 mod auth_assurance;
+mod auth_settings;
 mod config;
 mod crypto;
 mod database;
@@ -38,6 +39,9 @@ pub mod prelude {
 pub mod interfaces {
     pub mod auth_assurance {
         pub use crate::auth_assurance::*;
+    }
+    pub mod auth_settings {
+        pub use crate::auth_settings::*;
     }
     pub mod post_relay {
         pub use crate::post_relay::*;
@@ -469,6 +473,13 @@ macro_rules! impl_database_delegation {
             type RegistrationSourceRepository = <$db_type as $crate::interfaces::repository::DependOnRegistrationSourceRepository>::RegistrationSourceRepository;
             fn registration_source_repository(&self) -> &Self::RegistrationSourceRepository {
                 $crate::interfaces::repository::DependOnRegistrationSourceRepository::registration_source_repository(&self.$field)
+            }
+        }
+
+        impl $crate::interfaces::auth_settings::DependOnPasskeyNameRepository for $impl_type {
+            type PasskeyNameRepository = <$db_type as $crate::interfaces::auth_settings::DependOnPasskeyNameRepository>::PasskeyNameRepository;
+            fn passkey_name_repository(&self) -> &Self::PasskeyNameRepository {
+                $crate::interfaces::auth_settings::DependOnPasskeyNameRepository::passkey_name_repository(&self.$field)
             }
         }
 

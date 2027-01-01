@@ -27,6 +27,7 @@ mod metadata_repository;
 mod mute;
 mod organization_membership;
 mod outbox_activity;
+mod passkey_name;
 mod post_relay;
 mod profile;
 mod profile_block;
