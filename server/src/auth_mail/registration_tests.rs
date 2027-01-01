@@ -52,6 +52,8 @@ async fn stack_allowing(kratos: String, permit_peer: IpAddr) -> Stack {
         permit_secret: PERMIT_SECRET.to_string(),
         courier_peers: vec![IpAddr::from(Ipv4Addr::LOCALHOST)],
         permit_peers: vec![permit_peer],
+        settings_hook_secret: None,
+        settings_hook_peers: Vec::new(),
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

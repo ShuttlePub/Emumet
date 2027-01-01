@@ -61,8 +61,9 @@ Internal traffic, allowed over a shared private network or loopback:
 | Emumet → Kratos public and admin (per probe target) | Registration enforcement canary. |
 | Kratos → Emumet courier receiver (`AUTH_MAIL_COURIER_LISTEN`) | Authentication mail. |
 | Kratos → Emumet registration hook (`REGISTRATION_HOOK_LISTEN`) | Guard before an identity is persisted. |
+| Kratos → Emumet settings hook (`AUTH_MAIL_COURIER_LISTEN`) | Judgement before a passkey change is persisted. |
 
-The two Kratos → Emumet hops must be loopback or HTTPS (the configuration renderer refuses
+The three Kratos → Emumet hops must be loopback or HTTPS (the configuration renderer refuses
 anything else).
 
 ## Logging
@@ -135,6 +136,7 @@ image has none, so provide them in the container environment.
 | `AUTH_MAIL_COURIER_SECRET` / `_FILE`, `AUTH_MAIL_PERMIT_SECRET` / `_FILE` | unset (listener not started) | Authentication mail internal listener (courier receiver and permit endpoint). Both secrets are needed; see `docs/auth-mail.md`. |
 | `AUTH_MAIL_COURIER_LISTEN`, `AUTH_MAIL_COURIER_ALLOWED_PEERS`, `AUTH_MAIL_PERMIT_ALLOWED_PEERS` | `127.0.0.1:8082`, `127.0.0.1,::1`, `127.0.0.1,::1` | Listener address and the peers allowed on each endpoint. |
 | `AUTH_MAIL_SITE_HOST` | unset (mails are not sent) | `host[:port]` of the screen where the code is typed; shown in the mail's warning line. Required for sending. |
+| `AUTH_SETTINGS_HOOK_SECRET` / `_FILE`, `AUTH_SETTINGS_HOOK_ALLOWED_PEERS` | unset (no route), `127.0.0.1,::1` | Kratos settings hook on the same listener. Without it passkeys cannot be changed. See `docs/auth-settings.md`. |
 
 ### Read by the code but unused by the server
 

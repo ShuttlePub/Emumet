@@ -6,9 +6,11 @@ use super::*;
 use crate::auth::{
     encode_test_jwt, generate_test_keys, AuthClaims, JwksCache, OidcConfig, OneOrMany, TestKeys,
 };
-use crate::auth_mail::{AuthMailApi, AuthMailConfig, AuthMailService};
+use crate::auth_mail::settings_hook::{settings_hook_router, SettingsHookService};
+use crate::auth_mail::{AuthMailApi, AuthMailConfig, AuthMailService, EndpointConfig};
 use crate::handler::AppModule;
 use application::service::auth_mail::{CourierMessage, PermitOutcome};
+use application::service::auth_settings::PasskeyChangeVerdict;
 use application::service::registration_protection::RegistrationProtectionReadinessUseCase;
 use driver::registration_protection::EnvSource;
 use kernel::interfaces::database::{DatabaseConnection, DependOnDatabaseConnection};
@@ -25,7 +27,7 @@ use reqwest::{Client, StatusCode as Http};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Mutex, RwLock,
 };
 use std::time::{Duration, Instant};
@@ -43,6 +45,7 @@ const E4: &str = "127.0.0.1:19483";
 const SECRET: &str = "fixture-only-guard-secret-at-least-32-bytes";
 const COURIER_SECRET: &str = "fixture-only-courier-secret-at-least-32-bytes";
 const PERMIT_SECRET: &str = "fixture-only-permit-secret-at-least-32-bytes";
+const SETTINGS_SECRET: &str = "fixture-only-settings-hook-secret-at-least-32-bytes";
 pub const CANARY: &str = "canary@example.test";
 pub const GATE: &str = "/api/v1/admin/registration-gate";
 pub const HOOK_DEADLINE: Duration = Duration::from_secs(5);
@@ -138,6 +141,14 @@ impl AuthMailService for CurrentAuthMail {
     }
     async fn receive(&self, message: CourierMessage, remaining: Duration) -> Result<(), ()> {
         AuthMailApi(self.0.get()).receive(message, remaining).await
+    }
+}
+
+impl SettingsHookService for CurrentAuthMail {
+    async fn judge(&self, identity_id: String, session_cookie: String) -> PasskeyChangeVerdict {
+        AuthMailApi(self.0.get())
+            .judge(identity_id, session_cookie)
+            .await
     }
 }
 
@@ -291,6 +302,10 @@ pub fn source(smtp: &Smtp, email: bool, bot: bool) -> EnvSource {
 pub struct Harness {
     current: Current,
     siteverify: String,
+    /// What the Keto fake answers (every subject is an admin until `set_admins`).
+    keto_admins: Arc<AtomicBool>,
+    /// What the test judge of the settings hook answers (nobody is an admin until `set_admins`).
+    hook_admins: Arc<AtomicBool>,
     pub bot_mode: Arc<AtomicUsize>,
     pub provider: MockServer,
     pub smtp: Smtp,
@@ -338,7 +353,7 @@ fn claims(subject: &str) -> AuthClaims {
     }
 }
 
-async fn mock_provider(bot_mode: Arc<AtomicUsize>) -> MockServer {
+async fn mock_provider(bot_mode: Arc<AtomicUsize>, keto_admins: Arc<AtomicBool>) -> MockServer {
     let provider = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/siteverify"))
@@ -375,19 +390,21 @@ async fn mock_provider(bot_mode: Arc<AtomicUsize>) -> MockServer {
         })
         .mount(&provider)
         .await;
+    Mock::given(method("POST"))
+        .and(path("/relation-tuples/check"))
+        .respond_with(move |_: &wiremock::Request| {
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"allowed": keto_admins.load(Ordering::SeqCst)}))
+        })
+        .mount(&provider)
+        .await;
     for (verb, route, status) in [
-        ("POST", "/relation-tuples/check", 200),
         ("PUT", "/admin/relation-tuples", 201),
         ("POST", "/webhook", 204),
     ] {
-        let response = if status == 200 {
-            ResponseTemplate::new(200).set_body_json(json!({"allowed": true}))
-        } else {
-            ResponseTemplate::new(status)
-        };
         Mock::given(method(verb))
             .and(path(route))
-            .respond_with(response)
+            .respond_with(ResponseTemplate::new(status))
             .mount(&provider)
             .await;
     }
@@ -406,7 +423,9 @@ impl Harness {
         let kratos = KratosProcess::new();
         let smtp = Smtp::start().await;
         let bot_mode = Arc::new(AtomicUsize::new(BOT_HEALTHY));
-        let provider = mock_provider(bot_mode.clone()).await;
+        let keto_admins = Arc::new(AtomicBool::new(true));
+        let hook_admins = Arc::new(AtomicBool::new(false));
+        let provider = mock_provider(bot_mode.clone(), keto_admins.clone()).await;
         let siteverify = format!("{}/siteverify", provider.uri());
         let key_file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(key_file.path(), b"fixture-only-master-key-password").unwrap();
@@ -421,6 +440,7 @@ impl Harness {
         .await
         .unwrap()
         .with_kratos_admin_url(super::ADMIN.to_string())
+        .with_identity_admin_judge(hook_admins.clone())
         .with_registration_fixture(&source(&smtp, true, true), &siteverify)
         .with_password_provider(driver::crypto::FilePasswordProvider::with_paths(
             key_file.path(),
@@ -457,6 +477,8 @@ impl Harness {
         let mut harness = Self {
             current,
             siteverify,
+            keto_admins,
+            hook_admins,
             bot_mode,
             provider,
             smtp,
@@ -536,7 +558,7 @@ impl Harness {
              registration_gate_state, registration_enforcement_probe_state, \
              registration_enforcement_probe_schedule, registration_enforcement_canaries, \
              registration_protection_readiness, registration_protection_schedule, \
-             auth_mail_permits, auth_mail_outbox CASCADE",
+             auth_mail_permits, auth_mail_outbox, passkey_names CASCADE",
         )
         .await;
         self.kratos.start_courier().await;
@@ -560,6 +582,12 @@ impl Harness {
             .refresh_registration_enforcement()
             .await
             .unwrap();
+    }
+
+    /// Switches both the Keto fake and the judge of the settings hook.
+    pub fn set_admins(&self, admins: bool) {
+        self.keto_admins.store(admins, Ordering::SeqCst);
+        self.hook_admins.store(admins, Ordering::SeqCst);
     }
 
     /// Replaces the module for the hook, the E4 listener and the probe only.
@@ -598,8 +626,18 @@ impl Harness {
             permit_secret: PERMIT_SECRET.to_string(),
             courier_peers: vec!["127.0.0.1".parse().unwrap()],
             permit_peers: vec!["127.0.0.1".parse().unwrap()],
+            settings_hook_secret: Some(SETTINGS_SECRET.to_string()),
+            settings_hook_peers: vec!["127.0.0.1".parse().unwrap()],
         };
-        let router = crate::auth_mail::router(config, CurrentAuthMail(self.current.clone()));
+        let settings_hook = settings_hook_router(
+            EndpointConfig {
+                secret: SETTINGS_SECRET.to_string(),
+                peers: config.settings_hook_peers.clone(),
+            },
+            CurrentAuthMail(self.current.clone()),
+        );
+        let router = crate::auth_mail::router(config, CurrentAuthMail(self.current.clone()))
+            .merge(settings_hook);
         self.listeners.push(tokio::spawn(async move {
             axum::serve(
                 listener,

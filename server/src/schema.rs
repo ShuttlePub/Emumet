@@ -1,5 +1,6 @@
 pub mod account;
 pub mod auth_assurance;
+pub mod auth_settings;
 pub mod me;
 pub mod media;
 pub mod oauth2;
