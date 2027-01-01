@@ -18,8 +18,6 @@ pub struct AssuranceResponse {
     /// Usable second steps: `totp`, `lookup_secret`.
     pub second_step_methods: Vec<&'static str>,
     pub has_passkey: bool,
-    /// Signed in with a passkey, or with a code and a second step.
-    pub strong_satisfied: bool,
     /// The second step of the current code has not been done yet.
     pub second_step_pending: bool,
     /// RFC 3339. Recently verified while the current time is before this; `null` when the session

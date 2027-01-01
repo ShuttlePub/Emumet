@@ -107,7 +107,6 @@ pub(crate) async fn get_assurance(
         second_step_configured: assurance.second_step_configured,
         second_step_methods: second_step_methods(&assurance),
         has_passkey: assurance.has_passkey,
-        strong_satisfied: assurance.strong_satisfied,
         second_step_pending: assurance.second_step_pending,
         verified_until,
         reauth_methods: assurance
