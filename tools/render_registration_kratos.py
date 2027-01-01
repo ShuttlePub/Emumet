@@ -19,6 +19,9 @@ COURIER_BODY = "file:///etc/config/kratos/courier.jsonnet"
 COURIER_URL_PLACEHOLDER = "http://127.0.0.1:8082/courier/messages"
 PLACEHOLDER = "__EMUMET_REGISTRATION_GUARD_BEARER__"
 COURIER_PLACEHOLDER = "__EMUMET_AUTH_MAIL_COURIER_BEARER__"
+SETTINGS_HOOK_BODY = "file:///etc/config/kratos/settings-hook-passkey.jsonnet"
+SETTINGS_HOOK_URL_PLACEHOLDER = "http://127.0.0.1:8082/auth-settings/hook"
+SETTINGS_HOOK_PLACEHOLDER = "__EMUMET_AUTH_SETTINGS_HOOK_BEARER__"
 REGISTRATION_METHODS = {"code", "passkey"}
 DISABLED_METHODS = {"password", "oidc", "webauthn", "link", "profile"}
 SECOND_FACTORS = {"totp", "lookup_secret"}
@@ -48,6 +51,24 @@ def guard_hook(hook, method):
     return config
 
 
+def settings_hook(flows):
+    """A passkey change is persisted only after Emumet judged it."""
+    after = flows["settings"]["after"]
+    if set(after) != {"passkey"} or set(after["passkey"]) != {"hooks"}:
+        raise ValueError("settings after hooks must be exactly the passkey hook")
+    hooks = after["passkey"]["hooks"]
+    if len(hooks) != 1:
+        raise ValueError("settings requires the passkey hook alone")
+    config = hooks[0]["config"]
+    if (hooks[0]["hook"] != "web_hook" or config["method"] != "POST"
+            or config["url"] != SETTINGS_HOOK_URL_PLACEHOLDER
+            or config["body"] != SETTINGS_HOOK_BODY
+            or config["response"] != {"parse": True, "ignore": False}
+            or config["auth"] != api_key(SETTINGS_HOOK_PLACEHOLDER)):
+        raise ValueError("settings hook contract changed")
+    return config
+
+
 def validate_methods(methods):
     for name, method in methods.items():
         if name not in REGISTRATION_METHODS | SECOND_FACTORS and method.get("enabled", False):
@@ -72,6 +93,7 @@ def validate_contract(config):
     if len(code) != 2 or code[1] != {"hook": "session"} or len(passkey) != 1:
         raise ValueError("registration requires the method-specific guard hook")
     hooks = [guard_hook(code[0], "code"), guard_hook(passkey[0], "passkey")]
+    settings_hook(flows)
     if any(flows[name].get("enabled") is not False for name in ("recovery", "verification")):
         raise ValueError("recovery and verification must be disabled")
     if any(duration_seconds(flows[name].get("lifespan")) <= CODE_TTL_SECONDS
@@ -111,17 +133,22 @@ def validate_secret(secret):
         raise ValueError("secrets must contain at least 32 visible ASCII bytes")
 
 
-def render(config, secret, hook_url, courier_secret, courier_url):
-    validate_secret(secret)
-    validate_secret(courier_secret)
-    if secret == courier_secret:
-        raise ValueError("the hook and courier secrets must differ")
+def render(config, secret, hook_url, courier_secret, courier_url,
+           settings_secret, settings_url=SETTINGS_HOOK_URL_PLACEHOLDER):
+    for value in (secret, courier_secret, settings_secret):
+        validate_secret(value)
+    if len({secret, courier_secret, settings_secret}) != 3:
+        raise ValueError("the guard, courier and settings hook secrets must differ")
     validate_url(hook_url)
     validate_url(courier_url, "/courier/messages")
+    validate_url(settings_url, "/auth-settings/hook")
     config = copy.deepcopy(config)
     for hook in validate_contract(config):
         hook["url"] = hook_url
         hook["auth"]["config"]["value"] = "Bearer " + secret
+    settings = settings_hook(config["selfservice"]["flows"])
+    settings["url"] = settings_url
+    settings["auth"]["config"]["value"] = "Bearer " + settings_secret
     request = config["courier"]["http"]["request_config"]
     request["url"] = courier_url
     request["auth"]["config"]["value"] = "Bearer " + courier_secret
@@ -138,14 +165,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--secret-file", type=Path, required=True)
     parser.add_argument("--courier-secret-file", type=Path, required=True)
+    parser.add_argument("--settings-hook-secret-file", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--hook-url", default="http://127.0.0.1:8081/registration/pre-persist")
     parser.add_argument("--courier-url", default=COURIER_URL_PLACEHOLDER)
+    parser.add_argument("--settings-hook-url", default=SETTINGS_HOOK_URL_PLACEHOLDER)
     args = parser.parse_args()
     try:
         config = render(json.loads(TEMPLATE.read_text()),
                         read_secret(args.secret_file), args.hook_url,
-                        read_secret(args.courier_secret_file), args.courier_url)
+                        read_secret(args.courier_secret_file), args.courier_url,
+                        read_secret(args.settings_hook_secret_file), args.settings_hook_url)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         # Refuse overwriting another file; output contains a bearer credential.
         fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

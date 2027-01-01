@@ -12,7 +12,8 @@
       "registration_guard::kratos_e2e::real_kratos_code_flow_limits",
       "registration_guard::kratos_e2e::real_kratos_courier_redelivery",
       "registration_guard::kratos_e2e::real_kratos_d15_q01_through_q11",
-      "registration_guard::kratos_e2e::real_kratos_q08_smtp_failure"
+      "registration_guard::kratos_e2e::real_kratos_q08_smtp_failure",
+      "registration_guard::kratos_e2e::real_kratos_settings_passkey"
     ]
   },
   "post-relay": {

@@ -8,13 +8,16 @@ import tempfile
 import unittest
 
 from render_registration_kratos import (
-    COURIER_PLACEHOLDER, PLACEHOLDER, TEMPLATE, render, validate_contract)
+    COURIER_PLACEHOLDER, PLACEHOLDER, SETTINGS_HOOK_PLACEHOLDER, TEMPLATE, render,
+    validate_contract)
 
 ROOT = TEMPLATE.parents[2]
 HOOK_URL = "http://127.0.0.1:8081/registration/pre-persist"
 COURIER_URL = "http://127.0.0.1:8082/courier/messages"
+SETTINGS_URL = "http://127.0.0.1:8082/auth-settings/hook"
 KEY = "test-only-" * 6
 COURIER_KEY = "courier-test-only-" * 3
+SETTINGS_KEY = "settings-test-only-" * 3
 
 
 def at(config, path):
@@ -131,6 +134,8 @@ class RegistrationKratosConfigTests(unittest.TestCase):
         expected = copy.deepcopy(self.config)
         expected["serve"] = fixture["serve"]
         selfservice = expected["selfservice"]
+        # Kratos cannot reach Emumet from the bridge network of this stack.
+        del selfservice["flows"]["settings"]["after"]
         selfservice["default_browser_return_url"] = "http://127.0.0.1:3000/"
         selfservice["flows"]["registration"]["ui_url"] = "http://127.0.0.1:3000/registration"
         selfservice["flows"]["login"]["ui_url"] = "http://127.0.0.1:3000/login"
@@ -145,11 +150,49 @@ class RegistrationKratosConfigTests(unittest.TestCase):
             "Bearer post-relay-e2e-courier-fixture-not-a-secret")
         self.assertEqual(fixture, expected)
 
+    def test_a_passkey_change_is_persisted_only_after_the_settings_hook(self):
+        after = ["selfservice", "flows", "settings", "after"]
+        hook = self.config["selfservice"]["flows"]["settings"]["after"]["passkey"]["hooks"][0]
+        self.rejected(after, delete=True)
+        self.rejected(after + ["passkey"], delete=True)
+        self.rejected(after + ["passkey", "hooks"], [])
+        self.rejected(after + ["passkey", "hooks"], [hook, {"hook": "session"}])
+        self.rejected(after + ["passkey", "hooks"], [hook, hook])
+        self.rejected(after + ["hooks"], [hook])
+        self.rejected(after + ["totp"], {"hooks": [hook]})
+        config = after + ["passkey", "hooks", 0, "config"]
+        self.rejected(after + ["passkey", "hooks", 0, "hook"], "session")
+        self.rejected(config + ["method"], "PUT")
+        self.rejected(config + ["url"], "http://127.0.0.1:8083/auth-settings/hook")
+        self.rejected(config + ["body"], "file:///etc/config/kratos/other.jsonnet")
+        self.rejected(config + ["response", "parse"], False)
+        self.rejected(config + ["response", "ignore"], True)
+        self.rejected(config + ["auth", "config", "value"], "Bearer fixed")
+        self.rejected(config + ["auth"], delete=True)
+
+    def test_the_post_relay_web_config_only_adds_the_settings_hook(self):
+        directory = ROOT / "e2e/post-relay"
+        fixture = json.loads((directory / "kratos.yml").read_text())
+        web = json.loads((directory / "kratos.web.yml").read_text())
+        added = web["selfservice"]["flows"]["settings"].pop("after")
+        self.assertEqual(web, fixture)
+        expected = copy.deepcopy(self.config["selfservice"]["flows"]["settings"]["after"])
+        request = expected["passkey"]["hooks"][0]["config"]
+        request["auth"]["config"]["value"] = (
+            "Bearer post-relay-e2e-settings-hook-fixture-not-a-secret")
+        request["body"] = "file:///etc/e2e/settings-hook-passkey.jsonnet"
+        self.assertEqual(request["url"], SETTINGS_URL)
+        self.assertEqual(added, expected)
+
     def test_secrets_are_rendered_only_in_copy_and_transport_is_restricted(self):
         for url, courier in [(HOOK_URL, COURIER_URL),
                              ("https://guard.internal/registration/pre-persist",
                               "https://mail.internal/courier/messages")]:
-            config = render(self.config, KEY, url, COURIER_KEY, courier)
+            config = render(self.config, KEY, url, COURIER_KEY, courier, SETTINGS_KEY)
+            settings = config["selfservice"]["flows"]["settings"]["after"]["passkey"]["hooks"][0]
+            self.assertEqual(settings["config"]["auth"]["config"]["value"],
+                             "Bearer " + SETTINGS_KEY)
+            self.assertEqual(settings["config"]["url"], SETTINGS_URL)
             for method in ["code", "passkey"]:
                 hook = config["selfservice"]["flows"]["registration"]["after"][method]["hooks"][0]["config"]
                 self.assertEqual(hook["auth"]["config"]["value"], "Bearer " + KEY)
@@ -163,9 +206,19 @@ class RegistrationKratosConfigTests(unittest.TestCase):
             self.config["courier"]["http"]["request_config"]["auth"]["config"]["value"],
             COURIER_PLACEHOLDER)
 
-        def refused(secret=KEY, url=HOOK_URL, courier_secret=COURIER_KEY, courier=COURIER_URL):
+        self.assertEqual(
+            self.config["selfservice"]["flows"]["settings"]["after"]["passkey"]["hooks"][0]
+            ["config"]["auth"]["config"]["value"], SETTINGS_HOOK_PLACEHOLDER)
+        remote = "https://emumet.internal/auth-settings/hook"
+        config = render(self.config, KEY, HOOK_URL, COURIER_KEY, COURIER_URL, SETTINGS_KEY, remote)
+        self.assertEqual(config["selfservice"]["flows"]["settings"]["after"]["passkey"]["hooks"]
+                         [0]["config"]["url"], remote)
+
+        def refused(secret=KEY, url=HOOK_URL, courier_secret=COURIER_KEY, courier=COURIER_URL,
+                    settings_secret=SETTINGS_KEY, settings=SETTINGS_URL):
             with self.assertRaises(ValueError):
-                render(self.config, secret, url, courier_secret, courier)
+                render(self.config, secret, url, courier_secret, courier,
+                       settings_secret, settings)
 
         for scheme_url in ["http://guard.internal{}", "http://localhost{}",
                            "https://user:password@guard.internal{}",
@@ -174,30 +227,38 @@ class RegistrationKratosConfigTests(unittest.TestCase):
             with self.subTest(url=scheme_url):
                 refused(url=scheme_url.format("/registration/pre-persist"))
                 refused(courier=scheme_url.format("/courier/messages"))
+                refused(settings=scheme_url.format("/auth-settings/hook"))
         refused(url=COURIER_URL)
         refused(courier=HOOK_URL)
+        refused(settings=COURIER_URL)
         for bad in ["short", "with a space" * 10, "a" * 40 + "\n", "é" * 40]:
             with self.subTest(secret="invalid"):
                 refused(secret=bad)
                 refused(courier_secret=bad)
+                refused(settings_secret=bad)
         refused(courier_secret=KEY)
+        refused(settings_secret=KEY)
+        refused(settings_secret=COURIER_KEY)
 
     def test_runtime_output_is_private_never_overwritten_and_secrets_are_not_logged(self):
         with tempfile.TemporaryDirectory() as temp:
             key = "unlogged-test-only-secret-" * 3
             courier_key = "unlogged-test-only-courier-" * 3
+            settings_key = "unlogged-test-only-settings-" * 3
             secret, courier = Path(temp) / "secret", Path(temp) / "courier"
+            settings = Path(temp) / "settings"
             output = Path(temp) / "runtime.json"
-            for path, value in [(secret, key), (courier, courier_key)]:
+            for path, value in [(secret, key), (courier, courier_key), (settings, settings_key)]:
                 path.write_text(value)
                 path.chmod(0o600)
             command = [sys.executable, str(ROOT / "tools/render_registration_kratos.py"),
                        "--secret-file", str(secret), "--courier-secret-file", str(courier),
-                       "--output", str(output)]
+                       "--settings-hook-secret-file", str(settings), "--output", str(output)]
 
             def assert_silent(result):
                 self.assertNotIn(key, result.stdout + result.stderr)
                 self.assertNotIn(courier_key, result.stdout + result.stderr)
+                self.assertNotIn(settings_key, result.stdout + result.stderr)
 
             courier.chmod(0o640)
             result = subprocess.run(command, capture_output=True, text=True, check=False)

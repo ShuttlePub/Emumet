@@ -8,12 +8,16 @@ mod registration_notices;
 mod registration_sources;
 #[cfg(test)]
 mod registration_tests;
+pub(crate) mod settings_hook;
+#[cfg(test)]
+mod settings_hook_tests;
 #[cfg(test)]
 mod tests;
 pub(crate) mod worker;
 
 use application::service::auth_mail::registration::{NoticeOutcome, RegistrationMailUseCase};
 use application::service::auth_mail::{AuthMailUseCase, CourierMessage, PermitOutcome};
+use application::service::auth_settings::{JudgePasskeyChangeUseCase, PasskeyChangeVerdict};
 use axum::{
     extract::Request,
     http::{header::AUTHORIZATION, StatusCode},
@@ -25,6 +29,7 @@ use kernel::interfaces::repository::{
     constant_time_eq, AuthMailTransport, DependOnAuthMailTransport,
 };
 use kernel::prelude::entity::{AuthMailPurpose, NormalizedEmail, AUTH_MAIL_REQUEST_DEADLINE};
+use settings_hook::{settings_hook_router, SettingsHookService};
 use std::{
     future::Future,
     net::{IpAddr, SocketAddr},
@@ -110,6 +115,14 @@ impl AuthMailService for AuthMailApi {
     }
 }
 
+impl SettingsHookService for AuthMailApi {
+    async fn judge(&self, identity_id: String, session_cookie: String) -> PasskeyChangeVerdict {
+        self.0
+            .judge_passkey_change(&identity_id, &session_cookie)
+            .await
+    }
+}
+
 pub(crate) struct EndpointConfig {
     pub secret: String,
     pub peers: Vec<IpAddr>,
@@ -176,7 +189,20 @@ fn listener_app(config: AuthMailConfig, api: AuthMailApi) -> Router {
         },
         api.clone(),
     );
-    router(config, api).merge(registration)
+    let settings_hook = config.settings_hook_secret.clone().map(|secret| {
+        settings_hook_router(
+            EndpointConfig {
+                secret,
+                peers: config.settings_hook_peers.clone(),
+            },
+            api.clone(),
+        )
+    });
+    let app = router(config, api).merge(registration);
+    match settings_hook {
+        Some(settings_hook) => app.merge(settings_hook),
+        None => app,
+    }
 }
 
 /// 受信した時点の単調時計。5 秒の期限はここから数える。
