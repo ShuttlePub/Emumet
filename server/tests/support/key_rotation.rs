@@ -439,6 +439,56 @@ async fn wait_for_peer_follow(actor_url: &str) -> Result<(), Reason> {
     }
 }
 
+/// Mastodon only: the id of the follow that a user of the peer holds on the actor (`None` while
+/// there is no accepted follow).
+async fn peer_follow_id(actor_url: &str) -> Result<Option<i64>, Reason> {
+    let actor = sql_literal(actor_url);
+    let id = peer_psql(
+        &MASTODON_DB,
+        &format!(
+            "select f.id from follows f join accounts a on a.id = f.account_id \
+             join accounts t on t.id = f.target_account_id \
+             where t.uri = '{actor}' and a.domain is null"
+        ),
+    )
+    .await?;
+    if id.is_empty() {
+        return Ok(None);
+    }
+    id.parse().map(Some).map_err(|_| Reason::Unexpected)
+}
+
+/// Mastodon only: waits (up to 120 s) until the peer has followed the actor again. After an
+/// immediate or a bulk rotation Mastodon drops the follow and sends a new Follow (`RefollowWorker`),
+/// and a Note that arrives before the Accept of that Follow is presumably discarded, as nobody
+/// follows its sender then. The old follow is still there before the drop, so only a follow with
+/// another id than `before` counts.
+async fn wait_for_peer_refollow(
+    progress: &Progress,
+    actor_url: &str,
+    before: i64,
+) -> Result<(), Reason> {
+    let started = Instant::now();
+    loop {
+        if peer_follow_id(actor_url)
+            .await?
+            .is_some_and(|id| id != before)
+        {
+            return Ok(());
+        }
+        if started.elapsed() > Duration::from_secs(120) {
+            progress
+                .evidence
+                .lock()
+                .unwrap()
+                .diagnosis
+                .push("refollow: no new follow of the Profile within 120 s".to_string());
+            return Err(Reason::NotObserved);
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
 /// Mastodon only: how long ago the peer stored the actor (`None` for Iceshrimp or when unreadable).
 async fn peer_actor_age_seconds(peer: &Peer, actor_url: &str) -> Option<i64> {
     if !matches!(peer, Peer::Mastodon(_)) {
@@ -1058,11 +1108,18 @@ pub async fn run(kind: PeerKind, progress: Arc<Progress>) -> Result<(), Failure>
 
     // ── 5: an immediate rotation (K2).
     progress.enter(5);
-    if kind == PeerKind::Mastodon {
+    let follow_before = if kind == PeerKind::Mastodon {
         mark_peer_actor_stale(&progress, &p.actor_url)
             .await
             .map_err(at(5))?;
-    }
+        let id = peer_follow_id(&p.actor_url)
+            .await
+            .and_then(|id| id.ok_or(Reason::NotObserved))
+            .map_err(at(5))?;
+        Some(id)
+    } else {
+        None
+    };
     let immediate = rotate_profile(&profile, "immediate").await.map_err(at(5))?;
     progress.evidence.lock().unwrap().operations.immediate = Some(immediate);
     let result = wait_completed(immediate, Duration::from_secs(5 * 60))
@@ -1089,6 +1146,11 @@ pub async fn run(kind: PeerKind, progress: Arc<Progress>) -> Result<(), Failure>
         .await
         .map_err(at(5))?;
     record_peer(&progress, 5, "new", &row, &k2_pem);
+    if let Some(before) = follow_before {
+        wait_for_peer_refollow(&progress, &p.actor_url, before)
+            .await
+            .map_err(at(5))?;
+    }
     let (_note, sent) = send_create(
         &profile,
         &p.actor_url,
@@ -1136,7 +1198,7 @@ pub async fn run(kind: PeerKind, progress: Arc<Progress>) -> Result<(), Failure>
         7,
         Reason::Unexpected,
     )?;
-    if kind == PeerKind::Mastodon {
+    let follow_before = if kind == PeerKind::Mastodon {
         // The follow of the second Profile was accepted a moment ago. Mastodon may fetch the actor
         // again while it handles that Accept; the mark below has to come after that, or the fetch
         // refreshes the stored actor and the Update of the bulk rotation (signed with a key the peer
@@ -1149,7 +1211,14 @@ pub async fn run(kind: PeerKind, progress: Arc<Progress>) -> Result<(), Failure>
         mark_peer_actor_stale(&progress, &p2.actor_url)
             .await
             .map_err(at(7))?;
-    }
+        let id = peer_follow_id(&p.actor_url)
+            .await
+            .and_then(|id| id.ok_or(Reason::NotObserved))
+            .map_err(at(7))?;
+        Some(id)
+    } else {
+        None
+    };
     let (bulk, preview) = bulk_rotate("immediate").await.map_err(at(7))?;
     progress.evidence.lock().unwrap().operations.bulk = Some(bulk);
     expect(
@@ -1252,6 +1321,11 @@ pub async fn run(kind: PeerKind, progress: Arc<Progress>) -> Result<(), Failure>
         Reason::KeyMismatch,
     )?;
 
+    if let Some(before) = follow_before {
+        wait_for_peer_refollow(&progress, &p.actor_url, before)
+            .await
+            .map_err(at(7))?;
+    }
     let (_note, sent) = send_create(&profile, &p.actor_url, &user1, "after the bulk rotation")
         .await
         .map_err(at(7))?;
