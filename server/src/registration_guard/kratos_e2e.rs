@@ -1612,7 +1612,7 @@ async fn real_kratos_assurance() {
     let (login, holder) = assurance(&app, &client).await;
     assert_eq!(login["next"], "authorize");
     assert_eq!(login["recovery_codes_left"], codes.len() - 1);
-    assert_eq!(holder["strong_satisfied"], true);
+    assert!(holder.get("strong_satisfied").is_none(), "{holder}");
     assert_eq!(holder["second_step_pending"], false);
     assert_eq!(holder["admin_entry"], "enter");
     assert!(!holder["verified_until"].is_null(), "{holder}");
@@ -1626,7 +1626,7 @@ async fn real_kratos_assurance() {
     let (login, holder) = assurance(&app, &client).await;
     assert_eq!(login["next"], "second_step");
     assert_eq!(holder["second_step_pending"], true);
-    assert_eq!(holder["strong_satisfied"], false);
+    assert!(holder.get("strong_satisfied").is_none(), "{holder}");
     assert_eq!(login_judgement(&app, &client).await, "second_step_required");
 
     // A passkey needs no second step.
@@ -1650,7 +1650,7 @@ async fn real_kratos_assurance() {
     let (login, holder) = assurance(&app, &passkey.client).await;
     assert_eq!(login["next"], "authorize");
     assert_eq!(holder["has_passkey"], true);
-    assert_eq!(holder["strong_satisfied"], true);
+    assert!(holder.get("strong_satisfied").is_none(), "{holder}");
     assert_eq!(login_judgement(&app, &passkey.client).await, "accept");
 
     // The lookup behind the notice for a registered address.

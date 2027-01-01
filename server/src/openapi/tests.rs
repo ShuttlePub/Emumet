@@ -36,6 +36,32 @@ fn openapi_spec_matches_committed_file() {
 }
 
 #[test]
+fn assurance_response_contract_omits_internal_strong_satisfied() {
+    let spec: serde_json::Value = serde_json::from_str(&generate_openapi_json())
+        .expect("generated OpenAPI spec is valid JSON");
+    let properties = spec["components"]["schemas"]["AssuranceResponse"]["properties"]
+        .as_object()
+        .expect("AssuranceResponse properties are registered");
+    assert!(!properties.contains_key("strong_satisfied"));
+    for property in [
+        "kratos_session_id",
+        "second_step_configured",
+        "second_step_methods",
+        "has_passkey",
+        "second_step_pending",
+        "verified_until",
+        "reauth_methods",
+        "recovery_codes_left",
+        "admin_entry",
+    ] {
+        assert!(
+            properties.contains_key(property),
+            "AssuranceResponse must retain {property}"
+        );
+    }
+}
+
+#[test]
 fn me_endpoint_contract_is_registered() {
     let spec: serde_json::Value = serde_json::from_str(&generate_openapi_json())
         .expect("generated OpenAPI spec is valid JSON");

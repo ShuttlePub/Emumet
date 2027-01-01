@@ -4321,7 +4321,6 @@
           "second_step_configured",
           "second_step_methods",
           "has_passkey",
-          "strong_satisfied",
           "second_step_pending",
           "reauth_methods"
         ],
@@ -4368,10 +4367,6 @@
           "second_step_pending": {
             "type": "boolean",
             "description": "The second step of the current code has not been done yet."
-          },
-          "strong_satisfied": {
-            "type": "boolean",
-            "description": "Signed in with a passkey, or with a code and a second step."
           },
           "verified_until": {
             "type": [

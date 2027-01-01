@@ -271,7 +271,7 @@ async fn the_assurance_of_a_token_holder_needs_its_own_session() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["kratos_session_id"], "session-1");
     assert_eq!(body["has_passkey"], true);
-    assert_eq!(body["strong_satisfied"], true);
+    assert!(body.get("strong_satisfied").is_none(), "{body}");
     assert_eq!(body["second_step_configured"], false);
     assert_eq!(body["second_step_pending"], false);
     assert_eq!(body["reauth_methods"], json!(["passkey", "code"]));
@@ -308,6 +308,159 @@ async fn the_assurance_of_a_token_holder_needs_its_own_session() {
     let (status, body) = stack.get(route, true, &[SESSION]).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body["code"], "assurance_unavailable");
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn the_assurance_response_never_exposes_strong_satisfied() {
+    let general = stack(false).await;
+    for (methods, credentials, expected, has_verified_until) in [
+        (
+            &["passkey"][..],
+            json!({ "passkey": {} }),
+            json!({
+                "kratos_session_id": "session-1",
+                "second_step_configured": false,
+                "second_step_methods": [],
+                "has_passkey": true,
+                "second_step_pending": false,
+                "reauth_methods": ["passkey", "code"],
+                "recovery_codes_left": null,
+                "admin_entry": null
+            }),
+            true,
+        ),
+        (
+            &["code"][..],
+            json!({ "code": {} }),
+            json!({
+                "kratos_session_id": "session-1",
+                "second_step_configured": false,
+                "second_step_methods": [],
+                "has_passkey": false,
+                "second_step_pending": false,
+                "reauth_methods": ["code"],
+                "recovery_codes_left": null,
+                "admin_entry": null
+            }),
+            true,
+        ),
+        (
+            &["code"][..],
+            json!({ "totp": {} }),
+            json!({
+                "kratos_session_id": "session-1",
+                "second_step_configured": true,
+                "second_step_methods": ["totp"],
+                "has_passkey": false,
+                "second_step_pending": true,
+                "reauth_methods": ["code_second_step"],
+                "recovery_codes_left": null,
+                "admin_entry": null
+            }),
+            false,
+        ),
+        (
+            &["code", "totp"][..],
+            json!({ "lookup_secret": { "config": { "recovery_codes": [{}, {}] } } }),
+            json!({
+                "kratos_session_id": "session-1",
+                "second_step_configured": true,
+                "second_step_methods": ["lookup_secret"],
+                "has_passkey": false,
+                "second_step_pending": false,
+                "reauth_methods": ["code_second_step"],
+                "recovery_codes_left": 2,
+                "admin_entry": null
+            }),
+            true,
+        ),
+    ] {
+        general
+            .signed_in(methods, Duration::ZERO, credentials)
+            .await;
+        let (status, body) = general
+            .get("/api/v1/auth/assurance", true, &[SESSION])
+            .await;
+        assert_eq!(status, StatusCode::OK, "{methods:?}: {body}");
+        assert!(
+            body.get("strong_satisfied").is_none(),
+            "{methods:?}: {body}"
+        );
+        assert_assurance_response_fields(body, expected, has_verified_until);
+    }
+
+    let admin = stack(true).await;
+    for (methods, credentials, expected, has_verified_until) in [
+        (
+            &["passkey"][..],
+            json!({ "passkey": {} }),
+            json!({
+                "kratos_session_id": "session-1",
+                "second_step_configured": false,
+                "second_step_methods": [],
+                "has_passkey": true,
+                "second_step_pending": false,
+                "reauth_methods": ["passkey"],
+                "recovery_codes_left": null,
+                "admin_entry": "enter"
+            }),
+            true,
+        ),
+        (
+            &["code"][..],
+            json!({}),
+            json!({
+                "kratos_session_id": "session-1",
+                "second_step_configured": false,
+                "second_step_methods": [],
+                "has_passkey": false,
+                "second_step_pending": false,
+                "reauth_methods": [],
+                "recovery_codes_left": null,
+                "admin_entry": "setup"
+            }),
+            false,
+        ),
+        (
+            &["code"][..],
+            json!({ "totp": {} }),
+            json!({
+                "kratos_session_id": "session-1",
+                "second_step_configured": true,
+                "second_step_methods": ["totp"],
+                "has_passkey": false,
+                "second_step_pending": true,
+                "reauth_methods": ["code_second_step"],
+                "recovery_codes_left": null,
+                "admin_entry": "reauth"
+            }),
+            false,
+        ),
+    ] {
+        admin.signed_in(methods, Duration::ZERO, credentials).await;
+        let (status, body) = admin.get("/api/v1/auth/assurance", true, &[SESSION]).await;
+        assert_eq!(status, StatusCode::OK, "{methods:?}: {body}");
+        assert!(
+            body.get("strong_satisfied").is_none(),
+            "{methods:?}: {body}"
+        );
+        assert_assurance_response_fields(body, expected, has_verified_until);
+    }
+}
+
+fn assert_assurance_response_fields(
+    mut body: Value,
+    expected_without_verified_until: Value,
+    has_verified_until: bool,
+) {
+    let verified_until = body
+        .as_object_mut()
+        .expect("assurance response is a JSON object")
+        .remove("verified_until")
+        .expect("assurance response contains verified_until");
+    assert_eq!(verified_until.is_string(), has_verified_until);
+    assert_eq!(body, expected_without_verified_until);
 }
 
 #[test_with::env(DATABASE_URL)]
