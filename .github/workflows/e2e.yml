@@ -101,6 +101,7 @@ jobs:
         if: always()
         run: docker compose -p emumet-registration-enforcement-e15d -f e2e/registration-enforcement/compose.yml down
 
+  # The suite in shards (e2e/post-relay/shard-weights.json), each with its own stack.
   post-relay:
     name: Post-relay E2E (real Kratos/Hydra, source build, release image)
     needs: changes
@@ -108,17 +109,59 @@ jobs:
       ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success'
       || needs.changes.outputs.decided != 'true' || needs.changes.outputs.post_relay != 'false') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Post-relay E2E (stack, local release image build, suite)
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@efa25f7f19611383d5b0ccf2d1c8914531636bf9
+        with:
+          toolchain: stable
+      # The shards share one cache key; only shard 1 of a push or nightly run saves it.
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-on-failure: true
+          save-if: ${{ github.event_name != 'pull_request' && matrix.shard == 1 }}
+      - name: Post-relay E2E (stack, release image only in the shard of case29, suite shard)
+        env:
+          T1_SHARD: "${{ matrix.shard }}/${{ strategy.job-total }}"
         run: bash e2e/post-relay/run.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
-          name: post-relay-e2e
+          name: post-relay-e2e-${{ matrix.shard }}
           path: |
             e2e/post-relay/result.log
             e2e/post-relay/stack.log
+            e2e/post-relay/shard.json
+
+  # `--shards` is the count this check expects on its own; the test of the CI tools keeps it equal to
+  # the matrix above.
+  post-relay-result:
+    name: Post-relay E2E result (every test once over the shards)
+    needs: [changes, post-relay]
+    if: >-
+      ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success'
+      || needs.changes.outputs.decided != 'true' || needs.changes.outputs.post_relay != 'false') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: post-relay-e2e-*
+          path: shards
+      - name: Every expected test passed exactly once over the shards
+        run: >-
+          python3 e2e/suite_runner.py post-relay --aggregate shards --shards 3
+          --weights e2e/post-relay/shard-weights.json --jobs-result "${{ needs.post-relay.result }}"

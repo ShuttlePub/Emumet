@@ -1,0 +1,10 @@
+--- argv
+ap-key-rotation --check-list
+--- status
+0
+--- stdout
+e2e suite=ap-key-rotation list=ok expected=2
+--- stderr
+--- calls
+cargo test -p server --test e2e_ap_key_rotation --no-run --message-format=json-render-diagnostics (cwd=<root>)
+libtest --list --ignored (cwd=<root>/server)

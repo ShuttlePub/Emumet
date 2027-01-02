@@ -1,0 +1,18 @@
+--- argv
+registration-enforcement -- --nocapture
+--- status
+0
+--- stdout
+e2e run suite=registration-enforcement test=registration_guard::kratos_e2e::a
+running registration_guard::kratos_e2e::a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out
+e2e run suite=registration-enforcement test=registration_guard::kratos_e2e::b
+running registration_guard::kratos_e2e::b
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out
+e2e suite=registration-enforcement scope=full expected=2 passed=2 failed=0 not_run=0 unexpected=0
+--- stderr
+--- calls
+cargo test -p server --bin server --no-run --message-format=json-render-diagnostics (cwd=<root>)
+libtest --list --ignored (cwd=<root>/server)
+libtest --exact registration_guard::kratos_e2e::a --ignored --test-threads=1 --nocapture (cwd=<root>/server)
+libtest --exact registration_guard::kratos_e2e::b --ignored --test-threads=1 --nocapture (cwd=<root>/server)

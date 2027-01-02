@@ -1,0 +1,103 @@
+{
+  "version": 1,
+  "suite": "post-relay",
+  "source": {
+    "runs": [
+      {
+        "run": 53296540986,
+        "sha": "c58a06c6cfbd3e38b7b3c8c654104aaac504d65b",
+        "job": 165052550822,
+        "cache": "none",
+        "runner": "ubuntu-26.04 20261220.41.1 (runner 2.338.2)"
+      },
+      {
+        "run": 53301470572,
+        "sha": "dd2e74670366c19f1ae6d39751326adfc2b84965",
+        "job": 165068049986,
+        "cache": "full",
+        "runner": "ubuntu-26.04 20261220.41.1 (runner 2.338.2)"
+      },
+      {
+        "run": 53309495253,
+        "sha": "ca161e105034b2a0d2f640d7ed6d1d1e030f846c",
+        "job": 165093211773,
+        "cache": "none",
+        "runner": "ubuntu-26.04 20261220.41.1 (runner 2.338.2)"
+      },
+      {
+        "run": 53320774301,
+        "sha": "e246196ba92199161c38c0101866e571c9fe0f08",
+        "job": 165128860120,
+        "cache": "full",
+        "runner": "ubuntu-26.04 20261220.41.1 (runner 2.338.2)"
+      },
+      {
+        "run": 53325220390,
+        "sha": "3de54c5122b30cd624cb5bf93c30284b76ff77f6",
+        "job": 165145150097,
+        "cache": "none",
+        "runner": "ubuntu-26.04 20261214.36.1 (runner 2.338.2)"
+      }
+    ],
+    "fetched": "2027-01-02T18:41Z",
+    "method": "GET of the post-relay job (attempt 1, success) of push runs of main from c58a06c (unit 3b) on; a case lasts from its `e2e run` line to the next one, the last one to the suite summary line; the image lasts from the start of the step to `stack-check static ok`",
+    "statistic": "median over the runs, rounded up to whole seconds; default_secs is the median of the cases"
+  },
+  "default_secs": 32,
+  "release_image": {
+    "secs": 386,
+    "tests": [
+      "release_image::case29_release_image_operator_commands_run_beside_a_live_worker"
+    ]
+  },
+  "secs": {
+    "alarms::alarms_lock_wait_connection_pressure_and_projector_failure": 32,
+    "alarms::alarms_missing_stale_low_capacity_quota_saturation_and_reservation_mismatch": 32,
+    "alarms::alarms_purge_delay_deadline_near_backlog_and_repeated_401": 32,
+    "alarms::alarms_sustained_quota_rejection_and_quarantine_full_fire_and_clear": 32,
+    "alarms::alarms_sustained_refusals_per_reason_fire_from_the_telemetry_log_and_clear": 46,
+    "capacity::capacity_monitor_clock_diagnostic": 20,
+    "capacity::capacity_supply_every_30s_fails_closed_after_90s_and_applies_thresholds_with_hysteresis": 92,
+    "case01_real_auth_profile_link_signed_inbox_to_relay": 32,
+    "delivery::case10_401_and_503_retry_400_403_409_permanent_redirect_rejected": 32,
+    "delivery::case11_receiver_accepts_then_disconnects_same_receipt_and_envelope_are_resent": 32,
+    "delivery::case12_stop_after_persistence_restart_and_lease_recovery": 32,
+    "intake::case02_raw_bytes_unknown_fields_non_ascii_and_whitespace_survive": 32,
+    "intake::case03_to_string_actor_object_no_id_ld_json_and_array_object_are_forwarded": 32,
+    "intake::case04_duplicate_keys_type_arrays_and_oversized_original_headers": 32,
+    "intake::case05_follow_block_excluded_known_and_unknown_undo_accept_reject": 32,
+    "intake::case06_early_undo_defense_and_independent_profiles": 32,
+    "intake::case07_failure_after_receipt_persistence_rolls_back_and_retry_is_not_lost": 32,
+    "intake::case08_one_activity_is_delivered_independently_to_multiple_profiles": 32,
+    "intake::case09_unlinked_profile_leaves_only_a_body_free_hourly_bucket": 32,
+    "leak::case30_no_body_secret_or_actor_identifier_in_logs_audit_cli_or_counters": 32,
+    "lifecycle::case16_relink_never_leaks_old_jobs_or_quarantine_to_the_new_home": 32,
+    "lifecycle::case17_transfer_keeps_the_link_and_only_the_new_owner_can_operate_it": 32,
+    "lifecycle::case18_suspend_ban_hold_without_extending_and_deactivation_revokes_even_if_the_profile_row_stays": 62,
+    "lifecycle::case19_deactivate_and_reactivate_in_one_batch_and_old_event_replay_keep_a_new_link": 32,
+    "link_consent::case40_fault_injection_at_the_commit_and_accept_stops_with_the_real_hydra": 152,
+    "link_consent::case41_reconsent_replaces_the_grant_only_and_siblings_keep_refreshing": 32,
+    "link_consent::case42_an_organization_reconsent_by_another_admin_keeps_the_previous_granters_other_link": 32,
+    "link_consent::case43_with_the_private_setting_off_only_an_activity_addressed_to_public_is_relayed": 32,
+    "link_consent::case44_the_management_api_revokes_at_the_real_hydra_only_after_the_last_unlink_of_the_pair": 32,
+    "link_consent::case45_a_pair_linked_again_after_its_revocation_refreshes": 32,
+    "link_consent::case46_a_consent_for_the_pair_waits_for_the_revocation_in_flight_and_its_grant_survives": 32,
+    "link_consent::case47_a_consent_completed_between_the_unlink_commit_and_the_revocation_check_keeps_the_pair": 32,
+    "link_consent::case48_the_private_setting_off_cancels_and_stops_real_deliveries_with_and_without_the_collection": 62,
+    "link_consent::case49_a_consent_continued_by_another_account_keeps_the_original_request": 32,
+    "login_assurance::ea8_a_recovery_code_identity_needs_its_second_step_to_log_in": 4,
+    "operator::case24_profile_bulk_redeliver_and_discard_via_cli_with_competing_workers": 92,
+    "operator::case28_redelivery_near_the_retention_limit_has_a_fresh_signature_keeps_expiry_and_bytes": 32,
+    "ory_outage::case20_ory_stopped_or_unresponsive_relay_keeps_working_and_protected_apis_fail_closed": 32,
+    "races::case13_p0_p1_p2_p4_x_three_revokers_x_auto_and_operator": 122,
+    "races::case14_stalled_http_does_not_delay_unlink_deactivation_or_projector": 32,
+    "races::case15_worker_past_its_absolute_send_deadline_does_not_send": 32,
+    "receiver_p1::case26_27_receiver_p1_procedure_rejects_every_defect_and_needs_no_link_table": 32,
+    "release_image::case29_release_image_operator_commands_run_beside_a_live_worker": 62,
+    "retention::case21_two_processes_share_quota_rate_limit_and_reservations": 122,
+    "retention::case22_success_and_cancel_leave_no_job_attempt_or_terminal_rows": 32,
+    "retention::case23_72_hour_and_30_day_boundaries_with_injected_time": 32,
+    "retention::case25_full_quarantine_rejects_new_admission_but_keeps_accepted_bodies": 92,
+    "supplier::capacity_supplier_keeps_a_fixed_period_deducting_work_time_and_records_overruns": 31
+  }
+}
