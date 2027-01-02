@@ -1,0 +1,35 @@
+{
+  "run": {
+    "id": 53087266167,
+    "name": "Key lifecycle",
+    "event": "pull_request",
+    "head_branch": "perf/dev-crypto-opt-level",
+    "status": "completed",
+    "conclusion": "failure",
+    "run_attempt": 1,
+    "html_url": "https://github.com/ShuttlePub/Emumet/actions/runs/53087266167"
+  },
+  "jobs": [
+    {
+      "name": "Key lifecycle tests with PostgreSQL",
+      "conclusion": "success",
+      "started_at": "2027-01-01T04:24:10Z",
+      "completed_at": "2027-01-01T04:41:02Z",
+      "html_url": "https://github.com/ShuttlePub/Emumet/actions/runs/53087266167/job/164390433561"
+    },
+    {
+      "name": "Instance key conformance of the post-relay delivery (K2-13 5b)",
+      "conclusion": "success",
+      "started_at": "2027-01-01T04:26:34Z",
+      "completed_at": "2027-01-01T04:36:09Z",
+      "html_url": "https://github.com/ShuttlePub/Emumet/actions/runs/53087266167/job/164390433902"
+    },
+    {
+      "name": "Key rotation against Mastodon and Iceshrimp",
+      "conclusion": "failure",
+      "started_at": "2027-01-01T04:28:15Z",
+      "completed_at": "2027-01-01T04:41:32Z",
+      "html_url": "https://github.com/ShuttlePub/Emumet/actions/runs/53087266167/job/164390433947"
+    }
+  ]
+}
