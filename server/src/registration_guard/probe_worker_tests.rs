@@ -336,6 +336,30 @@ impl Fixture {
         .unwrap();
     }
 
+    /// 時計を進める代わりに、保存されている予約の時刻と証拠の時刻を同じだけ過去へ戻す。
+    async fn advance(&self, by: time::Duration) {
+        let mut db = self
+            .module
+            .database_connection()
+            .connection()
+            .await
+            .unwrap();
+        let con: &mut PgConnection = &mut db;
+        for sql in [
+            "UPDATE registration_enforcement_probe_schedule \
+             SET next_probe_at = next_probe_at - make_interval(secs => $1)",
+            "UPDATE registration_enforcement_probe_state \
+             SET checked_at = checked_at - make_interval(secs => $1), \
+                 valid_until = valid_until - make_interval(secs => $1)",
+        ] {
+            sqlx::query(sql)
+                .bind(by.as_seconds_f64())
+                .execute(&mut *con)
+                .await
+                .unwrap();
+        }
+    }
+
     /// (probe_id, settled, received) を古い順に。
     async fn canaries(&self) -> Vec<(String, bool, bool)> {
         let mut db = self
@@ -658,6 +682,49 @@ async fn probe_cycle_longer_than_the_limit_is_abandoned_and_invalidates() {
         .await
         .expect("the probe loop stops")
         .unwrap();
+}
+
+/// 保証: 少し早い tick でも証拠が更新されて開いたゲートは latch せず、probe が止まって証拠の
+/// 期限が切れたら latch する。
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn an_early_tick_keeps_the_gate_open_and_only_a_stopped_probe_latches_it() {
+    let _guard = GATE_ROUTE_TEST_LOCK.lock().await;
+    let fx = Fixture::new().await;
+    // REGISTRATION_ENFORCEMENT_PROBE_PERIOD_SECS の既定値。
+    let period = time::Duration::seconds(30);
+    let cycle = || fx.module.run_registration_enforcement_probe(period);
+    assert!(cycle().await.unwrap());
+    fx.module
+        .record_registration_observation(observation(HEALTHY, HEALTHY))
+        .await
+        .unwrap();
+    let revision = fx
+        .module
+        .refresh_registration_enforcement()
+        .await
+        .unwrap()
+        .state
+        .revision;
+    fx.module
+        .open_registration_gate(&fx.app.admin_a.auth_account_id, revision)
+        .await
+        .unwrap();
+
+    // 次の tick が予約の時刻より少し早く来る。
+    fx.advance(period - time::Duration::seconds(2)).await;
+    assert!(cycle().await.unwrap(), "the early tick was skipped");
+    // 最初の証拠の期限 (周期の 2 倍) を過ぎても、更新した証拠は期限内。
+    fx.advance(period + time::Duration::seconds(2)).await;
+    let open = fx.module.refresh_registration_enforcement().await.unwrap();
+    assert!(!open.state.enforcement_lost_latch);
+    assert!(matches!(open.decision, RegistrationDecision::Accept { .. }));
+
+    // probe が止まり、証拠の期限が切れる。
+    fx.advance(period * 2).await;
+    let stopped = fx.module.refresh_registration_enforcement().await.unwrap();
+    assert!(stopped.state.enforcement_lost_latch);
+    assert_eq!(stopped.decision, RegistrationDecision::Stopped);
 }
 
 #[test_with::env(DATABASE_URL)]

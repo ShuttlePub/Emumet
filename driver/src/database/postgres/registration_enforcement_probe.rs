@@ -52,7 +52,9 @@ impl RegistrationEnforcementProbeRepository for PostgresRegistrationEnforcementP
              WHERE registration_enforcement_probe_schedule.next_probe_at <= $2",
         )
         .bind(at + interval)
-        .bind(at)
+        // `at` is read after the transaction starts, so the next tick can come a little before
+        // `next_probe_at`. Skipping it would let the evidence (two periods) expire.
+        .bind(at + interval / 10)
         .execute(con)
         .await
         .convert_error()?;
@@ -213,5 +215,60 @@ impl DependOnRegistrationEnforcementProbeRepository for PostgresDatabase {
         &self,
     ) -> &Self::RegistrationEnforcementProbeRepository {
         &PostgresRegistrationEnforcementProbeRepository
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! 実 DB (DATABASE_URL) テスト。時刻は `begin_cycle` の引数で注入する。
+
+    use super::PostgresRegistrationEnforcementProbeRepository;
+    use crate::database::PostgresDatabase;
+    use kernel::interfaces::database::TransactionManager;
+    use kernel::interfaces::repository::RegistrationEnforcementProbeRepository;
+    use sqlx::PgConnection;
+    use time::{Duration, OffsetDateTime};
+
+    /// 保証: 次回の時刻より少し早く来た tick は予約でき、周期の途中の tick は予約できない。
+    #[test_with::env(DATABASE_URL)]
+    #[tokio::test]
+    async fn a_tick_slightly_before_the_next_probe_time_still_reserves_the_cycle() {
+        PostgresDatabase::new()
+            .await
+            .expect("DATABASE_URL set")
+            .transaction(|executor| {
+                Box::pin(async move {
+                    // 予約の行は共有なので、この transaction の中だけで使って消す。
+                    clear_schedule(executor).await;
+                    let repository = PostgresRegistrationEnforcementProbeRepository;
+                    let first = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+                    let period = Duration::seconds(30);
+                    // tick は周期ごとに来るが、transaction を開始するまでの遅れは毎回違う。
+                    for (tick, delay_ms) in [20, 15, 3, 8, 1].into_iter().enumerate() {
+                        let at = first + period * tick as i32 + Duration::milliseconds(delay_ms);
+                        assert!(
+                            repository.begin_cycle(executor, at, period).await?,
+                            "tick {tick} was skipped"
+                        );
+                        assert!(
+                            !repository
+                                .begin_cycle(executor, at + period / 2, period)
+                                .await?,
+                            "a second cycle was reserved in the middle of period {tick}"
+                        );
+                    }
+                    clear_schedule(executor).await;
+                    Ok::<_, error_stack::Report<kernel::KernelError>>(())
+                })
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn clear_schedule(con: &mut PgConnection) {
+        sqlx::query("DELETE FROM registration_enforcement_probe_schedule")
+            .execute(con)
+            .await
+            .unwrap();
     }
 }
