@@ -12,7 +12,7 @@ use crate::auth_mail::settings_hook::{
 use crate::auth_mail::{AuthMailApi, AuthMailConfig, AuthMailService, EndpointConfig};
 use crate::handler::AppModule;
 use application::service::auth_mail::{CourierMessage, PermitOutcome};
-use application::service::auth_settings::PasskeyChangeVerdict;
+use application::service::auth_settings::SettingsChangeVerdict;
 use application::service::registration_protection::RegistrationProtectionReadinessUseCase;
 use driver::registration_protection::EnvSource;
 use kernel::interfaces::database::{DatabaseConnection, DependOnDatabaseConnection};
@@ -147,7 +147,7 @@ impl AuthMailService for CurrentAuthMail {
 }
 
 impl SettingsHookService for CurrentAuthMail {
-    async fn judge(&self, submission: HookedSubmission) -> PasskeyChangeVerdict {
+    async fn judge(&self, submission: HookedSubmission) -> SettingsChangeVerdict {
         AuthMailApi(self.0.get()).judge(submission).await
     }
 

@@ -1,11 +1,12 @@
 //! `POST /auth-settings/hook` and `POST /auth-settings/hook/persisted` (Kratos → E6a). Kratos calls
-//! the first before it persists a passkey change of a settings flow (anything but 204 stops the
-//! change) and the second after it has persisted one. The contract is `docs/auth-settings.md`.
+//! the first before it persists a credential change of a settings flow (anything but 204 stops the
+//! change) and the second after it has persisted a passkey or an authenticator app. The contract is
+//! `docs/auth-settings.md`.
 //!
 //! Neither the session cookie nor the bearer secret is logged or answered.
 
 use super::{authorize, deadline_from, EndpointConfig};
-use application::service::auth_settings::PasskeyChangeVerdict;
+use application::service::auth_settings::{SettingsChangeVerdict, SettingsMethod};
 use axum::{
     body::to_bytes,
     extract::{ConnectInfo, Request, State},
@@ -26,6 +27,7 @@ pub(crate) const OTHER_MESSAGE_ID: u32 = 4_000_199;
 
 /// What both routes are told about a submission.
 pub(crate) struct HookedSubmission {
+    pub method: SettingsMethod,
     pub identity_id: String,
     pub session_cookie: String,
     pub flow_id: String,
@@ -35,7 +37,7 @@ pub(crate) trait SettingsHookService: Clone + Send + Sync + 'static {
     fn judge(
         &self,
         submission: HookedSubmission,
-    ) -> impl Future<Output = PasskeyChangeVerdict> + Send;
+    ) -> impl Future<Output = SettingsChangeVerdict> + Send;
 
     fn persisted(&self, submission: HookedSubmission) -> impl Future<Output = ()> + Send;
 }
@@ -46,12 +48,11 @@ struct SettingsHookState<S> {
     service: S,
 }
 
-/// The allow list of `settings-hook-passkey.jsonnet`.
+/// The allow list of the `settings-hook-*.jsonnet` bodies.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Body {
-    #[serde(rename = "method")]
-    _method: HookMethod,
+    method: HookMethod,
     identity_id: String,
     /// `null` when the request carried no identity session cookie.
     session_cookie: Option<String>,
@@ -62,6 +63,18 @@ struct Body {
 #[serde(rename_all = "snake_case")]
 enum HookMethod {
     Passkey,
+    Totp,
+    LookupSecret,
+}
+
+impl From<HookMethod> for SettingsMethod {
+    fn from(method: HookMethod) -> Self {
+        match method {
+            HookMethod::Passkey => Self::Passkey,
+            HookMethod::Totp => Self::Totp,
+            HookMethod::LookupSecret => Self::LookupSecret,
+        }
+    }
 }
 
 /// `None` for a body that is too large or not the allow list, or without a session cookie.
@@ -69,6 +82,7 @@ async fn submission(request: Request) -> Option<HookedSubmission> {
     let bytes = to_bytes(request.into_body(), MAX_BODY).await.ok()?;
     let body = serde_json::from_slice::<Body>(&bytes).ok()?;
     Some(HookedSubmission {
+        method: body.method.into(),
         identity_id: body.identity_id,
         session_cookie: body.session_cookie?,
         flow_id: body.flow_id,
@@ -90,15 +104,15 @@ pub(crate) fn settings_hook_router<S: SettingsHookService>(
 }
 
 /// The shape Kratos turns into messages of the settings flow.
-fn denied(verdict: PasskeyChangeVerdict) -> Response {
+fn denied(verdict: SettingsChangeVerdict) -> Response {
     let (id, text) = match verdict {
-        PasskeyChangeVerdict::Reauth => (
+        SettingsChangeVerdict::Reauth => (
             REAUTH_MESSAGE_ID,
-            "Verify your identity again to change your passkeys.",
+            "Verify your identity again to change your sign-in methods.",
         ),
-        PasskeyChangeVerdict::Allow | PasskeyChangeVerdict::Other => (
+        SettingsChangeVerdict::Allow | SettingsChangeVerdict::Other => (
             OTHER_MESSAGE_ID,
-            "Your passkeys could not be changed. Please try again later.",
+            "Your sign-in methods could not be changed. Please try again later.",
         ),
     };
     (
@@ -120,7 +134,7 @@ async fn handle<S: SettingsHookService>(
     let deadline = deadline_from(Instant::now());
     match tokio::time::timeout_at(deadline, run(&state, peer, request)).await {
         Ok(response) => response,
-        Err(_) => denied(PasskeyChangeVerdict::Other),
+        Err(_) => denied(SettingsChangeVerdict::Other),
     }
 }
 
@@ -133,10 +147,10 @@ async fn run<S: SettingsHookService>(
         return code.into_response();
     }
     let Some(submission) = submission(request).await else {
-        return denied(PasskeyChangeVerdict::Other);
+        return denied(SettingsChangeVerdict::Other);
     };
     match state.service.judge(submission).await {
-        PasskeyChangeVerdict::Allow => StatusCode::NO_CONTENT.into_response(),
+        SettingsChangeVerdict::Allow => StatusCode::NO_CONTENT.into_response(),
         verdict => denied(verdict),
     }
 }

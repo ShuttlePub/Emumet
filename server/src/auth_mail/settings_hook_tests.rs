@@ -1,4 +1,4 @@
-//! SP-4 and SS-4a: the settings hooks on the production listener composition, over TCP, against a
+//! SP-4, SS-4a and SS-4b: the settings hooks on the production listener composition, over TCP, against a
 //! fake Kratos and a fake Keto. The admin role is judged by the production `IdentityAdminJudge` on
 //! an isolated database.
 
@@ -8,15 +8,20 @@ use super::config::{
 };
 use super::*;
 use crate::api::resolve_auth_account_id;
-use crate::auth::OidcAuthInfo;
+use crate::auth::{
+    encode_test_jwt, generate_test_keys, AuthClaims, JwksCache, OidcAuthInfo, OidcConfig, OneOrMany,
+};
 use crate::handler::AppModule;
+use crate::route::build_test_router_with_auth;
 use driver::database::isolated_db::IsolatedDatabase;
 use driver::registration_protection::EnvSource;
+use http_body_util::BodyExt;
 use kernel::test_utils::LogCapture;
 use serde_json::{json, Value};
 use std::net::{Ipv4Addr, SocketAddr};
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
+use tower::ServiceExt;
 use wiremock::matchers::{header, method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -118,14 +123,38 @@ impl Stack {
                 json!({ "method": method, "completed_at": completed_at })
             })
             .collect();
+        self.whoami(
+            "session-1",
+            identity_id,
+            None,
+            authenticated_at,
+            history,
+            credentials,
+        )
+        .await;
+    }
+
+    async fn whoami(
+        &self,
+        session_id: &str,
+        identity_id: &str,
+        aal: Option<&str>,
+        authenticated_at: OffsetDateTime,
+        history: Vec<Value>,
+        credentials: Value,
+    ) {
+        let mut session = json!({
+            "id": session_id,
+            "active": true,
+            "authenticated_at": authenticated_at.format(&Rfc3339).unwrap(),
+            "authentication_methods": history,
+            "identity": { "id": identity_id, "traits": {} }
+        });
+        if let Some(aal) = aal {
+            session["authenticator_assurance_level"] = json!(aal);
+        }
         self.answers(
-            ResponseTemplate::new(200).set_body_json(json!({
-                "id": "session-1",
-                "active": true,
-                "authenticated_at": authenticated_at.format(&Rfc3339).unwrap(),
-                "authentication_methods": history,
-                "identity": { "id": identity_id, "traits": {} }
-            })),
+            ResponseTemplate::new(200).set_body_json(session),
             ResponseTemplate::new(200).set_body_json(json!({ "credentials": credentials })),
         )
         .await;
@@ -310,7 +339,7 @@ async fn the_hook_allows_only_a_recently_verified_session_of_the_identity() {
         "session_cookie": null, "flow_id": FLOW});
     let extra = json!({"method": "passkey", "identity_id": stack.identity,
         "session_cookie": COOKIE, "flow_id": FLOW, "extra": "x"});
-    let other_method = json!({"method": "totp", "identity_id": stack.identity,
+    let other_method = json!({"method": "password", "identity_id": stack.identity,
         "session_cookie": COOKIE, "flow_id": FLOW});
     let no_identity = json!({"method": "passkey", "session_cookie": COOKIE, "flow_id": FLOW});
     let no_flow =
@@ -607,4 +636,272 @@ fn the_settings_hook_secret_is_optional_and_shared_with_no_other_hook() {
     ] {
         assert!(AuthMailConfig::from_source(&refused).is_err(), "{name}");
     }
+}
+
+// ---- SS-4b: the authenticator app and the recovery codes (E6a-2b). ----
+
+fn a_totp() -> Value {
+    json!({ "totp": {} })
+}
+
+fn codes() -> Value {
+    json!({"lookup_secret": {"config": {"recovery_codes": [{}]}}})
+}
+
+fn a_totp_and_codes() -> Value {
+    let mut credentials = codes();
+    credentials["totp"] = json!({});
+    credentials
+}
+
+/// `(session, method, as_admin, state)` of the first registrations.
+fn rows(rows: &[(String, String, String, bool, String)]) -> Vec<(&str, &str, bool, &str)> {
+    rows.iter()
+        .map(|(session, _, method, as_admin, state)| {
+            (session.as_str(), method.as_str(), *as_admin, state.as_str())
+        })
+        .collect()
+}
+
+impl Stack {
+    fn body_of(&self, method: &str) -> String {
+        let mut body = self.body();
+        body["method"] = json!(method);
+        body.to_string()
+    }
+
+    /// The session `session_id` of the identity, authenticated a second ago by `methods`.
+    async fn signed_in_as(&self, session_id: &str, methods: &[&str], credentials: Value) {
+        let authenticated_at = OffsetDateTime::now_utc() - Duration::seconds(1);
+        let completed_at = authenticated_at.format(&Rfc3339).unwrap();
+        let history = methods
+            .iter()
+            .map(|method| json!({ "method": method, "completed_at": completed_at }))
+            .collect();
+        self.whoami(
+            session_id,
+            &self.identity,
+            None,
+            authenticated_at,
+            history,
+            credentials,
+        )
+        .await;
+    }
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn an_authenticator_app_is_linked_when_verified_or_first_and_never_unlinked() {
+    let stack = stack().await;
+    let totp = stack.body_of("totp");
+    let second = Duration::seconds(1);
+
+    // A general identity: nothing of the API, so no admin.
+    stack
+        .session_with(&stack.identity, &["code", "totp"], second, a_totp())
+        .await;
+    assert_eq!(stack.judge(&totp).await, OTHER, "unlink");
+    stack
+        .session(&stack.identity, &["code"], Duration::minutes(16))
+        .await;
+    assert_eq!(stack.judge(&totp).await, REAUTH, "window over");
+    stack
+        .session_with(&stack.identity, &["code", "lookup_secret"], second, codes())
+        .await;
+    assert_eq!(stack.judge(&totp).await, 204, "verified, codes only");
+    stack
+        .session_with(&stack.identity, &["code"], second, codes())
+        .await;
+    assert_eq!(stack.judge(&totp).await, REAUTH, "codes only, a code alone");
+    assert!(stack.registrations().await.is_empty());
+    stack.session(&stack.identity, &["code"], second).await;
+    assert_eq!(stack.judge(&totp).await, 204, "first");
+    assert_eq!(
+        rows(&stack.registrations().await),
+        [("session-1", "totp", false, "pending")]
+    );
+    stack.report(&totp).await;
+    assert_eq!(
+        rows(&stack.registrations().await),
+        [("session-1", "totp", false, "registered")]
+    );
+
+    stack.sql("DELETE FROM auth_first_registrations").await;
+    stack.make_admin().await;
+    stack
+        .session_with(&stack.identity, &["code"], second, a_passkey())
+        .await;
+    assert_eq!(stack.judge(&totp).await, REAUTH, "admin with a passkey");
+    stack
+        .session_with(&stack.identity, &["code", "totp"], second, a_totp())
+        .await;
+    assert_eq!(stack.judge(&totp).await, OTHER, "unlink of an admin");
+    assert!(stack.registrations().await.is_empty());
+    stack.session(&stack.identity, &["code"], second).await;
+    assert_eq!(stack.judge(&totp).await, 204, "first of an admin");
+    assert_eq!(
+        rows(&stack.registrations().await),
+        [("session-1", "totp", true, "pending")]
+    );
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn recovery_codes_are_confirmed_when_verified_or_by_the_session_that_linked_the_app() {
+    let stack = stack().await;
+    let totp = stack.body_of("totp");
+    let lookup = stack.body_of("lookup_secret");
+    let second = Duration::seconds(1);
+
+    stack.session(&stack.identity, &["code"], second).await;
+    assert_eq!(stack.judge(&totp).await, 204);
+    stack.report(&totp).await;
+    // The session that linked the app: the first codes, although a code alone no longer verifies.
+    stack
+        .session_with(&stack.identity, &["code"], second, a_totp())
+        .await;
+    assert_eq!(stack.judge(&lookup).await, 204);
+    // Nothing is recorded for the codes, also when told that they were persisted.
+    stack.report(&lookup).await;
+    assert_eq!(
+        rows(&stack.registrations().await),
+        [("session-1", "totp", false, "registered")]
+    );
+    stack
+        .session_with(&stack.identity, &["code"], second, a_totp_and_codes())
+        .await;
+    assert_eq!(stack.judge(&lookup).await, REAUTH, "codes already there");
+    stack
+        .session_with(
+            &stack.identity,
+            &["code", "lookup_secret"],
+            second,
+            a_totp_and_codes(),
+        )
+        .await;
+    assert_eq!(stack.judge(&lookup).await, 204, "verified");
+
+    stack
+        .sql(
+            "INSERT INTO auth_security_freezes (identity_id, frozen_until) \
+             SELECT identity_id, now() + interval '1 hour' FROM auth_first_registrations",
+        )
+        .await;
+    assert_eq!(stack.judge(&lookup).await, OTHER, "frozen");
+    assert_eq!(stack.judge(&totp).await, OTHER, "frozen");
+    stack.sql("DELETE FROM auth_security_freezes").await;
+    stack
+        .sql("ALTER TABLE auth_first_registrations RENAME TO auth_first_registrations_gone")
+        .await;
+    assert_eq!(stack.judge(&lookup).await, OTHER, "records");
+}
+
+/// A passkey record of session A does not give it the codes of the app session B set up.
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn a_passkey_record_does_not_give_the_codes_of_an_app_another_session_linked() {
+    let stack = stack().await;
+    stack.make_admin().await;
+    let passkey = stack.body().to_string();
+
+    stack.signed_in_as("session-a", &["code"], json!({})).await;
+    assert_eq!(stack.judge(&passkey).await, 204);
+    stack.report(&passkey).await;
+    stack
+        .signed_in_as("session-b", &["passkey"], a_passkey())
+        .await;
+    assert_eq!(stack.judge(&stack.body_of("totp")).await, 204);
+    assert_eq!(
+        rows(&stack.registrations().await),
+        [("session-a", "passkey", true, "registered")]
+    );
+
+    let mut both = a_passkey();
+    both["totp"] = json!({});
+    stack.signed_in_as("session-a", &["code"], both).await;
+    assert_eq!(stack.judge(&stack.body_of("lookup_secret")).await, REAUTH);
+}
+
+/// A request of the browser with its access token to the public routes.
+async fn api(stack: &Stack, uri: &str, body: Option<Value>) -> (u16, Value) {
+    let keys = generate_test_keys();
+    let claims = AuthClaims {
+        iss: ISSUER.to_string(),
+        sub: stack.identity.clone(),
+        aud: OneOrMany::One("emumet".to_string()),
+        exp: (OffsetDateTime::now_utc().unix_timestamp() + 3600) as u64,
+    };
+    let token = encode_test_jwt(&claims, &keys.encoding_key, &keys.kid);
+    let router = build_test_router_with_auth(
+        (*stack.module).clone(),
+        Arc::new(OidcConfig {
+            issuer_url: ISSUER.to_string(),
+            expected_audience: "emumet".to_string(),
+            jwks_refetch_interval_secs: 0,
+        }),
+        Arc::new(JwksCache::new_with_jwks(ISSUER.to_string(), keys.jwk_set)),
+    );
+    let request = axum::http::Request::builder()
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"))
+        .header("cookie", format!("ory_kratos_session={COOKIE}"));
+    let request = match body {
+        Some(body) => request
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string())),
+        None => request.body(axum::body::Body::empty()),
+    };
+    let response = router.oneshot(request.unwrap()).await.unwrap();
+    let status = response.status().as_u16();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+}
+
+/// SS-4b (f): an admin sets up the app and then the codes in one session that signed in with a code.
+/// Confirming the codes gives the session the shape Kratos v1.3.1 leaves (S0b): `aal2`, and a
+/// `lookup_secret` record after `authenticated_at`, which stays.
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn the_first_app_and_codes_of_an_admin_admit_without_verifying() {
+    const ASSURANCE: &str = "/api/v1/auth/assurance";
+    const AUTHORIZE: &str = "/api/v1/auth/settings/authorize";
+    let stack = stack().await;
+    stack.keto_admin(true).await;
+    let authenticated_at = OffsetDateTime::now_utc() - Duration::minutes(1);
+    let record = |method: &str, at: OffsetDateTime| json!({"method": method, "completed_at": at.format(&Rfc3339).unwrap()});
+    let code = record("code", authenticated_at);
+    let session = |aal: &'static str, history: Vec<Value>, credentials: Value| {
+        stack.whoami(
+            "session-1",
+            &stack.identity,
+            Some(aal),
+            authenticated_at,
+            history,
+            credentials,
+        )
+    };
+    let admitted = |answer: (u16, Value)| {
+        assert_eq!(answer.0, 200, "{}", answer.1);
+        assert_eq!(answer.1["admin_entry"], "enter", "{}", answer.1);
+        assert!(answer.1["verified_until"].is_null(), "{}", answer.1);
+    };
+
+    session("aal1", vec![code.clone()], json!({})).await;
+    stack.keto_admin(true).await;
+    let (status, body) = api(&stack, AUTHORIZE, Some(json!({"op": "totp_add"}))).await;
+    assert_eq!(status, 200, "{body}");
+    let totp = stack.body_of("totp");
+    assert_eq!(stack.judge(&totp).await, 204);
+    session("aal1", vec![code.clone()], a_totp()).await;
+    stack.report(&totp).await;
+    admitted(api(&stack, ASSURANCE, None).await);
+
+    let (status, body) = api(&stack, AUTHORIZE, Some(json!({"op": "recovery_codes"}))).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(stack.judge(&stack.body_of("lookup_secret")).await, 204);
+    let confirmed = record("lookup_secret", authenticated_at + Duration::seconds(30));
+    session("aal2", vec![code, confirmed], a_totp_and_codes()).await;
+    admitted(api(&stack, ASSURANCE, None).await);
 }

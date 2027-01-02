@@ -1,5 +1,6 @@
-//! Ory Kratos admin API client: which credentials an identity has now, its passkeys, and whether
-//! an address is already registered.
+//! Ory Kratos admin API client: which credentials an identity has now, its passkeys, when its
+//! authenticator app was registered, removal of a second step, and whether an address is already
+//! registered.
 //!
 //! Request URLs carry identity ids and addresses, so errors are reported without them.
 
@@ -9,10 +10,11 @@ use kernel::interfaces::auth_assurance::{
     IdentityCredentialReader, IdentityCredentials, RegisteredIdentifierLookup,
 };
 use kernel::interfaces::auth_settings::{
-    PasskeyCredential, PasskeyCredentialId, PasskeyCredentialReader,
+    PasskeyCredential, PasskeyCredentialId, PasskeyCredentialReader, SecondStepCredential,
+    SecondStepRemover, TotpRegistrationReader,
 };
 use kernel::interfaces::login_consent::{UpstreamError, UpstreamErrorKind};
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -96,6 +98,19 @@ struct WireIdentity {
 struct WireCredential {
     #[serde(default)]
     config: Option<WireCredentialConfig>,
+    #[serde(default)]
+    created_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WireError {
+    error: WireErrorDetail,
+}
+
+#[derive(Deserialize)]
+struct WireErrorDetail {
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -224,6 +239,72 @@ impl PasskeyCredentialReader for KratosAdminClient {
             .cloned()
             .map(passkey_credential)
             .collect()
+    }
+}
+
+impl TotpRegistrationReader for KratosAdminClient {
+    async fn totp_registered_at(
+        &self,
+        identity_id: &str,
+    ) -> Result<Option<OffsetDateTime>, UpstreamError> {
+        // Without `include_credential=totp`, which would also answer the secret.
+        let identity: WireIdentity = self
+            .get(self.identities_url(Some(identity_id)), &[])
+            .await?;
+        identity
+            .credentials
+            .get("totp")
+            .and_then(|totp| totp.created_at.as_deref())
+            .map(|at| OffsetDateTime::parse(at, &Rfc3339))
+            .transpose()
+            .map_err(|_| {
+                UpstreamError::new(
+                    UpstreamErrorKind::InvalidResponse,
+                    "Kratos admin answered with an unreadable date",
+                )
+            })
+    }
+}
+
+impl SecondStepRemover for KratosAdminClient {
+    async fn remove_second_step(
+        &self,
+        identity_id: &str,
+        credential: SecondStepCredential,
+    ) -> Result<(), UpstreamError> {
+        let kind = credential.as_str();
+        let mut url = self.identities_url(Some(identity_id));
+        if let Ok(mut segments) = url.path_segments_mut() {
+            segments.push("credentials").push(kind);
+        }
+        let response = self
+            .http_client
+            .delete(url)
+            .send()
+            .await
+            .map_err(upstream_error)?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        // Kratos answers 404 both for a credential that is not set up and for an unknown identity;
+        // only the reason tells them apart (v1.3.1).
+        if status == StatusCode::NOT_FOUND {
+            let not_set_up =
+                format!("You tried to remove a {kind} but this user have no {kind} set up.");
+            let reason = response
+                .json::<WireError>()
+                .await
+                .ok()
+                .and_then(|body| body.error.reason);
+            if reason == Some(not_set_up) {
+                return Ok(());
+            }
+        }
+        Err(UpstreamError::new(
+            UpstreamErrorKind::Status(status.as_u16()),
+            format!("Kratos admin did not remove the {kind} credential: {status}"),
+        ))
     }
 }
 

@@ -18,8 +18,8 @@ pub(crate) mod worker;
 use application::service::auth_mail::registration::{NoticeOutcome, RegistrationMailUseCase};
 use application::service::auth_mail::{AuthMailUseCase, CourierMessage, PermitOutcome};
 use application::service::auth_settings::{
-    JudgePasskeyChangeUseCase, PasskeyChangeVerdict, RecordFirstRegistrationUseCase,
-    SettingsSubmission,
+    JudgeSettingsChangeUseCase, RecordFirstRegistrationUseCase, SettingsChangeVerdict,
+    SettingsMethod, SettingsSubmission,
 };
 use axum::{
     extract::Request,
@@ -130,15 +130,21 @@ impl HookedSubmission {
 }
 
 impl SettingsHookService for AuthMailApi {
-    async fn judge(&self, submission: HookedSubmission) -> PasskeyChangeVerdict {
+    async fn judge(&self, submission: HookedSubmission) -> SettingsChangeVerdict {
         self.0
-            .judge_passkey_change(submission.as_submission())
+            .judge_settings_change(submission.as_submission(), submission.method)
             .await
     }
 
     async fn persisted(&self, submission: HookedSubmission) {
+        let method = match submission.method {
+            SettingsMethod::Passkey => FirstRegistrationMethod::Passkey,
+            SettingsMethod::Totp => FirstRegistrationMethod::Totp,
+            // Recovery codes have no first registration, and no hook after persisting.
+            SettingsMethod::LookupSecret => return,
+        };
         self.0
-            .record_persisted(submission.as_submission(), FirstRegistrationMethod::Passkey)
+            .record_persisted(submission.as_submission(), method)
             .await
     }
 }

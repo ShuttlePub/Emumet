@@ -6,6 +6,8 @@ use utoipa::ToSchema;
 pub enum AuthSettingsOperation {
     PasskeyAdd,
     PasskeyRemove,
+    TotpAdd,
+    RecoveryCodes,
 }
 
 // No Debug: carries what the user typed.
@@ -44,6 +46,8 @@ pub struct SecurityResponse {
     /// Oldest first; passkeys without a date come last.
     pub passkeys: Vec<PasskeyResponse>,
     pub has_totp: bool,
+    /// RFC 3339; `null` without an authenticator app and when the identity provider has no date.
+    pub totp_registered_at: Option<String>,
     /// Unused recovery codes; `null` without recovery codes.
     pub recovery_codes_left: Option<u32>,
 }

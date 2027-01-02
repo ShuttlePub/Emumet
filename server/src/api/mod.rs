@@ -43,7 +43,7 @@ pub(crate) use account::AccountApi;
 pub(crate) use activitypub::ActivityPubApi;
 pub(crate) use admin_account::AdminAccountApi;
 pub(crate) use auth_assurance::AuthAssuranceApi;
-pub(crate) use auth_settings::{AuthSettingsApi, PasskeyAuthorizeError, SecurityError};
+pub(crate) use auth_settings::{AuthSettingsApi, SecurityError, SettingsAuthorizeError};
 pub(crate) use me::MeApi;
 pub(crate) use media::MediaApi;
 pub(crate) use oauth2::OAuth2Api;

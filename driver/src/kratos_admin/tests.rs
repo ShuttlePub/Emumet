@@ -201,3 +201,94 @@ async fn an_identity_without_a_passkey_has_none_and_an_unreadable_one_is_an_erro
         );
     }
 }
+
+#[tokio::test]
+async fn the_registration_date_of_the_app_is_read_without_its_secret() {
+    for (credentials, expected) in [
+        (
+            json!({"totp": {
+                "type": "totp",
+                "created_at": "2027-01-02T05:22:38.774203Z",
+                "updated_at": "2027-01-02T05:22:38.800907Z"
+            }}),
+            Some(time::macros::datetime!(2027-01-02 05:22:38.774203 UTC)),
+        ),
+        (json!({"totp": {"type": "totp"}}), None),
+        (json!({"code": {}}), None),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/admin/identities/identity-1"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "credentials": credentials })),
+            )
+            .mount(&server)
+            .await;
+        let read = KratosAdminClient::new(server.uri())
+            .totp_registered_at("identity-1")
+            .await
+            .unwrap();
+        assert_eq!(read, expected, "{credentials}");
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].url.query(), None);
+    }
+}
+
+async fn removed(
+    credential: SecondStepCredential,
+    answer: ResponseTemplate,
+) -> Result<(), UpstreamError> {
+    let server = MockServer::start().await;
+    Mock::given(method("DELETE"))
+        .and(path(format!(
+            "/admin/identities/identity-1/credentials/{}",
+            credential.as_str()
+        )))
+        .respond_with(answer)
+        .expect(1)
+        .mount(&server)
+        .await;
+    KratosAdminClient::new(server.uri())
+        .remove_second_step("identity-1", credential)
+        .await
+}
+
+/// The 404 bodies as observed from Kratos v1.3.1 (S0-10).
+#[tokio::test]
+async fn only_a_credential_that_is_not_set_up_counts_as_removed() {
+    use SecondStepCredential::{LookupSecret, Totp};
+    let not_found = |reason: Option<&str>, message: &str| {
+        let mut error = json!({"code": 404, "status": "Not Found", "message": message});
+        if let Some(reason) = reason {
+            error["reason"] = json!(reason);
+        }
+        ResponseTemplate::new(404).set_body_json(json!({ "error": error }))
+    };
+    let not_set_up = |kind: &str| {
+        not_found(
+            Some(&format!(
+                "You tried to remove a {kind} but this user have no {kind} set up."
+            )),
+            "The requested resource could not be found",
+        )
+    };
+    for credential in [LookupSecret, Totp] {
+        let kind = credential.as_str();
+        for done in [ResponseTemplate::new(204), not_set_up(kind)] {
+            removed(credential, done).await.unwrap();
+        }
+    }
+    for (answer, status) in [
+        // An unknown identity.
+        (not_found(None, "Unable to locate the resource"), 404),
+        (not_set_up("totp"), 404),
+        (not_found(Some("something else"), "x"), 404),
+        (ResponseTemplate::new(404), 404),
+        (ResponseTemplate::new(500), 500),
+    ] {
+        let error = removed(LookupSecret, answer).await.unwrap_err();
+        assert_eq!(error.kind(), UpstreamErrorKind::Status(status));
+        assert!(!error.detail().contains("identity-1"), "{}", error.detail());
+    }
+}

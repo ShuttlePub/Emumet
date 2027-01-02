@@ -86,6 +86,7 @@ impl Modify for SecurityAddon {
         crate::route::auth_assurance::get_login_assurance,
         crate::route::auth_assurance::get_assurance,
         crate::route::auth_settings::post_settings_authorize,
+        crate::route::auth_settings::post_second_step_delete,
         crate::route::auth_settings::get_security,
         crate::route::activitypub::profile_webfinger,
         crate::route::report::create_report,

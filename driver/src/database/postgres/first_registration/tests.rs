@@ -185,6 +185,9 @@ async fn each_use_reads_only_its_own_rows_of_the_session_until_they_expire() {
     let last = UNTIL - Duration::milliseconds(1);
     assert!(records.registered("i1", "admin-totp", admin, last).await);
     assert!(!records.registered("i1", "admin-totp", admin, UNTIL).await);
+    let totp = FirstRegistrationUse::Method(Totp);
+    assert!(records.registered("i1", "general-totp", totp, last).await);
+    assert!(!records.registered("i1", "general-totp", totp, UNTIL).await);
 }
 
 #[test_with::env(DATABASE_URL)]

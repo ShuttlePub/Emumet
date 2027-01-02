@@ -629,7 +629,10 @@ async fn the_list_shows_the_current_passkeys_with_their_names() {
         passkey(provider_named, "Security key", "2027-01-01T11:00:00Z"),
         passkey(named, "ignored", "2027-01-01T09:00:00Z"),
     ]);
-    credentials["totp"] = json!({});
+    credentials["totp"] = json!({
+        "created_at": "2027-01-02T05:22:38.774203Z",
+        "updated_at": "2027-01-02T05:22:38.800907Z"
+    });
     credentials["lookup_secret"] =
         json!({ "config": { "recovery_codes": [{}, {"used_at": "2027-01-01T00:00:00Z"}] } });
     // The list needs no recent verification: a code alone, long ago, with a second step configured.
@@ -650,9 +653,17 @@ async fn the_list_shows_the_current_passkeys_with_their_names() {
                 entry(provider_named, "Security key", "2027-01-01T11:00:00Z"),
             ],
             "has_totp": true,
+            "totp_registered_at": "2027-01-02T05:22:38.774203Z",
             "recovery_codes_left": 1,
         })
     );
+
+    // The secret of the authenticator app is never asked for.
+    let requests = stack.kratos.received_requests().await.unwrap();
+    assert!(requests.iter().all(|request| !request
+        .url
+        .query_pairs()
+        .any(|(name, value)| name == "include_credential" && value == "totp")));
 
     let (status, body) = stack.send(SECURITY, None, None).await;
     assert_eq!(
@@ -668,7 +679,425 @@ async fn the_list_shows_the_current_passkeys_with_their_names() {
         admin.security().await,
         (
             200,
-            json!({"is_admin": true, "passkeys": [], "has_totp": false, "recovery_codes_left": null})
+            json!({"is_admin": true, "passkeys": [], "has_totp": false, "totp_registered_at": null,
+                "recovery_codes_left": null})
         )
     );
+}
+
+// ---- SS-1b / SS-5b: the second step (E6a-2b). ----
+
+const DELETE_SECOND_STEP: &str = "/api/v1/auth/settings/second-step/delete";
+
+fn totp_only() -> Value {
+    json!({ "totp": {} })
+}
+
+fn codes_only() -> Value {
+    json!({ "lookup_secret": { "config": { "recovery_codes": [{}] } } })
+}
+
+fn totp_and_codes() -> Value {
+    let mut credentials = codes_only();
+    credentials["totp"] = json!({});
+    credentials
+}
+
+/// The 404 Kratos v1.3.1 answers for a credential the identity does not have (S0-10).
+fn not_set_up(kind: &str) -> ResponseTemplate {
+    ResponseTemplate::new(404).set_body_json(json!({"error": {
+        "code": 404,
+        "status": "Not Found",
+        "reason": format!("You tried to remove a {kind} but this user have no {kind} set up."),
+        "message": "The requested resource could not be found"
+    }}))
+}
+
+/// The 404 Kratos v1.3.1 answers for an unknown identity (S0-10).
+fn unknown_identity() -> ResponseTemplate {
+    ResponseTemplate::new(404).set_body_json(json!({"error": {
+        "code": 404, "status": "Not Found", "message": "Unable to locate the resource"
+    }}))
+}
+
+fn code_of(answer: (u16, Value)) -> (u16, String) {
+    let code = answer.1["code"].as_str().unwrap_or_default().to_string();
+    (answer.0, code)
+}
+
+fn refused(status: u16, code: &str) -> (u16, String) {
+    (status, code.to_string())
+}
+
+/// A stack whose records and freezes live in a database of its own.
+async fn isolated_stack(admin: bool) -> (Stack, IsolatedDatabase) {
+    let iso = IsolatedDatabase::create().await;
+    let mut stack = stack(admin).await;
+    stack.module = AppModule::new_for_test_database(
+        iso.database.clone(),
+        "http://localhost:65535".to_string(),
+        stack.kratos.uri(),
+        stack.keto.uri(),
+        "http://localhost:65535".to_string(),
+    )
+    .await
+    .unwrap();
+    (stack, iso)
+}
+
+impl Stack {
+    /// A registered first registration of the caller that ends `valid_for` from now.
+    async fn registered(
+        &self,
+        database: &PostgresDatabase,
+        session_id: &str,
+        method: FirstRegistrationMethod,
+        as_admin: bool,
+        valid_for: Duration,
+    ) {
+        let mut executor = database.connection().await.unwrap();
+        let repository = database.first_registration_repository();
+        let now = OffsetDateTime::now_utc();
+        let flow_id = format!("{session_id}-{}", method.as_str());
+        let pending = PendingFirstRegistration {
+            identity_id: &self.subject,
+            session_id,
+            flow_id: &flow_id,
+            method,
+            as_admin,
+            expires_at: now + valid_for,
+        };
+        // Written as of long ago, so that an expired row does not remove another.
+        repository
+            .insert_pending(&mut executor, &pending, now - Duration::hours(1))
+            .await
+            .unwrap();
+        assert!(repository
+            .mark_registered(&mut executor, &self.subject, session_id, &flow_id, method)
+            .await
+            .unwrap());
+    }
+
+    /// The answers of the admin API to the two removals.
+    async fn removals(&self, lookup: ResponseTemplate, totp: ResponseTemplate) {
+        for (kind, answer) in [("lookup_secret", lookup), ("totp", totp)] {
+            Mock::given(method("DELETE"))
+                .and(path_regex(format!(
+                    "^/admin/identities/[^/]+/credentials/{kind}$"
+                )))
+                .respond_with(answer)
+                .mount(&self.kratos)
+                .await;
+        }
+    }
+
+    /// The removals asked of the admin API since the last reset, in order.
+    async fn removed(&self) -> Vec<String> {
+        self.kratos
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.method.as_str() == "DELETE")
+            .map(|request| request.url.path().rsplit('/').next().unwrap().to_string())
+            .collect()
+    }
+
+    async fn delete_second_step(&self) -> (u16, String) {
+        code_of(self.send(DELETE_SECOND_STEP, Some(""), Some(SESSION)).await)
+    }
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn an_authenticator_app_is_set_up_when_verified_or_as_the_first_second_step() {
+    let general = stack(false).await;
+    let admin = stack(true).await;
+    let add = || json!({"op": "totp_add"});
+    let passkey_only = || with_passkeys(&[passkey(b"k", "", "2027-01-01T00:00:00Z")]);
+    let second = Duration::seconds(1);
+    let over = Duration::minutes(16);
+    for (name, stack, methods, age, credentials, expected) in [
+        (
+            "general, code",
+            &general,
+            &["code"][..],
+            second,
+            json!({}),
+            (200, ""),
+        ),
+        (
+            "general that removed the second step",
+            &general,
+            &["code", "totp"],
+            second,
+            json!({}),
+            (200, ""),
+        ),
+        (
+            "general, window over",
+            &general,
+            &["code"],
+            over,
+            json!({}),
+            (403, "reauth_required"),
+        ),
+        (
+            "general with codes only, code",
+            &general,
+            &["code"],
+            second,
+            codes_only(),
+            (403, "reauth_required"),
+        ),
+        (
+            "general with the app",
+            &general,
+            &["code", "totp"],
+            second,
+            totp_only(),
+            (409, "state_changed"),
+        ),
+        (
+            "admin setup",
+            &admin,
+            &["code"],
+            second,
+            json!({}),
+            (200, ""),
+        ),
+        (
+            "admin setup, window over",
+            &admin,
+            &["code"],
+            over,
+            json!({}),
+            (403, "relogin_required"),
+        ),
+        (
+            "admin with only a passkey, passkey",
+            &admin,
+            &["passkey"],
+            second,
+            passkey_only(),
+            (200, ""),
+        ),
+        (
+            "admin with only a passkey, code",
+            &admin,
+            &["code"],
+            second,
+            passkey_only(),
+            (403, "reauth_required"),
+        ),
+    ] {
+        stack.signed_in(methods, age, credentials).await;
+        let answer = code_of(stack.authorize(add()).await);
+        assert_eq!(answer, refused(expected.0, expected.1), "{name}");
+    }
+
+    for body in [
+        json!({"op": "totp_add", "passkey": {"credential_id": "AQ", "name": "Phone"}}),
+        json!({"op": "recovery_codes", "passkey_remove": {"credential_id": "AQ"}}),
+    ] {
+        let answer = code_of(general.authorize(body.clone()).await);
+        assert_eq!(answer, refused(422, "invalid_op"), "{body}");
+    }
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn recovery_codes_follow_a_verification_or_the_registration_of_the_app() {
+    use FirstRegistrationMethod::{Passkey, Totp};
+    let (stack, iso) = isolated_stack(false).await;
+    let codes = || async { code_of(stack.authorize(json!({"op": "recovery_codes"})).await) };
+    let code_only = |credentials| stack.signed_in(&["code"], Duration::seconds(1), credentials);
+    let clear = || async {
+        sqlx::query("DELETE FROM auth_first_registrations")
+            .execute(&iso.pool)
+            .await
+            .unwrap()
+    };
+    let soon = Duration::minutes(15);
+
+    code_only(json!({})).await;
+    assert_eq!(codes().await, refused(409, "state_changed"), "neither");
+    stack
+        .signed_in(&["code", "totp"], Duration::seconds(1), totp_only())
+        .await;
+    assert_eq!(codes().await, refused(200, ""), "verified");
+
+    // The registration of the app, by this session and still valid; nothing else.
+    code_only(totp_only()).await;
+    let no = refused(403, "reauth_required");
+    assert_eq!(codes().await, no, "no record");
+    let database = &iso.database;
+    stack
+        .registered(database, "session-1", Passkey, true, soon)
+        .await;
+    assert_eq!(codes().await, no, "a passkey record");
+    stack
+        .registered(database, "session-2", Totp, false, soon)
+        .await;
+    assert_eq!(codes().await, no, "another session");
+    clear().await;
+    let past = Duration::seconds(-1);
+    stack
+        .registered(database, "session-1", Totp, false, past)
+        .await;
+    assert_eq!(codes().await, no, "expired");
+    clear().await;
+    for as_admin in [false, true] {
+        stack
+            .registered(database, "session-1", Totp, as_admin, soon)
+            .await;
+        assert_eq!(codes().await, refused(200, ""), "as_admin {as_admin}");
+        clear().await;
+    }
+    stack
+        .registered(database, "session-1", Totp, false, soon)
+        .await;
+    code_only(totp_and_codes()).await;
+    assert_eq!(codes().await, no, "codes already there");
+
+    // Removing the second step ends the record, also when the app is set up again elsewhere.
+    stack
+        .signed_in(&["code", "totp"], Duration::seconds(1), totp_and_codes())
+        .await;
+    stack
+        .removals(ResponseTemplate::new(204), ResponseTemplate::new(204))
+        .await;
+    assert_eq!(stack.delete_second_step().await, refused(204, ""));
+    stack
+        .registered(database, "session-2", Totp, false, soon)
+        .await;
+    code_only(totp_only()).await;
+    assert_eq!(codes().await, no, "the record of before the removal");
+
+    sqlx::query(
+        "INSERT INTO auth_security_freezes (identity_id, frozen_until) \
+         VALUES ($1, now() + interval '1 hour')",
+    )
+    .bind(&stack.subject)
+    .execute(&iso.pool)
+    .await
+    .unwrap();
+    for op in ["totp_add", "recovery_codes"] {
+        let answer = code_of(stack.authorize(json!({ "op": op })).await);
+        assert_eq!(answer, refused(409, "frozen"), "{op}");
+    }
+    sqlx::query("ALTER TABLE auth_first_registrations RENAME TO auth_first_registrations_gone")
+        .execute(&iso.pool)
+        .await
+        .unwrap();
+    assert_eq!(codes().await, refused(503, "assurance_unavailable"));
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn the_second_step_is_removed_codes_first_and_the_rest_again_after_a_failure() {
+    use FirstRegistrationMethod::Totp;
+    let (stack, iso) = isolated_stack(false).await;
+    let registrations = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM auth_first_registrations")
+            .fetch_one(&iso.pool)
+            .await
+            .unwrap()
+    };
+    let verified =
+        |credentials| stack.signed_in(&["code", "totp"], Duration::seconds(1), credentials);
+    let done = || ResponseTemplate::new(204);
+    let soon = Duration::minutes(15);
+    stack
+        .registered(&iso.database, "session-2", Totp, false, soon)
+        .await;
+
+    // Refused: nothing is removed and the records stay.
+    stack
+        .signed_in(&["code"], Duration::seconds(1), totp_and_codes())
+        .await;
+    stack.removals(done(), done()).await;
+    assert_eq!(
+        stack.delete_second_step().await,
+        refused(403, "reauth_required")
+    );
+    assert!(stack.removed().await.is_empty());
+    stack
+        .signed_in(&["code"], Duration::seconds(1), json!({}))
+        .await;
+    assert_eq!(
+        stack.delete_second_step().await,
+        refused(409, "state_changed")
+    );
+    assert_eq!(registrations().await, 1);
+
+    verified(totp_and_codes()).await;
+    stack.removals(done(), done()).await;
+    assert_eq!(stack.delete_second_step().await, refused(204, ""));
+    assert_eq!(stack.removed().await, ["lookup_secret", "totp"]);
+    assert_eq!(registrations().await, 0);
+
+    // The app cannot be removed: 503. Asked again, the codes that are gone count as removed.
+    verified(totp_and_codes()).await;
+    stack.removals(done(), ResponseTemplate::new(500)).await;
+    assert_eq!(
+        stack.delete_second_step().await,
+        refused(503, "assurance_unavailable")
+    );
+    verified(totp_only()).await;
+    stack.removals(not_set_up("lookup_secret"), done()).await;
+    assert_eq!(stack.delete_second_step().await, refused(204, ""));
+    assert_eq!(stack.removed().await, ["lookup_secret", "totp"]);
+
+    // An unknown identity is not "already removed".
+    verified(totp_and_codes()).await;
+    stack.removals(unknown_identity(), done()).await;
+    assert_eq!(
+        stack.delete_second_step().await,
+        refused(503, "assurance_unavailable")
+    );
+    assert_eq!(stack.removed().await, ["lookup_secret"]);
+
+    verified(totp_and_codes()).await;
+    stack.removals(done(), done()).await;
+    sqlx::query(
+        "INSERT INTO auth_security_freezes (identity_id, frozen_until) \
+         VALUES ($1, now() + interval '1 hour')",
+    )
+    .bind(&stack.subject)
+    .execute(&iso.pool)
+    .await
+    .unwrap();
+    assert_eq!(stack.delete_second_step().await, refused(409, "frozen"));
+    sqlx::query("ALTER TABLE auth_security_freezes RENAME TO auth_security_freezes_gone")
+        .execute(&iso.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        stack.delete_second_step().await,
+        refused(503, "assurance_unavailable")
+    );
+    assert!(stack.removed().await.is_empty());
+
+    assert_eq!(
+        code_of(stack.send(DELETE_SECOND_STEP, Some(""), None).await),
+        refused(403, "identity_session_missing")
+    );
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn an_admin_keeps_the_second_step() {
+    let admin = stack(true).await;
+    admin
+        .signed_in(&["code", "totp"], Duration::seconds(1), totp_and_codes())
+        .await;
+    admin
+        .removals(ResponseTemplate::new(204), ResponseTemplate::new(204))
+        .await;
+    assert_eq!(
+        admin.delete_second_step().await,
+        refused(409, "admin_second_step_required")
+    );
+    assert!(admin.removed().await.is_empty());
 }
