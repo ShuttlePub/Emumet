@@ -264,10 +264,12 @@ pub fn evaluate_assurance(input: AssuranceInput<'_>) -> Result<Assurance, Indete
 
     let admin_entry = input.is_admin.then(|| {
         let permitted = input.admin_entry_record == AdminEntryRecord::Valid;
-        if strong_satisfied || permitted {
-            AdminEntry::Enter
-        } else if !credentials.has_passkey && !second_step_configured {
+        // Without any credential nothing else counts: an admin who removed the last one sets up
+        // again even though the session history still looks strong.
+        if !credentials.has_passkey && !second_step_configured {
             AdminEntry::Setup
+        } else if strong_satisfied || permitted {
+            AdminEntry::Enter
         } else if !reauth_methods.is_empty() {
             AdminEntry::Reauth
         } else {
@@ -359,7 +361,7 @@ pub(crate) async fn assess<T: AssuranceDeps + ?Sized>(
         .map_err(records_failed)?;
     let admin_entry_record = if is_admin {
         records
-            .permit_record(identity_id)
+            .permit_record(identity_id, &session.session_id)
             .await
             .map_err(records_failed)?
     } else {

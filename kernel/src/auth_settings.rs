@@ -6,6 +6,8 @@
 //!   place for one.
 //! * [`IdentityAdminJudge`] answers whether an identity is an instance admin for a caller that has
 //!   no access token.
+//! * [`FirstRegistrationRepository`] keeps the records of first registrations.
+//! * [`SecurityFreeze`] answers whether the settings of an identity are frozen.
 
 use crate::database::{Connection, DatabaseConnection, DependOnDatabaseConnection};
 use crate::login_consent::UpstreamError;
@@ -106,6 +108,106 @@ pub trait IdentityAdminJudge: Send + Sync + 'static {
         &self,
         identity_id: &str,
     ) -> impl Future<Output = error_stack::Result<bool, KernelError>> + Send;
+}
+
+/// What a first registration registers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstRegistrationMethod {
+    Passkey,
+    Totp,
+}
+
+impl FirstRegistrationMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Passkey => "passkey",
+            Self::Totp => "totp",
+        }
+    }
+}
+
+/// A first registration that was allowed and that the identity provider has not persisted yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingFirstRegistration<'a> {
+    pub identity_id: &'a str,
+    pub session_id: &'a str,
+    /// The settings flow that submits the credential.
+    pub flow_id: &'a str,
+    pub method: FirstRegistrationMethod,
+    /// Whether the identity was an instance admin when it was allowed.
+    pub as_admin: bool,
+    pub expires_at: OffsetDateTime,
+}
+
+/// Which registered first registrations a caller asks for. Each use has its own rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstRegistrationUse {
+    /// Admission to the admin screens: the ones made as an admin, whatever was registered.
+    AdminEntry,
+    /// The ones that registered this method, whoever made them.
+    Method(FirstRegistrationMethod),
+}
+
+pub trait FirstRegistrationRepository: Sync + Send + 'static {
+    type Connection: Connection;
+
+    /// Stores the pending registration, replacing the one of the same identity, session and flow,
+    /// and removes the expired rows of the identity.
+    fn insert_pending(
+        &self,
+        executor: &mut Self::Connection,
+        pending: &PendingFirstRegistration<'_>,
+        now: OffsetDateTime,
+    ) -> impl Future<Output = error_stack::Result<(), KernelError>> + Send;
+
+    /// Marks the pending row of exactly this identity, session, flow and method as registered.
+    /// `false` when there is none.
+    fn mark_registered(
+        &self,
+        executor: &mut Self::Connection,
+        identity_id: &str,
+        session_id: &str,
+        flow_id: &str,
+        method: FirstRegistrationMethod,
+    ) -> impl Future<Output = error_stack::Result<bool, KernelError>> + Send;
+
+    /// Whether the session has a registered row of this use that has not expired at `now`.
+    fn is_registered(
+        &self,
+        executor: &mut Self::Connection,
+        identity_id: &str,
+        session_id: &str,
+        usage: FirstRegistrationUse,
+        now: OffsetDateTime,
+    ) -> impl Future<Output = error_stack::Result<bool, KernelError>> + Send;
+
+    /// Removes every row of the identity, of all its sessions.
+    fn delete_by_identity(
+        &self,
+        executor: &mut Self::Connection,
+        identity_id: &str,
+    ) -> impl Future<Output = error_stack::Result<(), KernelError>> + Send;
+}
+
+pub trait SecurityFreeze: Send + Sync + 'static {
+    /// The end of the latest freeze of the identity, which may be in the past.
+    fn frozen_until(
+        &self,
+        identity_id: &str,
+    ) -> impl Future<Output = error_stack::Result<Option<OffsetDateTime>, KernelError>> + Send;
+}
+
+pub trait DependOnFirstRegistrationRepository: Sync + Send + DependOnDatabaseConnection {
+    type FirstRegistrationRepository: FirstRegistrationRepository<
+        Connection = <Self::DatabaseConnection as DatabaseConnection>::Connection,
+    >;
+
+    fn first_registration_repository(&self) -> &Self::FirstRegistrationRepository;
+}
+
+pub trait DependOnSecurityFreeze: Send + Sync {
+    type SecurityFreeze: SecurityFreeze;
+    fn security_freeze(&self) -> &Self::SecurityFreeze;
 }
 
 pub trait DependOnPasskeyCredentialReader: Send + Sync {

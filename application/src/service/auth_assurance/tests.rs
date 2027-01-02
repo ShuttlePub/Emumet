@@ -245,7 +245,7 @@ fn every_admin_entry_value() {
     let enter = case(&[(Passkey, 0)], passkey()).admin().judged();
     assert_eq!(enter.admin_entry, Some(AdminEntry::Enter));
 
-    let mut permitted = case(&[(Code, 0)], no_second_step()).admin();
+    let mut permitted = case(&[(Code, 0)], passkey()).admin();
     permitted.record = AdminEntryRecord::Valid;
     let permitted = permitted.judged();
     assert_eq!(permitted.admin_entry, Some(AdminEntry::Enter));
@@ -259,6 +259,18 @@ fn every_admin_entry_value() {
 
     let unavailable = case(&[(Code, 0)], lookup(0)).admin().judged();
     assert_eq!(unavailable.admin_entry, Some(AdminEntry::Unavailable));
+}
+
+#[test]
+fn an_admin_without_any_credential_sets_up_whatever_else_counts() {
+    let mut permitted = case(&[(Code, 0)], no_second_step()).admin();
+    permitted.record = AdminEntryRecord::Valid;
+    assert_eq!(permitted.judged().admin_entry, Some(AdminEntry::Setup));
+
+    // The last passkey was removed after the session signed in with it.
+    let removed = case(&[(Passkey, 0)], no_second_step()).admin().judged();
+    assert_eq!(removed.admin_entry, Some(AdminEntry::Setup));
+    assert!(removed.verified_until.is_some(), "still verified");
 }
 
 #[test]
@@ -399,7 +411,11 @@ fn records_failure() -> error_stack::Report<KernelError> {
 }
 
 impl AssuranceRecords for FailingRecords {
-    async fn permit_record(&self, _: &str) -> error_stack::Result<AdminEntryRecord, KernelError> {
+    async fn permit_record(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> error_stack::Result<AdminEntryRecord, KernelError> {
         if self.permit_record_fails {
             return Err(records_failure());
         }
@@ -415,44 +431,84 @@ impl AssuranceRecords for FailingRecords {
 }
 
 /// A working identity provider in front of the records under test.
-struct Deps(FailingRecords);
+struct Deps<R = FailingRecords>(R);
 
-impl AssuranceSessionReader for Deps {
+impl<R: Send + Sync + 'static> AssuranceSessionReader for Deps<R> {
     async fn read_session(&self, _: &str) -> Result<Option<AssuranceSession>, UpstreamError> {
         Ok(None)
     }
 }
 
-impl IdentityCredentialReader for Deps {
+impl<R: Send + Sync + 'static> IdentityCredentialReader for Deps<R> {
     async fn read_credentials(&self, _: &str) -> Result<IdentityCredentials, UpstreamError> {
         Ok(passkey())
     }
 }
 
-impl DependOnAssuranceSessionReader for Deps {
+impl<R: Send + Sync + 'static> DependOnAssuranceSessionReader for Deps<R> {
     type AssuranceSessionReader = Self;
     fn assurance_session_reader(&self) -> &Self {
         self
     }
 }
 
-impl DependOnIdentityCredentialReader for Deps {
+impl<R: Send + Sync + 'static> DependOnIdentityCredentialReader for Deps<R> {
     type IdentityCredentialReader = Self;
     fn identity_credential_reader(&self) -> &Self {
         self
     }
 }
 
-impl DependOnAssuranceRecords for Deps {
-    type AssuranceRecords = FailingRecords;
-    fn assurance_records(&self) -> &FailingRecords {
+impl<R: AssuranceRecords> DependOnAssuranceRecords for Deps<R> {
+    type AssuranceRecords = R;
+    fn assurance_records(&self) -> &R {
         &self.0
     }
 }
 
-impl DependOnReauthWindow for Deps {
+impl<R: Send + Sync> DependOnReauthWindow for Deps<R> {
     fn reauth_window(&self) -> ReauthWindow {
         ReauthWindow::default()
+    }
+}
+
+/// Admits one session of one identity.
+struct OneSession;
+
+impl AssuranceRecords for OneSession {
+    async fn permit_record(
+        &self,
+        identity_id: &str,
+        session_id: &str,
+    ) -> error_stack::Result<AdminEntryRecord, KernelError> {
+        Ok(
+            if (identity_id, session_id) == ("identity-1", "session-1") {
+                AdminEntryRecord::Valid
+            } else {
+                AdminEntryRecord::Absent
+            },
+        )
+    }
+
+    async fn totp_change(&self, _: &str) -> error_stack::Result<TotpChange, KernelError> {
+        Ok(TotpChange::None)
+    }
+}
+
+#[tokio::test]
+async fn the_record_is_asked_for_the_session_under_judgement() {
+    let mut current = session(&[(Code, 0)]);
+    let now = OffsetDateTime::now_utc();
+    current.authenticated_at = Some(now);
+    current.authentication_methods[0].completed_at = Some(now);
+    let deps = Deps(OneSession);
+    for (session_id, entry) in [
+        ("session-1", AdminEntry::Enter),
+        ("session-2", AdminEntry::Reauth),
+    ] {
+        current.session_id = session_id.to_string();
+        let assurance = deps.assess_session(&current, true).await.unwrap();
+        assert_eq!(assurance.admin_entry, Some(entry), "{session_id}");
     }
 }
 

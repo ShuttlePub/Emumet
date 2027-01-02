@@ -9,6 +9,7 @@ mod auth_host;
 mod auth_mail;
 mod block;
 mod domain_control;
+mod first_registration;
 mod follow;
 mod home_link;
 mod image;
@@ -58,10 +59,14 @@ mod registration_gate;
 mod registration_protection;
 mod registration_source;
 mod remote_account;
+mod security_freeze;
 mod signing_key;
 #[cfg(test)]
 mod transaction_manager_tests;
 mod webhook_delivery;
+
+pub use first_registration::PostgresAssuranceRecords;
+pub use security_freeze::PostgresSecurityFreeze;
 
 use crate::database::env;
 use crate::ConvertError;
