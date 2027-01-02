@@ -22,8 +22,8 @@ use kernel::interfaces::auth_assurance::{
     DependOnReauthWindow, DependOnRegisteredIdentifierLookup, ReauthWindow,
 };
 use kernel::interfaces::auth_settings::{
-    DependOnIdentityAdminJudge, DependOnPasskeyCredentialReader, DependOnSecurityFreeze,
-    IdentityAdminJudge,
+    DependOnIdentityAdminJudge, DependOnPasskeyCredentialReader, DependOnSecondStepRemover,
+    DependOnSecurityFreeze, DependOnTotpRegistrationReader, IdentityAdminJudge,
 };
 use kernel::interfaces::config::{
     DependOnHydraAuthorizeEndpoint, DependOnPublicBaseUrl, HydraAuthorizeEndpoint, PublicBaseUrl,
@@ -622,6 +622,20 @@ impl DependOnAssuranceRecords for AppModule {
 impl DependOnPasskeyCredentialReader for AppModule {
     type PasskeyCredentialReader = KratosAdminClient;
     fn passkey_credential_reader(&self) -> &Self::PasskeyCredentialReader {
+        &self.kratos_admin_client
+    }
+}
+
+impl DependOnTotpRegistrationReader for AppModule {
+    type TotpRegistrationReader = KratosAdminClient;
+    fn totp_registration_reader(&self) -> &Self::TotpRegistrationReader {
+        &self.kratos_admin_client
+    }
+}
+
+impl DependOnSecondStepRemover for AppModule {
+    type SecondStepRemover = KratosAdminClient;
+    fn second_step_remover(&self) -> &Self::SecondStepRemover {
         &self.kratos_admin_client
     }
 }

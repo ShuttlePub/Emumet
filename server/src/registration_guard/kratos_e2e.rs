@@ -1819,3 +1819,199 @@ async fn real_kratos_settings_first_registration() {
     assert_eq!(holder["admin_entry"], "reauth", "{holder}");
     println!("D15 ss6a_second_session_refused ok");
 }
+
+// ---- SS-6b: the recovery codes and the removal of the second step (E6a). ----
+
+/// The recovery codes a settings flow shows after `lookup_secret_regenerate`, sorted.
+async fn new_codes(app: &Harness, settings: &Flow) -> Vec<String> {
+    let generated = submitted(
+        app,
+        settings,
+        json!({"method": "lookup_secret", "lookup_secret_regenerate": true}),
+    )
+    .await;
+    let mut codes: Vec<String> = generated["ui"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["attributes"]["id"] == "lookup_secret_codes")
+        .and_then(|node| node["attributes"]["text"]["context"]["secrets"].as_array())
+        .expect("recovery codes")
+        .iter()
+        .map(|secret| secret["text"].as_str().unwrap().to_string())
+        .collect();
+    codes.sort();
+    codes
+}
+
+async fn confirm_codes(app: &Harness, settings: &Flow) -> (Http, Value) {
+    app.submit(
+        settings,
+        json!({"method": "lookup_secret", "lookup_secret_confirm": true}),
+    )
+    .await
+}
+
+/// `(code, used)` of the recovery codes the admin API has, sorted; `None` without the credential.
+async fn stored_codes(app: &Harness, identity: &str) -> Option<Vec<(String, bool)>> {
+    let body: Value = app
+        .http
+        .get(format!(
+            "{ADMIN}/admin/identities/{identity}?include_credential=lookup_secret"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let lookup = body["credentials"].get("lookup_secret")?;
+    let mut codes: Vec<(String, bool)> = lookup["config"]["recovery_codes"]
+        .as_array()
+        .expect("recovery codes")
+        .iter()
+        .map(|code| {
+            let used = code["used_at"].as_str().is_some_and(|at| !at.is_empty());
+            (code["code"].as_str().unwrap().to_string(), used)
+        })
+        .collect();
+    codes.sort();
+    Some(codes)
+}
+
+fn unused(codes: &[String]) -> Vec<(String, bool)> {
+    codes.iter().map(|code| (code.clone(), false)).collect()
+}
+
+async fn whoami(client: &reqwest::Client) -> Value {
+    client
+        .get(format!("{PUBLIC}/sessions/whoami"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+async fn second_step_flow(client: &reqwest::Client) -> reqwest::Response {
+    client
+        .get(format!("{PUBLIC}/self-service/login/browser?aal=aal2"))
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .unwrap()
+}
+
+/// A new code login, which does not verify while there are recovery codes, and then one of them on
+/// the same session, which does.
+async fn verify_with_a_recovery_code(app: &Harness, email: &str, code: &str) -> reqwest::Client {
+    let client = browser_code_login(app, email).await;
+    assert_eq!(
+        whoami(&client).await["authenticator_assurance_level"],
+        "aal1"
+    );
+    let (_, holder) = assurance(app, &client).await;
+    assert_eq!(holder["second_step_pending"], true, "{holder}");
+    assert!(holder["verified_until"].is_null(), "{holder}");
+    let response = second_step_flow(&client).await;
+    assert_eq!(response.status(), Http::OK);
+    let flow = Flow {
+        client: client.clone(),
+        json: response.json().await.unwrap(),
+        kind: "login",
+        browser: true,
+    };
+    submitted(
+        app,
+        &flow,
+        json!({"method": "lookup_secret", "lookup_secret": code}),
+    )
+    .await;
+    let (_, holder) = assurance(app, &client).await;
+    assert!(!holder["verified_until"].is_null(), "{holder}");
+    client
+}
+
+/// E2E でだけ保証すること: 実 Kratos でのリカバリーコードの確定の時点 (保存前の hook を通り、session は
+/// `aal2` になるが本人確認にはならない)、登録済みのコードの作り直しによる世代の入れ替え、admin API の
+/// DELETE による削除。
+///
+/// 下位層の対応試験: 規則は `service::auth_settings::tests`、hook の判定は
+/// `auth_mail::settings_hook_tests`、削除の順とやり直しは `route::auth_settings::tests`、
+/// admin API の応答の扱いは `kratos_admin::tests`。
+#[ignore = "dedicated real Kratos fixture; run e2e/registration-enforcement/run.sh"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_kratos_settings_second_step() {
+    let mut app = Harness::start().await;
+    app.set_admins(false);
+    let email = address("second-step");
+    let identity = app.create_identity(&email).await;
+    app.sign_in_as(&identity);
+
+    // (1) Without a second step a code verifies, so the first codes are persisted. The session
+    // becomes `aal2` but does not count as verified again.
+    let client = browser_code_login(&app, &email).await;
+    let signed_in_at = authenticated_at(&client).await;
+    let settings = app.flow_with(client.clone(), "settings", true).await;
+    let first = new_codes(&app, &settings).await;
+    assert_eq!(first.len(), 12);
+    let (status, body) = confirm_codes(&app, &settings).await;
+    assert_eq!(status, Http::OK, "{body}");
+    assert_eq!(stored_codes(&app, &identity).await, Some(unused(&first)));
+    assert_eq!(
+        whoami(&client).await["authenticator_assurance_level"],
+        "aal2"
+    );
+    assert_eq!(authenticated_at(&client).await, signed_in_at);
+    let (_, holder) = assurance(&app, &client).await;
+    assert!(holder["verified_until"].is_null(), "{holder}");
+    println!("D15 ss6b_first_codes_confirmed ok");
+
+    // (2) That session cannot start a second step, so it is verified in a new one.
+    assert_eq!(
+        second_step_flow(&client).await.status(),
+        Http::BAD_REQUEST,
+        "session_already_available"
+    );
+    let client = verify_with_a_recovery_code(&app, &email, &first[0]).await;
+    println!("D15 ss6b_verified_with_a_recovery_code ok");
+
+    // (3) The flow of an identity with codes has no node to make new ones; Kratos takes the
+    // submission all the same. The old codes stay until the confirmation.
+    let settings = app.flow_with(client.clone(), "settings", true).await;
+    let second = new_codes(&app, &settings).await;
+    assert_eq!(second.len(), 12);
+    let mut one_used = unused(&first);
+    one_used[0].1 = true;
+    assert_eq!(stored_codes(&app, &identity).await, Some(one_used));
+    let (status, body) = confirm_codes(&app, &settings).await;
+    assert_eq!(status, Http::OK, "{body}");
+    assert!(second.iter().all(|code| !first.contains(code)));
+    assert_eq!(stored_codes(&app, &identity).await, Some(unused(&second)));
+    println!("D15 ss6b_codes_replaced ok");
+
+    // (4) An admin who has signed in with a code alone cannot replace them.
+    app.set_admins(true);
+    let client = browser_code_login(&app, &email).await;
+    let settings = app.flow_with(client.clone(), "settings", true).await;
+    new_codes(&app, &settings).await;
+    let (status, body) = confirm_codes(&app, &settings).await;
+    assert_verify_again(status, &body);
+    assert_eq!(stored_codes(&app, &identity).await, Some(unused(&second)));
+    println!("D15 ss6b_unverified_admin_refused ok");
+
+    // (5) Verified again as a general identity, it removes the second step; there is no
+    // authenticator app, which counts as removed.
+    app.set_admins(false);
+    let client = verify_with_a_recovery_code(&app, &email, &second[0]).await;
+    let response = client
+        .post(format!("{APP}/api/v1/auth/settings/second-step/delete"))
+        .bearer_auth(&app.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), Http::NO_CONTENT);
+    assert_eq!(stored_codes(&app, &identity).await, None);
+    println!("D15 ss6b_second_step_removed ok");
+}

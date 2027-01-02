@@ -19,10 +19,23 @@ COURIER_BODY = "file:///etc/config/kratos/courier.jsonnet"
 COURIER_URL_PLACEHOLDER = "http://127.0.0.1:8082/courier/messages"
 PLACEHOLDER = "__EMUMET_REGISTRATION_GUARD_BEARER__"
 COURIER_PLACEHOLDER = "__EMUMET_AUTH_MAIL_COURIER_BEARER__"
-SETTINGS_HOOK_BODY = "file:///etc/config/kratos/settings-hook-passkey.jsonnet"
 SETTINGS_HOOK_URL_PLACEHOLDER = "http://127.0.0.1:8082/auth-settings/hook"
 # The second hook, called after the change is persisted, is the first one's address plus this.
 SETTINGS_HOOK_PERSISTED_SUFFIX = "/persisted"
+# The hooks of each settings method, in order: (address suffix, response.parse).
+# Kratos runs a hook that parses the response before it persists and any other one after.
+SETTINGS_BEFORE = ("", True)
+SETTINGS_AFTER = (SETTINGS_HOOK_PERSISTED_SUFFIX, False)
+SETTINGS_HOOKS = {
+    "passkey": (SETTINGS_BEFORE, SETTINGS_AFTER),
+    "totp": (SETTINGS_BEFORE, SETTINGS_AFTER),
+    "lookup_secret": (SETTINGS_BEFORE,),
+}
+SETTINGS_HOOK_BODIES = {
+    "passkey": "file:///etc/config/kratos/settings-hook-passkey.jsonnet",
+    "totp": "file:///etc/config/kratos/settings-hook-totp.jsonnet",
+    "lookup_secret": "file:///etc/config/kratos/settings-hook-lookup-secret.jsonnet",
+}
 SETTINGS_HOOK_PLACEHOLDER = "__EMUMET_AUTH_SETTINGS_HOOK_BEARER__"
 REGISTRATION_METHODS = {"code", "passkey"}
 DISABLED_METHODS = {"password", "oidc", "webauthn", "link", "profile"}
@@ -54,27 +67,29 @@ def guard_hook(hook, method):
 
 
 def settings_hooks(flows):
-    """A passkey change is persisted only after Emumet judged it, and Emumet is told afterwards.
+    """A credential change is persisted only after Emumet judged it; Emumet is also told when a
+    passkey or an authenticator app has been persisted.
 
-    Kratos runs a hook that parses the response before it persists and any other one after.
+    Returns the hook configurations with the address suffix of each.
     """
     after = flows["settings"]["after"]
-    if set(after) != {"passkey"} or set(after["passkey"]) != {"hooks"}:
-        raise ValueError("settings after hooks must be exactly the passkey hooks")
-    hooks = after["passkey"]["hooks"]
-    expected = [(SETTINGS_HOOK_URL_PLACEHOLDER, True),
-                (SETTINGS_HOOK_URL_PLACEHOLDER + SETTINGS_HOOK_PERSISTED_SUFFIX, False)]
-    if len(hooks) != len(expected):
-        raise ValueError("settings requires the hooks before and after persisting")
-    for hook, (url, parse) in zip(hooks, expected):
-        config = hook["config"]
-        if (hook["hook"] != "web_hook" or config["method"] != "POST"
-                or config["url"] != url
-                or config["body"] != SETTINGS_HOOK_BODY
-                or config["response"] != {"parse": parse, "ignore": False}
-                or config["auth"] != api_key(SETTINGS_HOOK_PLACEHOLDER)):
-            raise ValueError("settings hook contract changed")
-    return [hook["config"] for hook in hooks]
+    if set(after) != set(SETTINGS_HOOKS) or any(set(after[name]) != {"hooks"} for name in after):
+        raise ValueError("settings after hooks must be exactly those of passkey, totp and lookup_secret")
+    configs = []
+    for name, expected in SETTINGS_HOOKS.items():
+        hooks = after[name]["hooks"]
+        if len(hooks) != len(expected):
+            raise ValueError("settings requires the hooks before and after persisting")
+        for hook, (suffix, parse) in zip(hooks, expected):
+            config = hook["config"]
+            if (hook["hook"] != "web_hook" or config["method"] != "POST"
+                    or config["url"] != SETTINGS_HOOK_URL_PLACEHOLDER + suffix
+                    or config["body"] != SETTINGS_HOOK_BODIES[name]
+                    or config["response"] != {"parse": parse, "ignore": False}
+                    or config["auth"] != api_key(SETTINGS_HOOK_PLACEHOLDER)):
+                raise ValueError("settings hook contract changed")
+            configs.append((config, suffix))
+    return configs
 
 
 def validate_methods(methods):
@@ -154,10 +169,8 @@ def render(config, secret, hook_url, courier_secret, courier_url,
     for hook in validate_contract(config):
         hook["url"] = hook_url
         hook["auth"]["config"]["value"] = "Bearer " + secret
-    before, persisted = settings_hooks(config["selfservice"]["flows"])
-    before["url"] = settings_url
-    persisted["url"] = settings_url + SETTINGS_HOOK_PERSISTED_SUFFIX
-    for settings in (before, persisted):
+    for settings, suffix in settings_hooks(config["selfservice"]["flows"]):
+        settings["url"] = settings_url + suffix
         settings["auth"]["config"]["value"] = "Bearer " + settings_secret
     request = config["courier"]["http"]["request_config"]
     request["url"] = courier_url

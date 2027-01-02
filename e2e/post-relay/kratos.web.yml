@@ -79,6 +79,77 @@
                 }
               }
             ]
+          },
+          "totp": {
+            "hooks": [
+              {
+                "hook": "web_hook",
+                "config": {
+                  "url": "http://127.0.0.1:8082/auth-settings/hook",
+                  "method": "POST",
+                  "auth": {
+                    "type": "api_key",
+                    "config": {
+                      "name": "Authorization",
+                      "value": "Bearer post-relay-e2e-settings-hook-fixture-not-a-secret",
+                      "in": "header"
+                    }
+                  },
+                  "body": "file:///etc/e2e/settings-hook-totp.jsonnet",
+                  "response": {
+                    "parse": true,
+                    "ignore": false
+                  },
+                  "emit_analytics_event": false
+                }
+              },
+              {
+                "hook": "web_hook",
+                "config": {
+                  "url": "http://127.0.0.1:8082/auth-settings/hook/persisted",
+                  "method": "POST",
+                  "auth": {
+                    "type": "api_key",
+                    "config": {
+                      "name": "Authorization",
+                      "value": "Bearer post-relay-e2e-settings-hook-fixture-not-a-secret",
+                      "in": "header"
+                    }
+                  },
+                  "body": "file:///etc/e2e/settings-hook-totp.jsonnet",
+                  "response": {
+                    "parse": false,
+                    "ignore": false
+                  },
+                  "emit_analytics_event": false
+                }
+              }
+            ]
+          },
+          "lookup_secret": {
+            "hooks": [
+              {
+                "hook": "web_hook",
+                "config": {
+                  "url": "http://127.0.0.1:8082/auth-settings/hook",
+                  "method": "POST",
+                  "auth": {
+                    "type": "api_key",
+                    "config": {
+                      "name": "Authorization",
+                      "value": "Bearer post-relay-e2e-settings-hook-fixture-not-a-secret",
+                      "in": "header"
+                    }
+                  },
+                  "body": "file:///etc/e2e/settings-hook-lookup-secret.jsonnet",
+                  "response": {
+                    "parse": true,
+                    "ignore": false
+                  },
+                  "emit_analytics_event": false
+                }
+              }
+            ]
           }
         }
       },

@@ -1,6 +1,6 @@
 //! The authentication settings routes used by the BFF. The contract is `docs/auth-settings.md`.
 
-use crate::api::{AuthSettingsApi, PasskeyAuthorizeError, SecurityError};
+use crate::api::{AuthSettingsApi, SecurityError, SettingsAuthorizeError};
 use crate::auth::AuthClaims;
 use crate::handler::AppModule;
 use crate::problem::Problem;
@@ -10,7 +10,7 @@ use crate::schema::auth_settings::{
     PasskeyResponse, SecurityResponse,
 };
 use application::service::auth_assurance::AssuranceError;
-use application::service::auth_settings::{PasskeyChangeError, ProposedPasskey};
+use application::service::auth_settings::{ProposedPasskey, SettingsChangeError};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -23,31 +23,34 @@ fn invalid_op() -> Problem {
     Problem::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_op")
 }
 
-fn change_refusal(error: PasskeyChangeError) -> Problem {
+fn change_refusal(error: SettingsChangeError) -> Problem {
     match error {
-        PasskeyChangeError::Frozen => Problem::new(StatusCode::CONFLICT, "frozen"),
-        PasskeyChangeError::ReauthRequired => {
+        SettingsChangeError::Frozen => Problem::new(StatusCode::CONFLICT, "frozen"),
+        SettingsChangeError::ReauthRequired => {
             Problem::new(StatusCode::FORBIDDEN, "reauth_required")
         }
-        PasskeyChangeError::ReloginRequired => {
+        SettingsChangeError::ReloginRequired => {
             Problem::new(StatusCode::FORBIDDEN, "relogin_required")
         }
-        PasskeyChangeError::StateChanged => Problem::new(StatusCode::CONFLICT, "state_changed"),
-        PasskeyChangeError::InvalidName => {
+        SettingsChangeError::StateChanged => Problem::new(StatusCode::CONFLICT, "state_changed"),
+        SettingsChangeError::AdminSecondStepRequired => {
+            Problem::new(StatusCode::CONFLICT, "admin_second_step_required")
+        }
+        SettingsChangeError::InvalidName => {
             Problem::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_name")
         }
-        PasskeyChangeError::InvalidCredentialId => invalid_op(),
-        PasskeyChangeError::CredentialExists => {
+        SettingsChangeError::InvalidCredentialId => invalid_op(),
+        SettingsChangeError::CredentialExists => {
             Problem::new(StatusCode::CONFLICT, "credential_exists")
         }
-        PasskeyChangeError::Unavailable => refusal(AssuranceError::Unavailable),
+        SettingsChangeError::Unavailable => refusal(AssuranceError::Unavailable),
     }
 }
 
-fn authorize_refusal(error: PasskeyAuthorizeError) -> Problem {
+fn authorize_refusal(error: SettingsAuthorizeError) -> Problem {
     match error {
-        PasskeyAuthorizeError::Assurance(error) => refusal(error),
-        PasskeyAuthorizeError::Passkey(error) => change_refusal(error),
+        SettingsAuthorizeError::Assurance(error) => refusal(error),
+        SettingsAuthorizeError::Change(error) => change_refusal(error),
     }
 }
 
@@ -97,10 +100,41 @@ pub(crate) async fn post_settings_authorize(
             api.authorize_passkey_remove(claims, &cookie, &credential_id)
                 .await
         }
+        (AuthSettingsOperation::TotpAdd, None, None) => {
+            api.authorize_totp_add(claims, &cookie).await
+        }
+        (AuthSettingsOperation::RecoveryCodes, None, None) => {
+            api.authorize_recovery_codes(claims, &cookie).await
+        }
         _ => return Err(invalid_op()),
     }
     .map_err(authorize_refusal)?;
     Ok(Json(AuthSettingsAuthorizeResponse {}))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/settings/second-step/delete",
+    description = "Removes the caller's recovery codes and authenticator app. The `ory_kratos_session` cookie must belong to the identity of the access token. After a 503 the same request removes what is left.",
+    responses(
+        (status = 204, description = "Neither is set up any more"),
+        (status = 401, description = "Missing or invalid access token"),
+        (status = 403, description = "`reauth_required`, `identity_session_missing` or `subject_mismatch`"),
+        (status = 409, description = "`frozen`, `admin_second_step_required` or `state_changed`"),
+        (status = 503, description = "Nothing can be judged or an upstream failed"),
+    ),
+    security(("bearer_auth" = [])),
+    tag = "Auth",
+)]
+pub(crate) async fn post_second_step_delete(
+    Extension(claims): Extension<AuthClaims>,
+    State(api): State<AuthSettingsApi>,
+    headers: HeaderMap,
+) -> Result<StatusCode, Problem> {
+    api.remove_second_step(claims, &cookie_header(&headers))
+        .await
+        .map_err(authorize_refusal)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[utoipa::path(
@@ -126,7 +160,7 @@ pub(crate) async fn get_security(
         .await
         .map_err(|error| match error {
             SecurityError::Assurance(error) => refusal(error),
-            SecurityError::Passkeys(_) => refusal(AssuranceError::Unavailable),
+            SecurityError::Credentials(_) => refusal(AssuranceError::Unavailable),
         })?;
     let passkeys = security
         .passkeys
@@ -147,6 +181,11 @@ pub(crate) async fn get_security(
         is_admin: security.is_admin,
         passkeys,
         has_totp: security.has_totp,
+        totp_registered_at: security
+            .totp_registered_at
+            .map(|at| at.format(&Rfc3339))
+            .transpose()
+            .map_err(|_| refusal(AssuranceError::Unavailable))?,
         recovery_codes_left: security.recovery_codes_left,
     }))
 }
@@ -158,6 +197,10 @@ pub trait AuthSettingsRouter {
 impl AuthSettingsRouter for Router<AppModule> {
     fn route_auth_settings(self) -> Self {
         self.route("/auth/settings/authorize", post(post_settings_authorize))
+            .route(
+                "/auth/settings/second-step/delete",
+                post(post_second_step_delete),
+            )
             .route("/auth/security", get(get_security))
     }
 }

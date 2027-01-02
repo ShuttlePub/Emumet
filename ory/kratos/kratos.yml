@@ -123,6 +123,77 @@
                 }
               }
             ]
+          },
+          "totp": {
+            "hooks": [
+              {
+                "hook": "web_hook",
+                "config": {
+                  "url": "http://127.0.0.1:8082/auth-settings/hook",
+                  "method": "POST",
+                  "auth": {
+                    "type": "api_key",
+                    "config": {
+                      "name": "Authorization",
+                      "value": "__EMUMET_AUTH_SETTINGS_HOOK_BEARER__",
+                      "in": "header"
+                    }
+                  },
+                  "body": "file:///etc/config/kratos/settings-hook-totp.jsonnet",
+                  "response": {
+                    "parse": true,
+                    "ignore": false
+                  },
+                  "emit_analytics_event": false
+                }
+              },
+              {
+                "hook": "web_hook",
+                "config": {
+                  "url": "http://127.0.0.1:8082/auth-settings/hook/persisted",
+                  "method": "POST",
+                  "auth": {
+                    "type": "api_key",
+                    "config": {
+                      "name": "Authorization",
+                      "value": "__EMUMET_AUTH_SETTINGS_HOOK_BEARER__",
+                      "in": "header"
+                    }
+                  },
+                  "body": "file:///etc/config/kratos/settings-hook-totp.jsonnet",
+                  "response": {
+                    "parse": false,
+                    "ignore": false
+                  },
+                  "emit_analytics_event": false
+                }
+              }
+            ]
+          },
+          "lookup_secret": {
+            "hooks": [
+              {
+                "hook": "web_hook",
+                "config": {
+                  "url": "http://127.0.0.1:8082/auth-settings/hook",
+                  "method": "POST",
+                  "auth": {
+                    "type": "api_key",
+                    "config": {
+                      "name": "Authorization",
+                      "value": "__EMUMET_AUTH_SETTINGS_HOOK_BEARER__",
+                      "in": "header"
+                    }
+                  },
+                  "body": "file:///etc/config/kratos/settings-hook-lookup-secret.jsonnet",
+                  "response": {
+                    "parse": true,
+                    "ignore": false
+                  },
+                  "emit_analytics_event": false
+                }
+              }
+            ]
           }
         }
       },

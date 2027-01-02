@@ -174,6 +174,39 @@ class RegistrationKratosConfigTests(unittest.TestCase):
             self.rejected(config + ["auth", "config", "value"], "Bearer fixed")
             self.rejected(config + ["auth"], delete=True)
 
+    def test_every_settings_method_keeps_exactly_its_hooks(self):
+        after = ["selfservice", "flows", "settings", "after"]
+        settings = self.config["selfservice"]["flows"]["settings"]["after"]
+        self.assertEqual(
+            {name: [(hook["config"]["url"], hook["config"]["response"]["parse"])
+                    for hook in entry["hooks"]] for name, entry in settings.items()},
+            {"passkey": [(SETTINGS_URL, True), (SETTINGS_URL + "/persisted", False)],
+             "totp": [(SETTINGS_URL, True), (SETTINGS_URL + "/persisted", False)],
+             "lookup_secret": [(SETTINGS_URL, True)]})
+        bodies = {"passkey": "passkey", "totp": "totp", "lookup_secret": "lookup-secret"}
+        for name, entry in settings.items():
+            hooks = entry["hooks"]
+            self.rejected(after + [name], delete=True)
+            self.rejected(after + [name, "hooks"], [])
+            self.rejected(after + [name, "hooks"], hooks + [hooks[-1]])
+            for index, hook in enumerate(hooks):
+                request = after + [name, "hooks", index, "config"]
+                url = hook["config"]["url"]
+                parse = hook["config"]["response"]["parse"]
+                self.assertEqual(
+                    hook["config"]["body"],
+                    "file:///etc/config/kratos/settings-hook-%s.jsonnet" % bodies[name])
+                for wrong in [url + "/other", url.replace("8082", "8083")]:
+                    self.rejected(request + ["url"], wrong)
+                for other in set(bodies) - {name}:
+                    self.rejected(
+                        request + ["body"],
+                        "file:///etc/config/kratos/settings-hook-%s.jsonnet" % bodies[other])
+                for key in ["url", "body", "response", "auth", "method"]:
+                    self.rejected(request + [key], delete=True)
+                self.rejected(request + ["response", "parse"], not parse)
+                self.rejected(request + ["response", "ignore"], True)
+
     def test_the_post_relay_web_config_only_adds_the_settings_hook(self):
         directory = ROOT / "e2e/post-relay"
         fixture = json.loads((directory / "kratos.yml").read_text())
@@ -181,13 +214,12 @@ class RegistrationKratosConfigTests(unittest.TestCase):
         added = web["selfservice"]["flows"]["settings"].pop("after")
         self.assertEqual(web, fixture)
         expected = copy.deepcopy(self.config["selfservice"]["flows"]["settings"]["after"])
-        for hook, url in zip(expected["passkey"]["hooks"],
-                             [SETTINGS_URL, SETTINGS_URL + "/persisted"], strict=True):
-            request = hook["config"]
-            request["auth"]["config"]["value"] = (
-                "Bearer post-relay-e2e-settings-hook-fixture-not-a-secret")
-            request["body"] = "file:///etc/e2e/settings-hook-passkey.jsonnet"
-            self.assertEqual(request["url"], url)
+        for entry in expected.values():
+            for hook in entry["hooks"]:
+                request = hook["config"]
+                request["auth"]["config"]["value"] = (
+                    "Bearer post-relay-e2e-settings-hook-fixture-not-a-secret")
+                request["body"] = request["body"].replace("/etc/config/kratos/", "/etc/e2e/")
         self.assertEqual(added, expected)
 
     def test_secrets_are_rendered_only_in_copy_and_transport_is_restricted(self):
@@ -195,9 +227,10 @@ class RegistrationKratosConfigTests(unittest.TestCase):
                              ("https://guard.internal/registration/pre-persist",
                               "https://mail.internal/courier/messages")]:
             config = render(self.config, KEY, url, COURIER_KEY, courier, SETTINGS_KEY)
-            settings = config["selfservice"]["flows"]["settings"]["after"]["passkey"]["hooks"]
-            self.assertEqual([hook["config"]["url"] for hook in settings],
-                             [SETTINGS_URL, SETTINGS_URL + "/persisted"])
+            settings = [hook for entry in
+                        config["selfservice"]["flows"]["settings"]["after"].values()
+                        for hook in entry["hooks"]]
+            self.assertEqual(len(settings), 5)
             for hook in settings:
                 self.assertEqual(hook["config"]["auth"]["config"]["value"],
                                  "Bearer " + SETTINGS_KEY)
@@ -214,14 +247,17 @@ class RegistrationKratosConfigTests(unittest.TestCase):
             self.config["courier"]["http"]["request_config"]["auth"]["config"]["value"],
             COURIER_PLACEHOLDER)
 
-        for hook in self.config["selfservice"]["flows"]["settings"]["after"]["passkey"]["hooks"]:
-            self.assertEqual(hook["config"]["auth"]["config"]["value"], SETTINGS_HOOK_PLACEHOLDER)
+        for entry in self.config["selfservice"]["flows"]["settings"]["after"].values():
+            for hook in entry["hooks"]:
+                self.assertEqual(
+                    hook["config"]["auth"]["config"]["value"], SETTINGS_HOOK_PLACEHOLDER)
         remote = "https://emumet.internal/auth-settings/hook"
         config = render(self.config, KEY, HOOK_URL, COURIER_KEY, COURIER_URL, SETTINGS_KEY, remote)
         self.assertEqual(
-            [hook["config"]["url"] for hook in
-             config["selfservice"]["flows"]["settings"]["after"]["passkey"]["hooks"]],
-            [remote, remote + "/persisted"])
+            {name: [hook["config"]["url"] for hook in entry["hooks"]] for name, entry in
+             config["selfservice"]["flows"]["settings"]["after"].items()},
+            {"passkey": [remote, remote + "/persisted"], "totp": [remote, remote + "/persisted"],
+             "lookup_secret": [remote]})
 
         def refused(secret=KEY, url=HOOK_URL, courier_secret=COURIER_KEY, courier=COURIER_URL,
                     settings_secret=SETTINGS_KEY, settings=SETTINGS_URL):

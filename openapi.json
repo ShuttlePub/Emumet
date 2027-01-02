@@ -1953,6 +1953,37 @@
         ]
       }
     },
+    "/api/v1/auth/settings/second-step/delete": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "description": "Removes the caller's recovery codes and authenticator app. The `ory_kratos_session` cookie must belong to the identity of the access token. After a 503 the same request removes what is left.",
+        "operationId": "post_second_step_delete",
+        "responses": {
+          "204": {
+            "description": "Neither is set up any more"
+          },
+          "401": {
+            "description": "Missing or invalid access token"
+          },
+          "403": {
+            "description": "`reauth_required`, `identity_session_missing` or `subject_mismatch`"
+          },
+          "409": {
+            "description": "`frozen`, `admin_second_step_required` or `state_changed`"
+          },
+          "503": {
+            "description": "Nothing can be judged or an upstream failed"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/api/v1/images": {
       "post": {
         "tags": [
@@ -4504,7 +4535,9 @@
         "type": "string",
         "enum": [
           "passkey_add",
-          "passkey_remove"
+          "passkey_remove",
+          "totp_add",
+          "recovery_codes"
         ]
       },
       "BanAccountRequest": {
@@ -6359,6 +6392,13 @@
             "format": "int32",
             "description": "Unused recovery codes; `null` without recovery codes.",
             "minimum": 0
+          },
+          "totp_registered_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "RFC 3339; `null` without an authenticator app and when the identity provider has no date."
           }
         }
       },

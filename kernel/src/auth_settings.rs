@@ -2,6 +2,8 @@
 //! `docs/auth-settings.md`.
 //!
 //! * [`PasskeyCredentialReader`] reads the passkeys the identity has now.
+//! * [`TotpRegistrationReader`] reads when the authenticator app was registered.
+//! * [`SecondStepRemover`] removes a second step of an identity.
 //! * [`PasskeyNameRepository`] keeps the names the user gave them; the identity provider has no
 //!   place for one.
 //! * [`IdentityAdminJudge`] answers whether an identity is an instance admin for a caller that has
@@ -81,6 +83,39 @@ pub trait PasskeyCredentialReader: Send + Sync + 'static {
         &self,
         identity_id: &str,
     ) -> impl Future<Output = Result<Vec<PasskeyCredential>, UpstreamError>> + Send;
+}
+
+pub trait TotpRegistrationReader: Send + Sync + 'static {
+    /// `None` without an authenticator app, and when the identity provider has no date for it. The
+    /// secret of the app is not asked for.
+    fn totp_registered_at(
+        &self,
+        identity_id: &str,
+    ) -> impl Future<Output = Result<Option<OffsetDateTime>, UpstreamError>> + Send;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecondStepCredential {
+    LookupSecret,
+    Totp,
+}
+
+impl SecondStepCredential {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LookupSecret => "lookup_secret",
+            Self::Totp => "totp",
+        }
+    }
+}
+
+pub trait SecondStepRemover: Send + Sync + 'static {
+    /// A credential the identity does not have counts as removed. An unknown identity is an error.
+    fn remove_second_step(
+        &self,
+        identity_id: &str,
+        credential: SecondStepCredential,
+    ) -> impl Future<Output = Result<(), UpstreamError>> + Send;
 }
 
 pub trait PasskeyNameRepository: Sync + Send + 'static {
@@ -213,6 +248,16 @@ pub trait DependOnSecurityFreeze: Send + Sync {
 pub trait DependOnPasskeyCredentialReader: Send + Sync {
     type PasskeyCredentialReader: PasskeyCredentialReader;
     fn passkey_credential_reader(&self) -> &Self::PasskeyCredentialReader;
+}
+
+pub trait DependOnTotpRegistrationReader: Send + Sync {
+    type TotpRegistrationReader: TotpRegistrationReader;
+    fn totp_registration_reader(&self) -> &Self::TotpRegistrationReader;
+}
+
+pub trait DependOnSecondStepRemover: Send + Sync {
+    type SecondStepRemover: SecondStepRemover;
+    fn second_step_remover(&self) -> &Self::SecondStepRemover;
 }
 
 pub trait DependOnPasskeyNameRepository: Sync + Send + DependOnDatabaseConnection {

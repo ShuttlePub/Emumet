@@ -14,7 +14,8 @@
       "registration_guard::kratos_e2e::real_kratos_d15_q01_through_q11",
       "registration_guard::kratos_e2e::real_kratos_q08_smtp_failure",
       "registration_guard::kratos_e2e::real_kratos_settings_first_registration",
-      "registration_guard::kratos_e2e::real_kratos_settings_passkey"
+      "registration_guard::kratos_e2e::real_kratos_settings_passkey",
+      "registration_guard::kratos_e2e::real_kratos_settings_second_step"
     ]
   },
   "post-relay": {

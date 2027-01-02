@@ -1,5 +1,5 @@
-//! SP-1 and SS-1a (the rules) and the order of the passkey list. Fixed clock, production window of
-//! 900 seconds.
+//! SP-1, SS-1a and SS-1b (the rules) and the order of the passkey list. Fixed clock, production
+//! window of 900 seconds.
 
 use super::*;
 use crate::service::auth_assurance::{evaluate_assurance, AssuranceInput};
@@ -82,7 +82,7 @@ fn add_rule(
     credentials: IdentityCredentials,
     is_admin: bool,
     age: Duration,
-) -> PasskeyAddRule {
+) -> AddRule {
     judge_passkey_add(
         &assurance(methods, credentials, is_admin, age),
         T0,
@@ -91,10 +91,10 @@ fn add_rule(
     )
 }
 
-const VERIFIED: PasskeyAddRule = PasskeyAddRule::Allow {
+const VERIFIED: AddRule = AddRule::Allow {
     first_registration: None,
 };
-const FIRST: PasskeyAddRule = PasskeyAddRule::Allow {
+const FIRST: AddRule = AddRule::Allow {
     first_registration: Some(datetime!(2027-01-01 09:15:00 UTC)),
 };
 
@@ -114,7 +114,7 @@ fn the_first_passkey_of_an_admin_is_allowed_until_the_window_ends() {
         );
         assert_eq!(
             add_rule(methods, nothing(), true, over),
-            PasskeyAddRule::ReloginRequired,
+            AddRule::ReloginRequired,
             "{methods:?}"
         );
     }
@@ -141,21 +141,21 @@ fn only_an_admin_without_any_credential_has_a_first_registration() {
             &["code"],
             passkey(),
             true,
-            PasskeyAddRule::ReauthRequired,
+            AddRule::ReauthRequired,
         ),
         (
             "admin with totp, code",
             &["code"],
             totp(),
             true,
-            PasskeyAddRule::ReauthRequired,
+            AddRule::ReauthRequired,
         ),
         (
             "admin with used up codes, code",
             &["code"],
             used_up,
             true,
-            PasskeyAddRule::ReauthRequired,
+            AddRule::ReauthRequired,
         ),
     ] {
         assert_eq!(
@@ -167,7 +167,7 @@ fn only_an_admin_without_any_credential_has_a_first_registration() {
     // A general identity is never told to log in again.
     assert_eq!(
         add_rule(&["code"], nothing(), false, Duration::seconds(900)),
-        PasskeyAddRule::ReauthRequired
+        AddRule::ReauthRequired
     );
 }
 
@@ -188,7 +188,7 @@ fn an_admin_who_removed_the_last_passkey_may_add_one_until_the_window_of_the_ref
         removal
     ));
     assert_eq!(add(Duration::minutes(2)), FIRST);
-    assert_eq!(add(Duration::minutes(15)), PasskeyAddRule::ReloginRequired);
+    assert_eq!(add(Duration::minutes(15)), AddRule::ReloginRequired);
 }
 
 #[test]
@@ -335,4 +335,258 @@ fn passkeys_are_named_and_ordered_oldest_first() {
             .collect::<Vec<_>>(),
         expected
     );
+}
+
+// ---- SS-1b: the rules of the second step. ----
+
+/// Whether an authenticator app may be added then.
+fn totp_rule(
+    methods: &[&str],
+    credentials: IdentityCredentials,
+    is_admin: bool,
+    age: Duration,
+) -> AddRule {
+    judge_totp_add(
+        &assurance(methods, credentials, is_admin, age),
+        T0,
+        ReauthWindow::default(),
+        T0 + age,
+    )
+}
+
+fn codes(unused: u32) -> IdentityCredentials {
+    IdentityCredentials {
+        unused_lookup_codes: Some(unused),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn the_first_authenticator_app_is_allowed_until_the_window_ends() {
+    let last = Duration::milliseconds(899_999);
+    let over = Duration::seconds(900);
+    assert_eq!(totp_rule(&["code"], nothing(), true, last), FIRST);
+    assert_eq!(
+        totp_rule(&["code"], nothing(), true, over),
+        AddRule::ReloginRequired
+    );
+    // A general identity without a second step, also when it has a passkey and when it has just
+    // removed the second step it signed in with, which no longer verifies it.
+    for (methods, credentials) in [
+        (&["code"][..], nothing()),
+        (&["code"], passkey()),
+        (&["code", "totp"], nothing()),
+    ] {
+        assert_eq!(
+            totp_rule(methods, credentials, false, last),
+            FIRST,
+            "{methods:?} {credentials:?}"
+        );
+        assert_eq!(
+            totp_rule(methods, credentials, false, over),
+            AddRule::ReauthRequired,
+            "{methods:?} {credentials:?}"
+        );
+    }
+}
+
+#[test]
+fn another_authenticator_app_needs_a_verification_and_a_present_one_stops_it() {
+    let age = Duration::seconds(1);
+    for (name, methods, credentials, is_admin, expected) in [
+        (
+            "admin with only a passkey, passkey",
+            &["passkey"][..],
+            passkey(),
+            true,
+            VERIFIED,
+        ),
+        (
+            "admin with only a passkey, code",
+            &["code"],
+            passkey(),
+            true,
+            AddRule::ReauthRequired,
+        ),
+        (
+            "admin with used up codes, code",
+            &["code"],
+            codes(0),
+            true,
+            AddRule::ReauthRequired,
+        ),
+        (
+            "general with codes only, code",
+            &["code"],
+            codes(12),
+            false,
+            AddRule::ReauthRequired,
+        ),
+        (
+            "general with codes only, both",
+            &["code", "lookup_secret"],
+            codes(11),
+            false,
+            VERIFIED,
+        ),
+        (
+            "general with the app",
+            &["code", "totp"],
+            totp(),
+            false,
+            AddRule::AlreadySet,
+        ),
+        (
+            "admin with the app",
+            &["code", "totp"],
+            totp(),
+            true,
+            AddRule::AlreadySet,
+        ),
+    ] {
+        assert_eq!(
+            totp_rule(methods, credentials, is_admin, age),
+            expected,
+            "{name}"
+        );
+    }
+}
+
+/// `registered`: the session holds the record of having registered the app (R_totp). A passkey
+/// record and the record of another session are not one.
+#[test]
+fn the_first_recovery_codes_follow_the_registration_of_the_app() {
+    let age = Duration::seconds(1);
+    let app_and_codes = IdentityCredentials {
+        has_totp: true,
+        unused_lookup_codes: Some(12),
+        ..Default::default()
+    };
+    let app_and_used_up = IdentityCredentials {
+        unused_lookup_codes: Some(0),
+        ..app_and_codes
+    };
+    for (name, methods, credentials, is_admin, registered, expected) in [
+        (
+            "verified",
+            &["code", "totp"][..],
+            totp(),
+            false,
+            false,
+            true,
+        ),
+        ("registered the app", &["code"], totp(), false, true, true),
+        (
+            "admin that registered it",
+            &["code"],
+            totp(),
+            true,
+            true,
+            true,
+        ),
+        (
+            "not registered here",
+            &["code"],
+            totp(),
+            false,
+            false,
+            false,
+        ),
+        (
+            "codes already there",
+            &["code"],
+            app_and_codes,
+            false,
+            true,
+            false,
+        ),
+        (
+            "codes used up",
+            &["code"],
+            app_and_used_up,
+            false,
+            true,
+            false,
+        ),
+        (
+            "codes there, verified",
+            &["code", "lookup_secret"],
+            app_and_codes,
+            false,
+            false,
+            true,
+        ),
+        (
+            "the app is gone again",
+            &["code"],
+            nothing(),
+            true,
+            true,
+            false,
+        ),
+    ] {
+        let assurance = assurance(methods, credentials, is_admin, age);
+        assert_eq!(
+            recovery_codes_allowed(&assurance, registered, T0 + age),
+            expected,
+            "{name}"
+        );
+    }
+    for (credentials, expected) in [
+        (nothing(), false),
+        (passkey(), false),
+        (totp(), true),
+        (codes(0), true),
+    ] {
+        assert_eq!(
+            has_second_step(&assurance(&["code"], credentials, false, age)),
+            expected,
+            "{credentials:?}"
+        );
+    }
+}
+
+#[test]
+fn only_a_verified_general_identity_removes_its_second_step() {
+    let age = Duration::seconds(1);
+    let admin = Err(SettingsChangeError::AdminSecondStepRequired);
+    for (name, methods, credentials, is_admin, expected) in [
+        (
+            "admin, verified",
+            &["code", "totp"][..],
+            totp(),
+            true,
+            admin,
+        ),
+        ("admin without one", &["passkey"], passkey(), true, admin),
+        ("app", &["code", "totp"], totp(), false, Ok(())),
+        (
+            "codes only",
+            &["code", "lookup_secret"],
+            codes(11),
+            false,
+            Ok(()),
+        ),
+        (
+            "app, code alone",
+            &["code"],
+            totp(),
+            false,
+            Err(SettingsChangeError::ReauthRequired),
+        ),
+        (
+            "nothing to remove",
+            &["code"],
+            nothing(),
+            false,
+            Err(SettingsChangeError::StateChanged),
+        ),
+    ] {
+        let assurance = assurance(methods, credentials, is_admin, age);
+        assert_eq!(
+            judge_second_step_removal(&assurance, T0 + age),
+            expected,
+            "{name}"
+        );
+    }
 }
