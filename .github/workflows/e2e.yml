@@ -27,6 +27,7 @@ jobs:
       decided: ${{ steps.changes.outputs.decided }}
       ap: ${{ steps.changes.outputs.ap }}
       post_relay: ${{ steps.changes.outputs.post_relay }}
+      d15: ${{ steps.changes.outputs.d15 }}
       reason: ${{ steps.changes.outputs.reason }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -38,6 +39,11 @@ jobs:
         run: python3 scripts/ci/changes.py
       - name: Tests of the CI tools
         run: python3 -m unittest discover -s scripts/ci/tests -v
+      - name: Validate production method coverage, renderer and suite runner (D15)
+        run: |
+          python3 -m unittest discover -s tools -p test_registration_kratos.py -v
+          python3 -m unittest discover -s tools -p test_suite_runner.py -v
+          python3 tools/check_no_kratos_password.py
       - name: Design concurrency of the workflows (report)
         run: python3 scripts/ci/ci_graph.py --summary
 
@@ -69,17 +75,16 @@ jobs:
 
   registration-enforcement:
     name: Real Kratos registration enforcement (D15)
+    needs: changes
+    if: >-
+      ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success'
+      || needs.changes.outputs.decided != 'true' || needs.changes.outputs.d15 != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Validate production method coverage, renderer and suite runner
-        run: |
-          python3 -m unittest discover -s tools -p test_registration_kratos.py -v
-          python3 -m unittest discover -s tools -p test_suite_runner.py -v
-          python3 tools/check_no_kratos_password.py
       - name: Real Kratos + Emumet routers + PostgreSQL D15 scenarios
         run: bash e2e/registration-enforcement/run.sh
       - name: Dedicated stack logs

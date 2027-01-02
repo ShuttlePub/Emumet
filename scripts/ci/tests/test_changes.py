@@ -17,28 +17,23 @@ import ci_graph  # noqa: E402
 REPO = Path(__file__).resolve().parents[3]
 SCRIPT = REPO / "scripts/ci/changes.py"
 RULES = changes.load(changes.RULES)
-BOTH = {"ap", "post_relay"}
+ALL = set(RULES.suites)
+KEYS = {"key_ops", "key_rotation", "key_5b"}
 NONE = set()
-# Suites of expected-tests.json that have no rule yet: they still start on every pull request, and
-# unit 4a gives them their rules and empties this set.
-WITHOUT_RULE = {"registration-enforcement", "post-relay-conformance", "ap-key-rotation"}
+# Suites of expected-tests.json that may be without a rule.
+WITHOUT_RULE = set()
 
 # One changed file -> the suites it starts.
 TABLE = [
     (NONE, [
         "docs/testing-policy.md", ".github/workflows/lint-and-test.yml", "scripts/ci/ci_graph.py",
-        "tools/check_no_kratos_password.py", "server/tests/post_relay_capacity.rs",
-        "server/tests/key_ops_operational.rs", "driver/tests/aws_rsa.rs",
+        "tools/check_no_kratos_password.py", "tools/test_registration_kratos.py", "tools/test_suite_runner.py",
+        "server/tests/post_relay_capacity.rs", "server/tests/key_ops_operational.rs", "driver/tests/aws_rsa.rs",
+        "e2e/registration-guard/test_runner.py", "e2e/registration-guard/evidence/manifest.json",
         "docs/contracts/link-consent-api/examples/E1.json", "docs/contracts/post-relay-v1-fixtures/x.json",
         "docs/日本語.md",
-        # key lifecycle and registration enforcement: their start conditions are unit 4a
-        "server/tests/key_ops_proof.rs", "server/tests/key_ops_multiprocess.rs",
-        "server/tests/e2e_ap_key_rotation.rs", "driver/tests/rsa3072_k8.rs", "server/tests/key_ops_required.txt",
-        "e2e/key-evidence-summary.sh", ".github/workflows/key-lifecycle.yml", "e2e/key-rotation-required.txt",
-        "e2e/key-relay-required.txt", "e2e/registration-enforcement/run.sh",
-        "tools/render_registration_kratos.py", "tools/test_registration_kratos.py",
     ]),
-    (BOTH, [
+    (ALL, [
         "Cargo.lock", "Cargo.toml", "server/Cargo.toml", "rust-toolchain.toml", "scripts/ci/paths.toml",
         "scripts/ci/changes.py", "kernel/src/entity/account.rs", "migrations/x.sql", "ory/kratos/kratos.yml",
         "docker-entrypoint-initdb.d/x.sql", "compose.yml", "compose.ap-e2e.yml", "server/tests/support.rs",
@@ -51,19 +46,38 @@ TABLE = [
         "application/src/key_ops/tests/support.rs", "application/src/service/auth_settings/tests.rs",
         "server/src/route/auth_settings_tests.rs", "server/src/auth_mail/settings_hook_tests.rs",
         "driver/src/kratos_admin/tests.rs", "server/src/registration_guard/kratos_e2e.rs",
+        "server/src/registration_guard/kratos_e2e/harness.rs", "driver/src/kratos_admin.rs",
+        "server/src/route/activitypub/profile_inbox.rs", "server/src/route/activitypub/profile_inbox_tests.rs",
+        # SS-6a
+        "server/src/auth_mail/settings_hook.rs", "server/src/route/auth_settings.rs",
+        "application/src/service/auth_settings.rs", "ory/kratos/settings-hook-passkey.jsonnet",
+        "ory/kratos/settings-hook-totp.jsonnet",
     ]),
-    ({"post_relay"}, [
+    ({"d15"}, [
+        "e2e/registration-enforcement/run.sh", "e2e/registration-enforcement/prepare.py",
+        "e2e/registration-enforcement/compose.yml", "tools/render_registration_kratos.py",
+    ]),
+    ({"post_relay", "key_5b"}, [
         "docs/contracts/post-relay-v1.schema.json", "e2e/post-relay/run.sh", "e2e/post-relay/alerts.sql",
         "e2e/post-relay/alerts-sustain.sh", "e2e/post-relay/refusal-alert.sh",
         "e2e/post-relay/capacity-supplier.sh", "e2e/post-relay/compose.yml", "e2e/post-relay/テスト.sh",
+        "e2e/post-relay/kratos.yml", "e2e/post-relay/kratos.web.yml", "e2e/post-relay/hydra.yml",
         "Dockerfile", ".dockerignore", "server/tests/e2e_post_relay/key_conformance.rs",
     ]),
-    ({"ap"}, [
+    ({"ap", "key_rotation"}, [
         "server/tests/e2e_ap_mock.rs", "server/tests/e2e_basic_flow.rs", "server/tests/e2e_ap_iceshrimp.rs",
         "server/tests/e2e_ap_mastodon.rs", "e2e/run-ap-e2e.sh", "e2e/certs/nginx.conf", "e2e/mastodon/x",
         "e2e/iceshrimp/x",
     ]),
-    (BOTH, [".github/workflows/e2e.yml"]),
+    ({"key_ops"}, [
+        "server/tests/key_ops_required.txt", "server/tests/key_ops_proof.rs",
+        "server/tests/key_ops_multiprocess.rs", "driver/tests/rsa3072_k8.rs",
+    ]),
+    ({"key_ops", "key_rotation"}, ["server/tests/e2e_ap_key_rotation.rs"]),
+    (KEYS, ["e2e/key-evidence-summary.sh", ".github/workflows/key-lifecycle.yml"]),
+    ({"key_rotation"}, ["e2e/key-rotation-required.txt"]),
+    ({"key_5b"}, ["e2e/key-relay-required.txt"]),
+    ({"post_relay", "ap", "d15", "key_rotation", "key_5b"}, [".github/workflows/e2e.yml"]),
 ]
 
 
@@ -76,8 +90,9 @@ class DerivationTableTest(unittest.TestCase):
 
     def test_suites_of_several_files_add_up(self):
         selected, reason, matched = RULES.decide(["e2e/run-ap-e2e.sh", "docs/a.md", "e2e/post-relay/run.sh"])
-        self.assertEqual((selected, reason), (BOTH, "paths"))
-        self.assertEqual(matched, {"ap": ["e2e/run-ap-e2e.sh"], "post_relay": ["e2e/post-relay/run.sh"]})
+        self.assertEqual((selected, reason), ({"ap", "post_relay", "key_rotation", "key_5b"}, "paths"))
+        self.assertEqual(matched, {**{name: [] for name in ALL},
+                                   "ap": ["e2e/run-ap-e2e.sh"], "post_relay": ["e2e/post-relay/run.sh"]})
 
 
 class PatternTest(unittest.TestCase):
@@ -238,11 +253,11 @@ class RepositoryTest(unittest.TestCase):
         self.assertNotIn("\r", text)
         lines = text.removesuffix("\n").split("\n")
         self.assertEqual([line.split("=", 1)[0] for line in lines],
-                         ["post_relay", "ap", "suites", "reason", "decided"])
+                         [*RULES.suites, "suites", "reason", "decided"])
         return dict(line.split("=", 1) for line in lines)
 
     def assert_starts(self, outputs, suites, reason):
-        self.assertEqual({name for name in BOTH if outputs[name] == "true"}, suites)
+        self.assertEqual({name for name in ALL if outputs[name] == "true"}, suites)
         self.assertEqual(set(json.loads(outputs["suites"])), suites)
         self.assertEqual((outputs["reason"], outputs["decided"]), (reason, "true"))
 
@@ -252,7 +267,7 @@ class RepositoryTest(unittest.TestCase):
 
     def test_non_ascii_name_of_a_suite(self):
         self.merge(lambda: self.write("e2e/post-relay/テスト.sh"))
-        self.assert_starts(self.outputs(), {"post_relay"}, "paths")
+        self.assert_starts(self.outputs(), {"post_relay", "key_5b"}, "paths")
 
     def test_a_rename_counts_the_old_path(self):
         def rename():
@@ -260,7 +275,7 @@ class RepositoryTest(unittest.TestCase):
             self.git("mv", "e2e/post-relay/a.sh", "docs/a.sh")
 
         self.merge(rename)
-        self.assert_starts(self.outputs(), {"post_relay"}, "paths")
+        self.assert_starts(self.outputs(), {"post_relay", "key_5b"}, "paths")
 
     def test_line_breaks_in_a_path_stay_inside_one_output_line(self):
         for name, escaped in (("a\nb.rs", "a\\nb.rs"), ("a\rdecided=false", "a\\rdecided=false")):
@@ -268,36 +283,36 @@ class RepositoryTest(unittest.TestCase):
                 self.setUp()
                 self.merge(lambda: self.write(f"kernel/src/{name}"))
                 result, _ = self.run_script()
-                self.assert_starts(self.outputs(), BOTH, f"all:kernel/src/{escaped}")
+                self.assert_starts(self.outputs(), ALL, f"all:kernel/src/{escaped}")
                 for line in result.stdout.decode().split("\n"):
                     self.assertFalse(line.startswith(("b.rs", "::")), line)
 
     def test_a_head_that_is_not_a_merge_starts_everything(self):
         self.write("docs/a.md")
         self.commit("one parent")
-        self.assert_starts(self.outputs(), BOTH, "undetermined:not-a-merge-commit")
+        self.assert_starts(self.outputs(), ALL, "undetermined:not-a-merge-commit")
 
     def test_a_git_failure_starts_everything(self):
         outputs = self.outputs(env={"GIT_DIR": str(self.root / "no-repository")})
-        self.assert_starts(outputs, BOTH, "undetermined:git-failed")
+        self.assert_starts(outputs, ALL, "undetermined:git-failed")
 
     def test_a_path_that_is_not_utf8_starts_everything(self):
         self.merge(lambda: self.write(os.fsdecode(b"docs/\xff.md")))
-        self.assert_starts(self.outputs(), BOTH, "undetermined:non-utf8-path")
+        self.assert_starts(self.outputs(), ALL, "undetermined:non-utf8-path")
 
     def test_no_changed_file_starts_everything(self):
         self.merge(lambda: None)
-        self.assert_starts(self.outputs(), BOTH, "undetermined:no-changed-files")
+        self.assert_starts(self.outputs(), ALL, "undetermined:no-changed-files")
 
     def test_other_events_start_everything(self):
         self.merge(lambda: self.write("docs/a.md"))
         for event in ("push", "schedule", "workflow_dispatch"):
-            self.assert_starts(self.outputs(env={"GITHUB_EVENT_NAME": event}), BOTH, "non-pr-event")
+            self.assert_starts(self.outputs(env={"GITHUB_EVENT_NAME": event}), ALL, "non-pr-event")
 
     def test_files_from(self):
         listed = self.root / "files"
         listed.write_bytes(b"e2e/run-ap-e2e.sh\0docs/a.md\0")
-        self.assert_starts(self.outputs("--files-from", str(listed)), {"ap"}, "paths")
+        self.assert_starts(self.outputs("--files-from", str(listed)), {"ap", "key_rotation"}, "paths")
 
     def test_unreadable_rules_decide_nothing(self):
         self.merge(lambda: self.write("docs/a.md"))
@@ -330,15 +345,24 @@ class WorkflowConditionTest(unittest.TestCase):
                 self.assertIs(value, not skipped)
         self.assertIs(ci_graph.evaluate(self.CONDITION % "ap", {}, {"cancelled": True}), False)
 
-    def test_the_e2e_jobs_use_that_condition(self):
-        jobs = ci_graph.load_workflows(REPO)["e2e.yml"]["jobs"]
-        for job, suite in (("e2e", "ap"), ("post-relay", "post_relay")):
-            self.assertEqual(jobs[job]["needs"], "changes")
-            self.assertEqual(" ".join(jobs[job]["if"].split()), self.CONDITION % suite)
-        for job, suite in RULES.suites.items():
-            self.assertIn(job, jobs["changes"]["outputs"])
-            self.assertEqual([entry.split(":")[0] for entry in suite["jobs"]], ["e2e.yml"])
-            self.assertTrue({entry.split(":")[1] for entry in suite["jobs"]} <= set(jobs))
+    def test_each_gated_job_uses_that_condition(self):
+        workflows = ci_graph.load_workflows(REPO)
+        gated = set()
+        for suite, rule in RULES.suites.items():
+            self.assertTrue(rule.get("jobs"), f"{suite} gates no job")
+            for entry in rule["jobs"]:
+                gated.add(entry)
+                with self.subTest(suite=suite, job=entry):
+                    workflow, job = entry.split(":")
+                    jobs = workflows[workflow]["jobs"]
+                    self.assertEqual(jobs[job]["needs"], "changes")
+                    self.assertEqual(" ".join(jobs[job]["if"].split()), self.CONDITION % suite)
+                    for name in (suite, "decided"):
+                        self.assertEqual(jobs["changes"]["outputs"].get(name),
+                                         "${{ steps.changes.outputs.%s }}" % name)
+        for job in workflows["key-lifecycle.yml"]["jobs"]:
+            if job != "changes":
+                self.assertIn(f"key-lifecycle.yml:{job}", gated)
 
 
 if __name__ == "__main__":
