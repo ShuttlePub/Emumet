@@ -11,7 +11,7 @@ code lives in `kernel/src/entity/auth_mail.rs`, `application/src/service/auth_ma
 
 | Variable | Default | Rule |
 | --- | --- | --- |
-| `AUTH_MAIL_COURIER_LISTEN` | `127.0.0.1:8082` | One internal listener for `/courier/messages`, `/auth-mail/permits`, `/auth-mail/registration-sources` and `/auth-mail/registration-notices` (the last two: `docs/auth-assurance.md`), and `/auth-settings/hook` when its secret is set (`docs/auth-settings.md`). Never part of the public router or `openapi.json`. |
+| `AUTH_MAIL_COURIER_LISTEN` | `127.0.0.1:8082` | One internal listener for `/courier/messages`, `/auth-mail/permits`, `/auth-mail/registration-sources` and `/auth-mail/registration-notices` (the last two: `docs/auth-assurance.md`), and `/auth-settings/hook` with `/auth-settings/hook/persisted` when their secret is set (`docs/auth-settings.md`). Never part of the public router or `openapi.json`. |
 | `AUTH_MAIL_COURIER_SECRET` / `_FILE` | none | Exactly one of the two. At least 32 visible ASCII bytes. |
 | `AUTH_MAIL_PERMIT_SECRET` / `_FILE` | none | Same rule. Equal to the courier secret is a configuration error. |
 | `AUTH_MAIL_COURIER_ALLOWED_PEERS` | `127.0.0.1,::1` | Peers allowed on `/courier/messages`. |
