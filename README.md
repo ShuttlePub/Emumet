@@ -28,6 +28,11 @@ PostgreSQL, Redis, Ory Kratos, Ory Hydra, mailpit が起動します。
 cp .env.example .env
 ```
 
+### Git hooks
+
+devShell に入ると、commit・push の前に整形・clippy・OpenAPI の照合を流す hook が入ります。
+動作・打ち切り・飛ばし方・外し方は [docs/git-hooks.md](docs/git-hooks.md)。
+
 ## DB
 
 `podman-compose` で PostgreSQL が起動します。手動起動する場合:

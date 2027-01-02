@@ -47,6 +47,10 @@ cargo test <test_name>
 cargo run -p server
 ```
 
+devShell に入ると Git hooks（pre-commit: rustfmt、pre-push: fmt・clippy・OpenAPI）が入ります。
+時間内に終わらない検査は打ち切られ、CI が判定します。詳細と飛ばし方は
+[docs/git-hooks.md](docs/git-hooks.md)。
+
 ## Required Services
 
 Use `podman-compose up` (or `docker-compose up`) to start all required services:
