@@ -1907,7 +1907,7 @@
         "tags": [
           "Auth"
         ],
-        "description": "Whether the caller may change its authentication settings now. The `ory_kratos_session` cookie must belong to the identity of the access token. With `passkey`, the name is stored for the credential that is about to be submitted. Allowing `passkey_remove` ends the first registrations of the identity.",
+        "description": "Whether the caller may change its authentication settings now. The `ory_kratos_session` cookie must belong to the identity of the access token. With `passkey`, the name is stored for the credential that is about to be submitted.",
         "operationId": "post_settings_authorize",
         "requestBody": {
           "content": {

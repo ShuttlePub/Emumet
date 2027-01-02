@@ -54,7 +54,7 @@ fn authorize_refusal(error: PasskeyAuthorizeError) -> Problem {
 #[utoipa::path(
     post,
     path = "/api/v1/auth/settings/authorize",
-    description = "Whether the caller may change its authentication settings now. The `ory_kratos_session` cookie must belong to the identity of the access token. With `passkey`, the name is stored for the credential that is about to be submitted. Allowing `passkey_remove` ends the first registrations of the identity.",
+    description = "Whether the caller may change its authentication settings now. The `ory_kratos_session` cookie must belong to the identity of the access token. With `passkey`, the name is stored for the credential that is about to be submitted.",
     request_body = AuthSettingsAuthorizeRequest,
     responses(
         (status = 200, body = AuthSettingsAuthorizeResponse),

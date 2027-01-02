@@ -520,6 +520,7 @@ async fn the_persisted_hook_registers_exactly_the_matching_pending_row() {
         .await;
     stack.report(&body.to_string()).await;
     assert_eq!(stack.registrations().await, pending, "whoami");
+    capture.assert_sees("The session of a persisted settings change cannot be read");
 
     stack
         .session(&stack.identity, &["code"], Duration::seconds(1))

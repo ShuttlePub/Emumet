@@ -251,6 +251,13 @@ fn every_admin_entry_value() {
     assert_eq!(permitted.admin_entry, Some(AdminEntry::Enter));
     assert_eq!(permitted.verified_until, None, "a permit only admits");
 
+    let mut nothing_to_enter_with = case(&[(Code, 0)], no_second_step()).admin();
+    nothing_to_enter_with.record = AdminEntryRecord::Valid;
+    assert_eq!(
+        nothing_to_enter_with.judged().admin_entry,
+        Some(AdminEntry::Setup)
+    );
+
     let setup = case(&[(Code, 0)], no_second_step()).admin().judged();
     assert_eq!(setup.admin_entry, Some(AdminEntry::Setup));
 
@@ -262,11 +269,7 @@ fn every_admin_entry_value() {
 }
 
 #[test]
-fn an_admin_without_any_credential_sets_up_whatever_else_counts() {
-    let mut permitted = case(&[(Code, 0)], no_second_step()).admin();
-    permitted.record = AdminEntryRecord::Valid;
-    assert_eq!(permitted.judged().admin_entry, Some(AdminEntry::Setup));
-
+fn an_admin_who_removed_the_last_passkey_sets_up_although_the_history_is_strong() {
     // The last passkey was removed after the session signed in with it.
     let removed = case(&[(Passkey, 0)], no_second_step()).admin().judged();
     assert_eq!(removed.admin_entry, Some(AdminEntry::Setup));
