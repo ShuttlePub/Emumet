@@ -11,7 +11,6 @@ use kernel::interfaces::repository::{is_version_unavailable, is_write_version_ch
 use kernel::prelude::entity::{Nanoid, Profile, ProfileId};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 const A: &[u8] = b"password-a";
 const B: &[u8] = b"password-b";
@@ -178,18 +177,20 @@ async fn a_save_is_refused_until_the_versions_are_initialised_and_goes_through_a
 #[tokio::test]
 async fn no_transaction_is_held_while_a_key_is_generated() {
     let env = Env::new().await;
-    let p = env.process_with(
-        Some(A),
-        None,
-        FixedRawGenerator::slow(Duration::from_millis(600)),
-    );
+    let (generator, generating, release) = FixedRawGenerator::held();
+    let p = env.process_with(Some(A), None, generator);
     p.start().await.unwrap();
     let (_profile, _) = env.seed_profile(&p).await;
 
     let worker = p.clone();
-    let repair = tokio::spawn(async move { worker.ensure_profile_signing_keys().await });
-    let mut samples = 0;
-    while !repair.is_finished() {
+    let mut repair = tokio::spawn(async move { worker.ensure_profile_signing_keys().await });
+    // Every generation is held until it is released, so each look is taken during one.
+    let mut generations = 0;
+    let report = loop {
+        tokio::select! {
+            () = generating.notified() => {}
+            ended = &mut repair => break ended.unwrap().unwrap(),
+        }
         let idle_in_transaction: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
              AND state LIKE 'idle in transaction%'",
@@ -201,11 +202,11 @@ async fn no_transaction_is_held_while_a_key_is_generated() {
             idle_in_transaction, 0,
             "a transaction is open during generation"
         );
-        samples += 1;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(samples >= 5, "the generation was observed {samples} times");
-    assert_eq!(repair.await.unwrap().unwrap().created, 1);
+        generations += 1;
+        release.send(()).unwrap();
+    };
+    assert!(generations >= 1, "no generation was observed");
+    assert_eq!(report.created, 1);
 }
 
 #[test_with::env(DATABASE_URL)]
