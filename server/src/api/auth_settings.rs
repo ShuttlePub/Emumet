@@ -3,15 +3,16 @@ use crate::auth::AuthClaims;
 use crate::handler::AppModule;
 use application::service::auth_assurance::{AssuranceError, SecondStepMethod};
 use application::service::auth_settings::{
-    PasskeyAddError, PasskeyEntry, PasskeySettingsUseCase, PasskeysUnavailable, ProposedPasskey,
+    PasskeyChangeError, PasskeyEntry, PasskeySettingsUseCase, PasskeysUnavailable, ProposedPasskey,
 };
 use axum::extract::FromRef;
+use kernel::interfaces::auth_settings::PasskeyCredentialId;
 use std::sync::Arc;
 
 #[derive(Debug)]
 pub enum PasskeyAuthorizeError {
     Assurance(AssuranceError),
-    Passkey(PasskeyAddError),
+    Passkey(PasskeyChangeError),
 }
 
 #[derive(Debug)]
@@ -53,7 +54,24 @@ impl AuthSettingsApi {
             .await
             .map_err(PasskeyAuthorizeError::Assurance)?;
         self.module
-            .authorize_passkey_add(&session.identity_id, &assurance, proposed)
+            .authorize_passkey_add(&session, &assurance, proposed)
+            .await
+            .map_err(PasskeyAuthorizeError::Passkey)
+    }
+
+    pub async fn authorize_passkey_remove(
+        &self,
+        claims: AuthClaims,
+        cookie_header: &str,
+        credential_id: &PasskeyCredentialId,
+    ) -> Result<(), PasskeyAuthorizeError> {
+        let (session, assurance) = self
+            .assurance
+            .identity_assurance(claims, cookie_header)
+            .await
+            .map_err(PasskeyAuthorizeError::Assurance)?;
+        self.module
+            .authorize_passkey_remove(&session, &assurance, credential_id)
             .await
             .map_err(PasskeyAuthorizeError::Passkey)
     }

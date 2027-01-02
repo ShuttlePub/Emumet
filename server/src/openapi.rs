@@ -222,6 +222,7 @@ impl Modify for SecurityAddon {
         crate::schema::auth_settings::AuthSettingsOperation,
         crate::schema::auth_settings::AuthSettingsAuthorizeRequest,
         crate::schema::auth_settings::ProposedPasskeyRequest,
+        crate::schema::auth_settings::PasskeyRemoveRequest,
         crate::schema::auth_settings::AuthSettingsAuthorizeResponse,
         crate::schema::auth_settings::SecurityResponse,
         crate::schema::auth_settings::PasskeyResponse,

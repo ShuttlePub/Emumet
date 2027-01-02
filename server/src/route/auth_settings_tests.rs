@@ -1,5 +1,5 @@
-//! SP-1 (authorize), SP-2 (the name stored before the submission) and SP-3 (the list) against a fake
-//! Kratos, a fake Keto and the real database.
+//! SP-1 (authorize), SP-2 (the name stored before the submission), SP-3 (the list) and SS-5a
+//! (removal, freeze) against a fake Kratos, a fake Keto and the real database.
 
 use crate::auth::{encode_test_jwt, generate_test_keys, AuthClaims, JwksCache, OidcConfig};
 use crate::handler::AppModule;
@@ -8,9 +8,13 @@ use axum::body::Body;
 use axum::http::Request;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
+use driver::database::isolated_db::IsolatedDatabase;
+use driver::database::PostgresDatabase;
 use http_body_util::BodyExt;
 use kernel::interfaces::auth_settings::{
-    DependOnPasskeyNameRepository, PasskeyCredentialId, PasskeyName, PasskeyNameRepository,
+    DependOnFirstRegistrationRepository, DependOnPasskeyNameRepository, FirstRegistrationMethod,
+    FirstRegistrationRepository, PasskeyCredentialId, PasskeyName, PasskeyNameRepository,
+    PendingFirstRegistration,
 };
 use kernel::interfaces::database::{DatabaseConnection, DependOnDatabaseConnection};
 use serde_json::{json, Value};
@@ -282,12 +286,12 @@ async fn a_passkey_may_be_added_only_after_a_recent_verification() {
             false,
         ),
         (
-            "admin setup",
+            "admin setup, first registration",
             &admin,
             &["code"],
             one_second,
             json!({}),
-            false,
+            true,
         ),
     ] {
         stack.signed_in(methods, age, credentials).await;
@@ -303,6 +307,15 @@ async fn a_passkey_may_be_added_only_after_a_recent_verification() {
     }
     assert!(general.names(&general.subject).await.is_empty());
     assert!(admin.names(&admin.subject).await.is_empty());
+
+    admin
+        .signed_in(&["code"], Duration::minutes(15), json!({}))
+        .await;
+    for body in [options_check(), add("Phone", &raw_id(b"new"))] {
+        let (status, body) = admin.authorize(body).await;
+        assert_eq!((status, &body["code"]), (403, &json!("relogin_required")));
+    }
+    assert!(admin.names(&admin.subject).await.is_empty());
 }
 
 #[test_with::env(DATABASE_URL)]
@@ -317,6 +330,10 @@ async fn authorize_refuses_what_it_cannot_attribute_or_judge() {
         r#"{"op": "passkey_remove"}"#,
         r#"{"op": "passkey_add", "other": 1}"#,
         r#"{"op": "passkey_add", "passkey": {"name": "Phone"}}"#,
+        r#"{"op": "passkey_add", "passkey_remove": {"credential_id": "AQ"}}"#,
+        r#"{"op": "passkey_remove", "passkey": {"credential_id": "AQ", "name": "Phone"}}"#,
+        r#"{"op": "passkey_remove", "passkey_remove": {}}"#,
+        r#"{"op": "passkey_remove", "passkey_remove": {"credential_id": "+/8="}}"#,
         r#"{}"#,
         "not json",
     ] {
@@ -470,6 +487,131 @@ async fn the_name_is_stored_for_a_credential_the_identity_does_not_have_yet() {
         503
     );
     assert_eq!(stack.names(&stack.subject).await, expected);
+}
+
+fn remove(credential_id: &[u8]) -> Value {
+    json!({"op": "passkey_remove", "passkey_remove": {"credential_id": raw_id(credential_id)}})
+}
+
+impl Stack {
+    /// A registered first registration of another session of the caller.
+    async fn registration(&self, database: &PostgresDatabase) {
+        let mut executor = database.connection().await.unwrap();
+        let repository = database.first_registration_repository();
+        let now = OffsetDateTime::now_utc();
+        let pending = PendingFirstRegistration {
+            identity_id: &self.subject,
+            session_id: "another-session",
+            flow_id: "flow",
+            method: FirstRegistrationMethod::Passkey,
+            as_admin: true,
+            expires_at: now + Duration::minutes(15),
+        };
+        repository
+            .insert_pending(&mut executor, &pending, now)
+            .await
+            .unwrap();
+    }
+}
+
+#[test_with::env(DATABASE_URL)]
+#[tokio::test]
+async fn a_removal_is_allowed_to_a_verified_session_and_ends_the_first_registrations() {
+    let iso = IsolatedDatabase::create().await;
+    let mut stack = stack(true).await;
+    stack.module = AppModule::new_for_test_database(
+        iso.database.clone(),
+        "http://localhost:65535".to_string(),
+        stack.kratos.uri(),
+        stack.keto.uri(),
+        "http://localhost:65535".to_string(),
+    )
+    .await
+    .unwrap();
+    stack.registration(&iso.database).await;
+    let registrations = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM auth_first_registrations")
+            .fetch_one(&iso.pool)
+            .await
+            .unwrap()
+    };
+    let sql = |statement: &'static str| {
+        let pool = iso.pool.clone();
+        async move { sqlx::query(statement).execute(&pool).await.unwrap() }
+    };
+    let last = || with_passkeys(&[passkey(b"last", "", "2027-01-01T00:00:00Z")]);
+    let refused = |answer: (u16, Value), status: u16, code: &str, case: &str| {
+        assert_eq!(
+            (answer.0, &answer.1["code"]),
+            (status, &json!(code)),
+            "{case}"
+        );
+    };
+
+    stack
+        .signed_in(&["code"], Duration::seconds(1), last())
+        .await;
+    refused(
+        stack.authorize(remove(b"last")).await,
+        403,
+        "reauth_required",
+        "a code alone",
+    );
+    stack
+        .signed_in(&["passkey"], Duration::seconds(1), last())
+        .await;
+    refused(
+        stack.authorize(remove(b"gone")).await,
+        409,
+        "state_changed",
+        "unknown id",
+    );
+    assert_eq!(registrations().await, 1, "nothing was allowed");
+
+    sqlx::query(
+        "INSERT INTO auth_security_freezes (identity_id, frozen_until) \
+         VALUES ($1, now() + interval '1 hour')",
+    )
+    .bind(&stack.subject)
+    .execute(&iso.pool)
+    .await
+    .unwrap();
+    for body in [options_check(), add("Phone", "AQ"), remove(b"last")] {
+        refused(stack.authorize(body).await, 409, "frozen", "frozen");
+    }
+    assert_eq!(registrations().await, 1);
+    assert!(stack_names(&iso.database, &stack.subject).await.is_empty());
+    sql("DELETE FROM auth_security_freezes").await;
+
+    // The admin's last passkey may be removed.
+    assert_eq!(stack.authorize(remove(b"last")).await, (200, json!({})));
+    assert_eq!(registrations().await, 0);
+
+    sql("ALTER TABLE auth_first_registrations RENAME TO auth_first_registrations_gone").await;
+    refused(
+        stack.authorize(remove(b"last")).await,
+        503,
+        "assurance_unavailable",
+        "records",
+    );
+    sql("ALTER TABLE auth_security_freezes RENAME TO auth_security_freezes_gone").await;
+    for body in [options_check(), remove(b"last")] {
+        refused(
+            stack.authorize(body).await,
+            503,
+            "assurance_unavailable",
+            "freeze",
+        );
+    }
+}
+
+async fn stack_names(database: &PostgresDatabase, identity_id: &str) -> Vec<(String, String)> {
+    let mut executor = database.connection().await.unwrap();
+    database
+        .passkey_name_repository()
+        .find_by_identity(&mut executor, identity_id)
+        .await
+        .unwrap()
 }
 
 #[test_with::env(DATABASE_URL)]

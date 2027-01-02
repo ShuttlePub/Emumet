@@ -5,6 +5,7 @@ use utoipa::ToSchema;
 #[serde(rename_all = "snake_case")]
 pub enum AuthSettingsOperation {
     PasskeyAdd,
+    PasskeyRemove,
 }
 
 // No Debug: carries what the user typed.
@@ -14,6 +15,15 @@ pub struct AuthSettingsAuthorizeRequest {
     pub op: AuthSettingsOperation,
     /// Absent before the options are asked for, present before the credential is submitted.
     pub passkey: Option<ProposedPasskeyRequest>,
+    /// Present with `passkey_remove` and only then.
+    pub passkey_remove: Option<PasskeyRemoveRequest>,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PasskeyRemoveRequest {
+    /// Base64url of 1 to 1023 bytes, as the security list gives it.
+    pub credential_id: String,
 }
 
 #[derive(Deserialize, ToSchema)]

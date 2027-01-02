@@ -6,7 +6,9 @@ use super::*;
 use crate::auth::{
     encode_test_jwt, generate_test_keys, AuthClaims, JwksCache, OidcConfig, OneOrMany, TestKeys,
 };
-use crate::auth_mail::settings_hook::{settings_hook_router, SettingsHookService};
+use crate::auth_mail::settings_hook::{
+    settings_hook_router, HookedSubmission, SettingsHookService,
+};
 use crate::auth_mail::{AuthMailApi, AuthMailConfig, AuthMailService, EndpointConfig};
 use crate::handler::AppModule;
 use application::service::auth_mail::{CourierMessage, PermitOutcome};
@@ -145,10 +147,12 @@ impl AuthMailService for CurrentAuthMail {
 }
 
 impl SettingsHookService for CurrentAuthMail {
-    async fn judge(&self, identity_id: String, session_cookie: String) -> PasskeyChangeVerdict {
-        AuthMailApi(self.0.get())
-            .judge(identity_id, session_cookie)
-            .await
+    async fn judge(&self, submission: HookedSubmission) -> PasskeyChangeVerdict {
+        AuthMailApi(self.0.get()).judge(submission).await
+    }
+
+    async fn persisted(&self, submission: HookedSubmission) {
+        AuthMailApi(self.0.get()).persisted(submission).await
     }
 }
 

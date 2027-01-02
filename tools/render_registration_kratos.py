@@ -21,6 +21,8 @@ PLACEHOLDER = "__EMUMET_REGISTRATION_GUARD_BEARER__"
 COURIER_PLACEHOLDER = "__EMUMET_AUTH_MAIL_COURIER_BEARER__"
 SETTINGS_HOOK_BODY = "file:///etc/config/kratos/settings-hook-passkey.jsonnet"
 SETTINGS_HOOK_URL_PLACEHOLDER = "http://127.0.0.1:8082/auth-settings/hook"
+# The second hook, called after the change is persisted, is the first one's address plus this.
+SETTINGS_HOOK_PERSISTED_SUFFIX = "/persisted"
 SETTINGS_HOOK_PLACEHOLDER = "__EMUMET_AUTH_SETTINGS_HOOK_BEARER__"
 REGISTRATION_METHODS = {"code", "passkey"}
 DISABLED_METHODS = {"password", "oidc", "webauthn", "link", "profile"}
@@ -51,22 +53,28 @@ def guard_hook(hook, method):
     return config
 
 
-def settings_hook(flows):
-    """A passkey change is persisted only after Emumet judged it."""
+def settings_hooks(flows):
+    """A passkey change is persisted only after Emumet judged it, and Emumet is told afterwards.
+
+    Kratos runs a hook that parses the response before it persists and any other one after.
+    """
     after = flows["settings"]["after"]
     if set(after) != {"passkey"} or set(after["passkey"]) != {"hooks"}:
-        raise ValueError("settings after hooks must be exactly the passkey hook")
+        raise ValueError("settings after hooks must be exactly the passkey hooks")
     hooks = after["passkey"]["hooks"]
-    if len(hooks) != 1:
-        raise ValueError("settings requires the passkey hook alone")
-    config = hooks[0]["config"]
-    if (hooks[0]["hook"] != "web_hook" or config["method"] != "POST"
-            or config["url"] != SETTINGS_HOOK_URL_PLACEHOLDER
-            or config["body"] != SETTINGS_HOOK_BODY
-            or config["response"] != {"parse": True, "ignore": False}
-            or config["auth"] != api_key(SETTINGS_HOOK_PLACEHOLDER)):
-        raise ValueError("settings hook contract changed")
-    return config
+    expected = [(SETTINGS_HOOK_URL_PLACEHOLDER, True),
+                (SETTINGS_HOOK_URL_PLACEHOLDER + SETTINGS_HOOK_PERSISTED_SUFFIX, False)]
+    if len(hooks) != len(expected):
+        raise ValueError("settings requires the hooks before and after persisting")
+    for hook, (url, parse) in zip(hooks, expected):
+        config = hook["config"]
+        if (hook["hook"] != "web_hook" or config["method"] != "POST"
+                or config["url"] != url
+                or config["body"] != SETTINGS_HOOK_BODY
+                or config["response"] != {"parse": parse, "ignore": False}
+                or config["auth"] != api_key(SETTINGS_HOOK_PLACEHOLDER)):
+            raise ValueError("settings hook contract changed")
+    return [hook["config"] for hook in hooks]
 
 
 def validate_methods(methods):
@@ -93,7 +101,7 @@ def validate_contract(config):
     if len(code) != 2 or code[1] != {"hook": "session"} or len(passkey) != 1:
         raise ValueError("registration requires the method-specific guard hook")
     hooks = [guard_hook(code[0], "code"), guard_hook(passkey[0], "passkey")]
-    settings_hook(flows)
+    settings_hooks(flows)
     if any(flows[name].get("enabled") is not False for name in ("recovery", "verification")):
         raise ValueError("recovery and verification must be disabled")
     if any(duration_seconds(flows[name].get("lifespan")) <= CODE_TTL_SECONDS
@@ -146,9 +154,11 @@ def render(config, secret, hook_url, courier_secret, courier_url,
     for hook in validate_contract(config):
         hook["url"] = hook_url
         hook["auth"]["config"]["value"] = "Bearer " + secret
-    settings = settings_hook(config["selfservice"]["flows"])
-    settings["url"] = settings_url
-    settings["auth"]["config"]["value"] = "Bearer " + settings_secret
+    before, persisted = settings_hooks(config["selfservice"]["flows"])
+    before["url"] = settings_url
+    persisted["url"] = settings_url + SETTINGS_HOOK_PERSISTED_SUFFIX
+    for settings in (before, persisted):
+        settings["auth"]["config"]["value"] = "Bearer " + settings_secret
     request = config["courier"]["http"]["request_config"]
     request["url"] = courier_url
     request["auth"]["config"]["value"] = "Bearer " + courier_secret

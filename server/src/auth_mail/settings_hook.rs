@@ -1,5 +1,6 @@
-//! `POST /auth-settings/hook` (Kratos → E6a). Kratos calls it before it persists a passkey change of
-//! a settings flow; anything but 204 stops the change. The contract is `docs/auth-settings.md`.
+//! `POST /auth-settings/hook` and `POST /auth-settings/hook/persisted` (Kratos → E6a). Kratos calls
+//! the first before it persists a passkey change of a settings flow (anything but 204 stops the
+//! change) and the second after it has persisted one. The contract is `docs/auth-settings.md`.
 //!
 //! Neither the session cookie nor the bearer secret is logged or answered.
 
@@ -23,12 +24,20 @@ const MAX_BODY: usize = 16 * 1024;
 pub(crate) const REAUTH_MESSAGE_ID: u32 = 4_000_101;
 pub(crate) const OTHER_MESSAGE_ID: u32 = 4_000_199;
 
+/// What both routes are told about a submission.
+pub(crate) struct HookedSubmission {
+    pub identity_id: String,
+    pub session_cookie: String,
+    pub flow_id: String,
+}
+
 pub(crate) trait SettingsHookService: Clone + Send + Sync + 'static {
     fn judge(
         &self,
-        identity_id: String,
-        session_cookie: String,
+        submission: HookedSubmission,
     ) -> impl Future<Output = PasskeyChangeVerdict> + Send;
+
+    fn persisted(&self, submission: HookedSubmission) -> impl Future<Output = ()> + Send;
 }
 
 #[derive(Clone)]
@@ -46,12 +55,24 @@ struct Body {
     identity_id: String,
     /// `null` when the request carried no identity session cookie.
     session_cookie: Option<String>,
+    flow_id: String,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum HookMethod {
     Passkey,
+}
+
+/// `None` for a body that is too large or not the allow list, or without a session cookie.
+async fn submission(request: Request) -> Option<HookedSubmission> {
+    let bytes = to_bytes(request.into_body(), MAX_BODY).await.ok()?;
+    let body = serde_json::from_slice::<Body>(&bytes).ok()?;
+    Some(HookedSubmission {
+        identity_id: body.identity_id,
+        session_cookie: body.session_cookie?,
+        flow_id: body.flow_id,
+    })
 }
 
 /// The fallback belongs to the router this one is merged into.
@@ -61,6 +82,7 @@ pub(crate) fn settings_hook_router<S: SettingsHookService>(
 ) -> Router {
     Router::new()
         .route("/auth-settings/hook", post(handle::<S>))
+        .route("/auth-settings/hook/persisted", post(handle_persisted::<S>))
         .with_state(SettingsHookState {
             endpoint: Arc::new(endpoint),
             service,
@@ -110,19 +132,34 @@ async fn run<S: SettingsHookService>(
     if let Err(code) = authorize(&state.endpoint, peer, &request) {
         return code.into_response();
     }
-    let Ok(bytes) = to_bytes(request.into_body(), MAX_BODY).await else {
+    let Some(submission) = submission(request).await else {
         return denied(PasskeyChangeVerdict::Other);
     };
-    let Ok(Body {
-        identity_id,
-        session_cookie: Some(session_cookie),
-        ..
-    }) = serde_json::from_slice::<Body>(&bytes)
-    else {
-        return denied(PasskeyChangeVerdict::Other);
-    };
-    match state.service.judge(identity_id, session_cookie).await {
+    match state.service.judge(submission).await {
         PasskeyChangeVerdict::Allow => StatusCode::NO_CONTENT.into_response(),
         verdict => denied(verdict),
     }
+}
+
+/// Kratos has already persisted the change and fails the submission on anything but success, so an
+/// authenticated call is always answered with 204.
+async fn handle_persisted<S: SettingsHookService>(
+    State(state): State<SettingsHookState<S>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+) -> Response {
+    let deadline = deadline_from(Instant::now());
+    if let Err(code) = authorize(&state.endpoint, peer, &request) {
+        return code.into_response();
+    }
+    let record = async {
+        match submission(request).await {
+            Some(submission) => state.service.persisted(submission).await,
+            None => tracing::warn!("A persisted settings change cannot be read"),
+        }
+    };
+    if tokio::time::timeout_at(deadline, record).await.is_err() {
+        tracing::warn!("Recording a persisted settings change timed out");
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
