@@ -1,0 +1,20 @@
+# E2E suites a pull request starts (CI plan §6, D22, D31, method B'). Derivation table: PR of unit 1.
+version = 1
+[all]       # §6-1 and §6-6 (D31): lock, manifests, toolchain, these rules, and server/src and driver/src as a whole
+paths = ["Cargo.lock", "**/Cargo.toml", "rust-toolchain.toml", "scripts/ci/paths.toml", "scripts/ci/changes.py",
+         "server/src/", "driver/src/"]
+[shared]    # §6-2 as decided by unit 1: kernel and application sources, test support, migrations, Ory, the stacks, the runner
+paths = ["kernel/src/", "application/src/", "server/tests/support/", "server/tests/support.rs", "migrations/", "ory/",
+         "docker-entrypoint-initdb.d/", "compose.yml", "compose.*.yml", "e2e/suite_runner.py", "e2e/stack_check.py",
+         "e2e/expected-tests.json"]
+[suite.post_relay]
+jobs = ["e2e.yml:post-relay"]
+expected = ["post-relay"]
+paths = ["server/tests/e2e_post_relay/", "e2e/post-relay/", "docs/contracts/post-relay-v1.schema.json",
+         "Dockerfile", ".dockerignore", ".github/workflows/e2e.yml"]
+[suite.ap]
+jobs = ["e2e.yml:e2e"]
+expected = ["ap-basic", "ap-mock", "ap-iceshrimp", "ap-mastodon"]
+paths = ["server/tests/e2e_basic_flow.rs", "server/tests/e2e_ap_mock.rs", "server/tests/e2e_ap_iceshrimp.rs",
+         "server/tests/e2e_ap_mastodon.rs", "e2e/run-ap-e2e.sh", "e2e/mastodon/", "e2e/iceshrimp/", "e2e/certs/",
+         ".github/workflows/e2e.yml"]
