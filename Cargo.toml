@@ -37,3 +37,28 @@ edition = "2021"
 authors = ["turtton"]
 description = "AccountService for ShuttlePub"
 documentation = "https://github.com/ShuttlePub/Emumet"
+
+# Faster crypto in dev/test builds only; the release profile is unchanged.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.dev.package.aes-gcm]
+opt-level = 3
+
+[profile.dev.package.aws-lc-rs]
+opt-level = 3
+
+[profile.dev.package.aws-lc-sys]
+opt-level = 3
+
+[profile.dev.package.rsa]
+opt-level = 3
+
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
