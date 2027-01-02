@@ -19,8 +19,10 @@ use kernel::interfaces::read_model::{
 use kernel::prelude::entity::{AccountId, ProfileId};
 use kernel::test_utils::{AccountBuilder, ProfileBuilder};
 use kernel::KernelError;
-use std::sync::{Arc, OnceLock};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+use tokio::sync::Notify;
 use zeroize::Zeroizing;
 
 pub const BASE: &str = "https://emumet.example";
@@ -38,6 +40,7 @@ pub fn cheap_encryptor() -> Argon2Encryptor {
 pub struct FixedRawGenerator {
     pair: &'static (String, Vec<u8>),
     delay: Duration,
+    hold: Option<(Arc<Notify>, Mutex<Receiver<()>>)>,
 }
 
 fn shared_pair() -> &'static (String, Vec<u8>) {
@@ -61,13 +64,33 @@ impl FixedRawGenerator {
         Self {
             pair: shared_pair(),
             delay,
+            hold: None,
         }
+    }
+
+    /// A generator that stops inside every generation: the `Notify` fires when one has started,
+    /// and it goes on when the test sends on the `Sender` or drops it (as a failing test does).
+    pub fn held() -> (Self, Arc<Notify>, Sender<()>) {
+        let started = Arc::new(Notify::new());
+        let (release, released) = std::sync::mpsc::channel();
+        let mut generator = Self::new();
+        generator.hold = Some((started.clone(), Mutex::new(released)));
+        (generator, started, release)
     }
 }
 
 impl RawKeyGenerator for FixedRawGenerator {
     fn generate_raw(&self) -> error_stack::Result<RawKeyPair, KernelError> {
         std::thread::sleep(self.delay);
+        if let Some((started, released)) = &self.hold {
+            started.notify_one();
+            // wait-ok: only an upper bound that turns a deadlock into a failure; the test releases.
+            let end = released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(60));
+            assert_ne!(end, Err(RecvTimeoutError::Timeout), "never released");
+        }
         Ok(RawKeyPair {
             public_key_pem: self.pair.0.clone(),
             private_key_pem: Zeroizing::new(self.pair.1.clone()),
