@@ -1,4 +1,4 @@
-# E2E suites a pull request starts (CI plan §6, D22, D31, method B'). Derivation table: PR of unit 1.
+# E2E suites a pull request starts (CI plan §6, D22, D31, method B'). Derivation table: PRs of units 1 and 4a.
 version = 1
 [all]       # §6-1 and §6-6 (D31): lock, manifests, toolchain, these rules, and server/src and driver/src as a whole
 paths = ["Cargo.lock", "**/Cargo.toml", "rust-toolchain.toml", "scripts/ci/paths.toml", "scripts/ci/changes.py",
@@ -18,3 +18,27 @@ expected = ["ap-basic", "ap-mock", "ap-iceshrimp", "ap-mastodon"]
 paths = ["server/tests/e2e_basic_flow.rs", "server/tests/e2e_ap_mock.rs", "server/tests/e2e_ap_iceshrimp.rs",
          "server/tests/e2e_ap_mastodon.rs", "e2e/run-ap-e2e.sh", "e2e/mastodon/", "e2e/iceshrimp/", "e2e/certs/",
          ".github/workflows/e2e.yml"]
+# [C] (flow C reviews these, CI plan §12): unit 4a.
+[suite.d15]
+jobs = ["e2e.yml:registration-enforcement"]
+expected = ["registration-enforcement"]
+paths = ["e2e/registration-enforcement/", "tools/render_registration_kratos.py", ".github/workflows/e2e.yml"]
+[suite.key_ops]
+jobs = ["key-lifecycle.yml:key-ops-db"]
+required = ["server/tests/key_ops_required.txt"]
+paths = ["server/tests/key_ops_required.txt", "server/tests/key_ops_proof.rs", "server/tests/key_ops_multiprocess.rs",
+         "server/tests/e2e_ap_key_rotation.rs", "driver/tests/rsa3072_k8.rs", "e2e/key-evidence-summary.sh",
+         ".github/workflows/key-lifecycle.yml"]
+[suite.key_rotation]
+jobs = ["key-lifecycle.yml:key-rotation-e2e"]
+expected = ["ap-key-rotation"]
+required = ["e2e/key-rotation-required.txt"]
+paths = ["server/tests/e2e_ap_key_rotation.rs", "e2e/key-rotation-required.txt", "e2e/key-evidence-summary.sh",
+         ".github/workflows/key-lifecycle.yml"]
+follows = ["ap"]
+[suite.key_5b]
+jobs = ["key-lifecycle.yml:key-relay-conformance"]
+expected = ["post-relay-conformance"]
+required = ["e2e/key-relay-required.txt"]
+paths = ["e2e/key-relay-required.txt", "e2e/key-evidence-summary.sh", ".github/workflows/key-lifecycle.yml"]
+follows = ["post_relay"]

@@ -1,7 +1,8 @@
 # Registration enforcement on real Kratos: results
 
 Local run of 2026-12-28 (Kratos v1.3.1 at the pinned digest, PostgreSQL 16, Docker). CI runs the same
-suite on every pull request; its `result.log` is the evidence for a given commit.
+suite on pull requests that change its paths (scripts/ci/paths.toml), on every push to main and
+nightly; its `result.log` is the evidence for a given commit.
 
 | Test (`registration_guard::kratos_e2e::`) | Result |
 | --- | --- |
