@@ -2,12 +2,50 @@ name: E2E Tests
 
 on:
   push:
-    branches: [main, fix/signin]
+    branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    - cron: "0 18 * * *" # 03:00 JST
+
+# A run of main is never cancelled by the next one, and nightly runs apart from pushes. Each pull
+# request run has its own group.
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('e2e-run-{0}', github.run_id) || format('e2e-{0}', github.event_name) }}
+  cancel-in-progress: false
 
 jobs:
+  # Which E2E suites a pull request starts (scripts/ci/paths.toml). Every other event starts them all,
+  # and so does a failure of this job.
+  changes:
+    name: Changes and CI tools
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      decided: ${{ steps.changes.outputs.decided }}
+      ap: ${{ steps.changes.outputs.ap }}
+      post_relay: ${{ steps.changes.outputs.post_relay }}
+      reason: ${{ steps.changes.outputs.reason }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Decide which E2E suites this run starts
+        id: changes
+        run: python3 scripts/ci/changes.py
+      - name: Tests of the CI tools
+        run: python3 -m unittest discover -s scripts/ci/tests -v
+      - name: Design concurrency of the workflows (report)
+        run: python3 scripts/ci/ci_graph.py --summary
+
   e2e:
+    needs: changes
+    if: >-
+      ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success'
+      || needs.changes.outputs.decided != 'true' || needs.changes.outputs.ap != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -60,6 +98,10 @@ jobs:
 
   post-relay:
     name: Post-relay E2E (real Kratos/Hydra, source build, release image)
+    needs: changes
+    if: >-
+      ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success'
+      || needs.changes.outputs.decided != 'true' || needs.changes.outputs.post_relay != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:

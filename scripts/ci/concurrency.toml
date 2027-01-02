@@ -1,0 +1,19 @@
+# Design concurrency of the workflows (CI plan §7, scripts/ci/ci_graph.py). Unit 1 only reports;
+# unit 1b sets `enforce` to true and changes nothing else.
+pr_limit = 10
+target = 5
+enforce = false
+
+# Reusable workflows of other repositories, by path without the pinned ref. `count_from_input` runs a
+# job once for each element of that `with:` array.
+[external."ShuttlePub/workflows/.github/workflows/check.yml"]
+jobs = [{ id = "read-toolchain" }, { id = "check", needs = ["read-toolchain"], count_from_input = "workspace" }]
+
+[external."ShuttlePub/workflows/.github/workflows/test-psql.yml"]
+jobs = [{ id = "read-toolchain" }, { id = "check-psql", needs = ["read-toolchain"] }]
+
+[external."ShuttlePub/workflows/.github/workflows/coverage.yml"]
+jobs = [{ id = "read-toolchain" }, { id = "coverage", needs = ["read-toolchain"] }]
+
+# Job counts of matrices written as expressions: "<workflow file>:<job>" = count.
+[matrix]
