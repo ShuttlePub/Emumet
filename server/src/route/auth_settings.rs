@@ -10,29 +10,44 @@ use crate::schema::auth_settings::{
     PasskeyResponse, SecurityResponse,
 };
 use application::service::auth_assurance::AssuranceError;
-use application::service::auth_settings::{PasskeyAddError, ProposedPasskey};
+use application::service::auth_settings::{PasskeyChangeError, ProposedPasskey};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
+use kernel::interfaces::auth_settings::PasskeyCredentialId;
 use time::format_description::well_known::Rfc3339;
 
 fn invalid_op() -> Problem {
     Problem::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_op")
 }
 
-fn add_refusal(error: PasskeyAddError) -> Problem {
+fn change_refusal(error: PasskeyChangeError) -> Problem {
     match error {
-        PasskeyAddError::ReauthRequired => Problem::new(StatusCode::FORBIDDEN, "reauth_required"),
-        PasskeyAddError::InvalidName => {
+        PasskeyChangeError::Frozen => Problem::new(StatusCode::CONFLICT, "frozen"),
+        PasskeyChangeError::ReauthRequired => {
+            Problem::new(StatusCode::FORBIDDEN, "reauth_required")
+        }
+        PasskeyChangeError::ReloginRequired => {
+            Problem::new(StatusCode::FORBIDDEN, "relogin_required")
+        }
+        PasskeyChangeError::StateChanged => Problem::new(StatusCode::CONFLICT, "state_changed"),
+        PasskeyChangeError::InvalidName => {
             Problem::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_name")
         }
-        PasskeyAddError::InvalidCredentialId => invalid_op(),
-        PasskeyAddError::CredentialExists => {
+        PasskeyChangeError::InvalidCredentialId => invalid_op(),
+        PasskeyChangeError::CredentialExists => {
             Problem::new(StatusCode::CONFLICT, "credential_exists")
         }
-        PasskeyAddError::Unavailable => refusal(AssuranceError::Unavailable),
+        PasskeyChangeError::Unavailable => refusal(AssuranceError::Unavailable),
+    }
+}
+
+fn authorize_refusal(error: PasskeyAuthorizeError) -> Problem {
+    match error {
+        PasskeyAuthorizeError::Assurance(error) => refusal(error),
+        PasskeyAuthorizeError::Passkey(error) => change_refusal(error),
     }
 }
 
@@ -44,8 +59,8 @@ fn add_refusal(error: PasskeyAddError) -> Problem {
     responses(
         (status = 200, body = AuthSettingsAuthorizeResponse),
         (status = 401, description = "Missing or invalid access token"),
-        (status = 403, description = "`reauth_required`, `identity_session_missing` or `subject_mismatch`"),
-        (status = 409, description = "`credential_exists`"),
+        (status = 403, description = "`reauth_required`, `relogin_required`, `identity_session_missing` or `subject_mismatch`"),
+        (status = 409, description = "`frozen`, `state_changed` or `credential_exists`"),
         (status = 422, description = "`invalid_op` or `invalid_name`"),
         (status = 503, description = "Nothing can be judged or an upstream failed"),
     ),
@@ -59,22 +74,32 @@ pub(crate) async fn post_settings_authorize(
     body: Result<Json<AuthSettingsAuthorizeRequest>, JsonRejection>,
 ) -> Result<Json<AuthSettingsAuthorizeResponse>, Problem> {
     let Ok(Json(AuthSettingsAuthorizeRequest {
-        op: AuthSettingsOperation::PasskeyAdd,
+        op,
         passkey,
+        passkey_remove,
     })) = body
     else {
         return Err(invalid_op());
     };
-    let proposed = passkey.map(|passkey| ProposedPasskey {
-        credential_id: passkey.credential_id,
-        name: passkey.name,
-    });
-    api.authorize_passkey_add(claims, &cookie_header(&headers), proposed.as_ref())
-        .await
-        .map_err(|error| match error {
-            PasskeyAuthorizeError::Assurance(error) => refusal(error),
-            PasskeyAuthorizeError::Passkey(error) => add_refusal(error),
-        })?;
+    let cookie = cookie_header(&headers);
+    match (op, passkey, passkey_remove) {
+        (AuthSettingsOperation::PasskeyAdd, passkey, None) => {
+            let proposed = passkey.map(|passkey| ProposedPasskey {
+                credential_id: passkey.credential_id,
+                name: passkey.name,
+            });
+            api.authorize_passkey_add(claims, &cookie, proposed.as_ref())
+                .await
+        }
+        (AuthSettingsOperation::PasskeyRemove, None, Some(remove)) => {
+            let credential_id =
+                PasskeyCredentialId::parse(&remove.credential_id).ok_or_else(invalid_op)?;
+            api.authorize_passkey_remove(claims, &cookie, &credential_id)
+                .await
+        }
+        _ => return Err(invalid_op()),
+    }
+    .map_err(authorize_refusal)?;
     Ok(Json(AuthSettingsAuthorizeResponse {}))
 }
 

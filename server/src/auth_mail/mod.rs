@@ -17,7 +17,10 @@ pub(crate) mod worker;
 
 use application::service::auth_mail::registration::{NoticeOutcome, RegistrationMailUseCase};
 use application::service::auth_mail::{AuthMailUseCase, CourierMessage, PermitOutcome};
-use application::service::auth_settings::{JudgePasskeyChangeUseCase, PasskeyChangeVerdict};
+use application::service::auth_settings::{
+    JudgePasskeyChangeUseCase, PasskeyChangeVerdict, RecordFirstRegistrationUseCase,
+    SettingsSubmission,
+};
 use axum::{
     extract::Request,
     http::{header::AUTHORIZATION, StatusCode},
@@ -25,11 +28,12 @@ use axum::{
     Router,
 };
 pub use config::AuthMailConfig;
+use kernel::interfaces::auth_settings::FirstRegistrationMethod;
 use kernel::interfaces::repository::{
     constant_time_eq, AuthMailTransport, DependOnAuthMailTransport,
 };
 use kernel::prelude::entity::{AuthMailPurpose, NormalizedEmail, AUTH_MAIL_REQUEST_DEADLINE};
-use settings_hook::{settings_hook_router, SettingsHookService};
+use settings_hook::{settings_hook_router, HookedSubmission, SettingsHookService};
 use std::{
     future::Future,
     net::{IpAddr, SocketAddr},
@@ -115,10 +119,26 @@ impl AuthMailService for AuthMailApi {
     }
 }
 
+impl HookedSubmission {
+    fn as_submission(&self) -> SettingsSubmission<'_> {
+        SettingsSubmission {
+            identity_id: &self.identity_id,
+            session_cookie: &self.session_cookie,
+            flow_id: &self.flow_id,
+        }
+    }
+}
+
 impl SettingsHookService for AuthMailApi {
-    async fn judge(&self, identity_id: String, session_cookie: String) -> PasskeyChangeVerdict {
+    async fn judge(&self, submission: HookedSubmission) -> PasskeyChangeVerdict {
         self.0
-            .judge_passkey_change(&identity_id, &session_cookie)
+            .judge_passkey_change(submission.as_submission())
+            .await
+    }
+
+    async fn persisted(&self, submission: HookedSubmission) {
+        self.0
+            .record_persisted(submission.as_submission(), FirstRegistrationMethod::Passkey)
             .await
     }
 }

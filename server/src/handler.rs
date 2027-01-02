@@ -4,7 +4,7 @@ use driver::crypto::{
     Argon2Encryptor, FilePasswordProvider, PasswordRing, RsaPreparedSignerFactory, RsaRawGenerator,
     RsaSigner, RsaVerifier,
 };
-use driver::database::PostgresDatabase;
+use driver::database::{PostgresAssuranceRecords, PostgresDatabase, PostgresSecurityFreeze};
 use driver::http_signing::{HttpSignatureVerifierImpl, HttpSignerImpl};
 use driver::hydra::HydraAdminClient;
 use driver::keto::KetoClient;
@@ -19,10 +19,11 @@ use driver::storage::{NoopProfileMediaCopyGateway, S3ImageStorage};
 use driver::webhook::{AeadWebhookSecretCipher, HttpWebhookSender};
 use kernel::interfaces::auth_assurance::{
     DependOnAssuranceRecords, DependOnAssuranceSessionReader, DependOnIdentityCredentialReader,
-    DependOnReauthWindow, DependOnRegisteredIdentifierLookup, NoAssuranceRecords, ReauthWindow,
+    DependOnReauthWindow, DependOnRegisteredIdentifierLookup, ReauthWindow,
 };
 use kernel::interfaces::auth_settings::{
-    DependOnIdentityAdminJudge, DependOnPasskeyCredentialReader, IdentityAdminJudge,
+    DependOnIdentityAdminJudge, DependOnPasskeyCredentialReader, DependOnSecurityFreeze,
+    IdentityAdminJudge,
 };
 use kernel::interfaces::config::{
     DependOnHydraAuthorizeEndpoint, DependOnPublicBaseUrl, HydraAuthorizeEndpoint, PublicBaseUrl,
@@ -72,7 +73,8 @@ pub struct AppModule {
     hydra_admin_client: HydraAdminClient,
     kratos_session_client: KratosSessionClient,
     kratos_admin_client: KratosAdminClient,
-    assurance_records: NoAssuranceRecords,
+    assurance_records: PostgresAssuranceRecords,
+    security_freeze: PostgresSecurityFreeze,
     reauth_window: ReauthWindow,
     token_issuer_url: String,
     /// Replaces the judgement of [`IdentityAdminJudge`] in a test.
@@ -243,6 +245,8 @@ impl AppModule {
         Ok(Self {
             home_origin_policy: driver::home_origin::HomeOriginAllowlist::from_env()?,
             post_relay_inbox_database: pgpool.inbox_intake_pool(),
+            assurance_records: PostgresAssuranceRecords::new(pgpool.clone()),
+            security_freeze: PostgresSecurityFreeze::new(pgpool.clone()),
             pgpool,
             password_provider: FilePasswordProvider::new(),
             link_consent_sealer: HmacLinkConsentSealer::new(FilePasswordProvider::new())
@@ -260,7 +264,6 @@ impl AppModule {
             hydra_admin_client: HydraAdminClient::new(hydra_admin_url),
             kratos_session_client: KratosSessionClient::new(kratos_public_url),
             kratos_admin_client: KratosAdminClient::new(kratos_admin_url),
-            assurance_records: NoAssuranceRecords,
             reauth_window: reauth_window_from_env(),
             token_issuer_url: crate::auth::issuer_url_from_env(),
             #[cfg(test)]
@@ -338,6 +341,8 @@ impl AppModule {
         let module = Self {
             home_origin_policy: driver::home_origin::HomeOriginAllowlist::from_env()?,
             post_relay_inbox_database: pgpool.inbox_intake_pool(),
+            assurance_records: PostgresAssuranceRecords::new(pgpool.clone()),
+            security_freeze: PostgresSecurityFreeze::new(pgpool.clone()),
             pgpool,
             password_provider: FilePasswordProvider::new(),
             link_consent_sealer: HmacLinkConsentSealer::new(FilePasswordProvider::new())
@@ -356,7 +361,6 @@ impl AppModule {
             // A fake Kratos serves the public and the admin API from one address.
             kratos_admin_client: KratosAdminClient::new(kratos_public_url.clone()),
             kratos_session_client: KratosSessionClient::new(kratos_public_url),
-            assurance_records: NoAssuranceRecords,
             reauth_window: ReauthWindow::default(),
             token_issuer_url: crate::auth::issuer_url_from_env(),
             identity_admin_override: None,
@@ -601,8 +605,15 @@ impl DependOnRegisteredIdentifierLookup for AppModule {
     }
 }
 
+impl DependOnSecurityFreeze for AppModule {
+    type SecurityFreeze = PostgresSecurityFreeze;
+    fn security_freeze(&self) -> &Self::SecurityFreeze {
+        &self.security_freeze
+    }
+}
+
 impl DependOnAssuranceRecords for AppModule {
-    type AssuranceRecords = NoAssuranceRecords;
+    type AssuranceRecords = PostgresAssuranceRecords;
     fn assurance_records(&self) -> &Self::AssuranceRecords {
         &self.assurance_records
     }

@@ -6,8 +6,8 @@
 //! * [`AssuranceSessionReader`] reads the browser's identity session with its authentication history.
 //! * [`IdentityCredentialReader`] reads which credentials the identity has now.
 //! * [`RegisteredIdentifierLookup`] answers whether an identity already uses an address.
-//! * [`AssuranceRecords`] reads Emumet's own records about an identity (admin setup permit, TOTP
-//!   change in progress). Until the unit that writes them exists, [`NoAssuranceRecords`] is used.
+//! * [`AssuranceRecords`] reads Emumet's own records about an identity (first registration made as
+//!   an admin, TOTP change in progress). [`NoAssuranceRecords`] stands for a caller without them.
 
 use crate::login_consent::UpstreamError;
 use crate::KernelError;
@@ -63,8 +63,8 @@ pub struct IdentityCredentials {
     pub unused_lookup_codes: Option<u32>,
 }
 
-/// Whether the identity holds a valid record that admits it to the admin screens to set up its
-/// second step.
+/// Whether the session holds a valid record of a first registration it made as an admin, which
+/// admits it to the admin screens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdminEntryRecord {
     Absent,
@@ -106,6 +106,7 @@ pub trait AssuranceRecords: Send + Sync + 'static {
     fn permit_record(
         &self,
         identity_id: &str,
+        session_id: &str,
     ) -> impl Future<Output = error_stack::Result<AdminEntryRecord, KernelError>> + Send;
 
     fn totp_change(
@@ -114,7 +115,7 @@ pub trait AssuranceRecords: Send + Sync + 'static {
     ) -> impl Future<Output = error_stack::Result<TotpChange, KernelError>> + Send;
 }
 
-/// No records: no admin holds a setup permit and no TOTP change is in progress.
+/// No records: no admin registered anything first and no TOTP change is in progress.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoAssuranceRecords;
 
@@ -122,6 +123,7 @@ impl AssuranceRecords for NoAssuranceRecords {
     async fn permit_record(
         &self,
         _identity_id: &str,
+        _session_id: &str,
     ) -> error_stack::Result<AdminEntryRecord, KernelError> {
         Ok(AdminEntryRecord::Absent)
     }

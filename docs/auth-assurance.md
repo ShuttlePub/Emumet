@@ -21,10 +21,11 @@ Each Kratos request has a deadline of 2.5 seconds.
 ## Evaluation
 
 Inputs: the identity session of the `ory_kratos_session` cookie, the credentials the identity has
-now (admin API, not the history), whether the caller is an admin, the records of the admin setup
-permit and of a TOTP change in progress (no unit writes them yet: they read as absent) and the
-current time. `aal` and the OAuth2 provider's claims are not used. Only the evaluation reads
-`authentication_methods`.
+now (admin API, not the history), whether the caller is an admin, for an admin whether this
+session holds a valid record of a first registration it made as an admin
+([auth settings](auth-settings.md)), the record of a TOTP change in progress (no unit writes it:
+it reads as absent) and the current time. `aal` and the OAuth2 provider's claims are not used.
+Only the evaluation reads `authentication_methods`.
 
 **Chain.** Take the records with `completed_at ≤ authenticated_at` in time order; the latest is
 `r_n`.
@@ -49,7 +50,7 @@ counts as satisfied.
 | `verified_until` | `authenticated_at` + window, else null. Admins, and others with a second step configured, need `strong_satisfied`; others without one need `{passkey}` or `{code}`. |
 | `reauth_methods` | `passkey` with a passkey; `code_second_step` with a usable second step; `code` for a non-admin without a second step. |
 | `recovery_codes_left` | Unused recovery codes; null without recovery codes. |
-| `admin_entry` (admins only, else null) | `enter`: `strong_satisfied` or a valid setup permit. `setup`: neither passkey nor second step nor permit. `reauth`: otherwise, with a `reauth_methods` entry. `unavailable`: otherwise. |
+| `admin_entry` (admins only, else null) | In this order. `setup`: neither passkey nor second step, whatever the history or a record says. `enter`: `strong_satisfied` or a valid first-registration record. `reauth`: with a `reauth_methods` entry. `unavailable`: otherwise. A record only admits; it never changes `verified_until`. |
 
 ## Routes
 
@@ -66,8 +67,8 @@ step is configured and none is usable, else `restart`. `401`: no single, known a
 ### `GET /api/v1/auth/assurance` (access token and identity session)
 
 `200 {"kratos_session_id", "second_step_configured", "second_step_methods", "has_passkey",
-"strong_satisfied", "second_step_pending", "verified_until", "reauth_methods",
-"recovery_codes_left", "admin_entry"}`; every `admin_entry` value is a `200`. The identity of the
+"second_step_pending", "verified_until", "reauth_methods", "recovery_codes_left",
+"admin_entry"}`; every `admin_entry` value is a `200`. The identity of the
 session must be the subject of the token: `403 subject_mismatch`, and `403
 identity_session_missing` without a session. `503` as above.
 

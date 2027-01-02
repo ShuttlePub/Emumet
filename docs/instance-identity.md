@@ -31,7 +31,7 @@ migration `20261122000100_instance_identity.sql` (追加のみ。既存テーブ
   | published | `published_at` あり | しない | する (事前公開。配列に入る) |
   | prepared | どれもない | しない | しない |
 
-- **active 鍵は 1 本、未 active (prepared・published) の鍵も最大 1 本**: 部分 UNIQUE index。retired・revoked の鍵の数に制限はありません。active から retired / revoked へ動かすのはローテーション (E1。`docs/key-operations-runbook.md` の 9 章) だけで、通常は事前公開 (既定 15 分) の後に切り替え、旧鍵は retired、約 1 日 (24 時間) 後に revoked にして暗号文を消します (`erased_at`)。即時の切替は旧鍵を revoked にして消します。
+- **active 鍵は 1 本、未 active (prepared・published) の鍵も最大 1 本**: 部分 UNIQUE index。retired・revoked の鍵の数に制限はありません。active から retired / revoked へ動かすのはローテーション (E1。`docs/key-operations-runbook.md` の 9 章) だけで、通常は事前公開 (既定 15 分) の後に切り替え、旧鍵を retired にする時点で暗号文を消し (`erased_at`)、約 1 日 (24 時間) 後に revoked にします。即時の切替は旧鍵を revoked にして消します。
 - identity と鍵の素材・識別子は不変です。`instance_identity` の UPDATE / DELETE / TRUNCATE と、`instance_signing_keys` の DELETE / TRUNCATE、および状態の列・`pw_version`・`revision`・`undecryptable_*` 以外の列の UPDATE は trigger が拒否します (暗号文は、新しい master key 版への再暗号化と、消去 (NULL) だけを許します)。黙った再生成・差し替えを DB 側でも防ぎます。
 - 秘密鍵は Profile 鍵と同じ RSA-3072 生成 (aws-lc-rs)・Argon2 + AES-GCM による暗号化を再利用し、同じ master key password (`/run/secrets/master-key-password`、開発では `./master-key-password`) で保護します。保存先は別テーブルです。
 - 旧バイナリはこの migration を知らないため、適用後は起動に失敗します。戻す場合は forward fix とし、テーブルを DROP しません (使い捨て DB の複製で確認してください)。

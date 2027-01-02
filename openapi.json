@@ -1934,10 +1934,10 @@
             "description": "Missing or invalid access token"
           },
           "403": {
-            "description": "`reauth_required`, `identity_session_missing` or `subject_mismatch`"
+            "description": "`reauth_required`, `relogin_required`, `identity_session_missing` or `subject_mismatch`"
           },
           "409": {
-            "description": "`credential_exists`"
+            "description": "`frozen`, `state_changed` or `credential_exists`"
           },
           "422": {
             "description": "`invalid_op` or `invalid_name`"
@@ -4482,6 +4482,17 @@
                 "description": "Absent before the options are asked for, present before the credential is submitted."
               }
             ]
+          },
+          "passkey_remove": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PasskeyRemoveRequest",
+                "description": "Present with `passkey_remove` and only then."
+              }
+            ]
           }
         },
         "additionalProperties": false
@@ -4492,7 +4503,8 @@
       "AuthSettingsOperation": {
         "type": "string",
         "enum": [
-          "passkey_add"
+          "passkey_add",
+          "passkey_remove"
         ]
       },
       "BanAccountRequest": {
@@ -5327,6 +5339,19 @@
             "description": "override 有効中は true。管理画面は全ページで常時警告表示する。"
           }
         }
+      },
+      "PasskeyRemoveRequest": {
+        "type": "object",
+        "required": [
+          "credential_id"
+        ],
+        "properties": {
+          "credential_id": {
+            "type": "string",
+            "description": "Base64url of 1 to 1023 bytes, as the security list gives it."
+          }
+        },
+        "additionalProperties": false
       },
       "PasskeyResponse": {
         "type": "object",
