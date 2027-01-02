@@ -9,6 +9,8 @@
 #   T1_RELEASE_IMAGE=my:image ...              # reuse an already built local image
 #   T1_FILTER=case01 ...                       # run a subset (the image is still required for case29);
 #                                              # the summary then says scope=partial
+#   T1_SHARD=k/n ...                           # run shard k of the split of shard-weights.json; the image
+#                                              # is built only for the shard of case29 (CI)
 #
 # The whole suite runs through e2e/suite_runner.py (every test of e2e/expected-tests.json alone).
 # 127.0.0.1:4433/4434 are held while it runs (e2e/stack_check.py --sentinel).
@@ -30,6 +32,12 @@ export COMPOSE_FILE="$PWD/e2e/post-relay/compose.yml"
 export T1_COMPOSE_FILES="$COMPOSE_FILE:$PWD/e2e/post-relay/compose.emumet.yml"
 compose=(docker compose -p "$T1_COMPOSE_PROJECT" -f "$COMPOSE_FILE" -f "$PWD/e2e/post-relay/compose.emumet.yml")
 private="${T1_PRIVATE_DIR:-}"
+shard="${T1_SHARD:-}"
+weights=e2e/post-relay/shard-weights.json
+if [[ -n "$shard" && ( -n "${T1_FILTER:-}" || -n "$private" ) ]]; then
+  echo "T1_SHARD takes neither T1_FILTER nor T1_PRIVATE_DIR" >&2
+  exit 2
+fi
 if [[ -n "$private" ]]; then
   [[ "$private" == /* && -d "$private" ]] || { echo "T1_PRIVATE_DIR must be an existing absolute directory" >&2; exit 2; }
   [[ -n "${T1_FILTER:-}" ]] || { echo "T1_PRIVATE_DIR needs T1_FILTER (one test name)" >&2; exit 2; }
@@ -55,9 +63,19 @@ trap cleanup EXIT
 # The containers run as non-root users and read these bind-mounted configs.
 chmod 644 e2e/post-relay/hydra.yml e2e/post-relay/kratos.yml ory/kratos/courier.jsonnet ory/kratos/identity.schema.json
 
+# The manifest of an earlier run must not be taken for this one's.
+[[ -z "$shard" ]] || rm -f e2e/post-relay/shard.json
 if [[ -z "${T1_RELEASE_IMAGE:-}" ]]; then
-  T1_RELEASE_IMAGE=emumet-t1-release:local
-  docker build --build-arg EMUMET_REVISION=t1-local -t "$T1_RELEASE_IMAGE" .
+  # Only a clear "no" leaves the image out: a failed or unreadable plan builds it.
+  if [[ -n "$shard" ]] \
+    && plan="$(python3 e2e/suite_runner.py post-relay --shard "$shard" --weights "$weights" --plan)" \
+    && grep -qx 'release_image=no' <<<"$plan"; then
+    echo "post-relay release image: skipped (shard $shard)"
+  else
+    T1_RELEASE_IMAGE=emumet-t1-release:local
+    docker build --build-arg EMUMET_REVISION=t1-local -t "$T1_RELEASE_IMAGE" .
+    [[ -z "$shard" ]] || echo "post-relay release image: built (shard $shard)"
+  fi
 fi
 export T1_RELEASE_IMAGE
 
@@ -72,6 +90,7 @@ if [[ -n "$private" ]]; then
 else
   filter=()
   [[ -z "${T1_FILTER:-}" ]] || filter=(--match "$T1_FILTER")
+  [[ -z "$shard" ]] || filter=(--shard "$shard" --weights "$weights" --manifest e2e/post-relay/shard.json)
   # Keep successful tests' captured supplier diagnostics as well as failures: otherwise a retried
   # capacity sample can hide its refusal reason from the CI artifact.
   python3 e2e/stack_check.py --sentinel -- \

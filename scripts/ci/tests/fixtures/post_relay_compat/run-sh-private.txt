@@ -1,0 +1,28 @@
+--- env
+T1_FILTER=key_conformance::k2_13_5b_instance_key_conformance
+--- status
+0
+--- stdout
+python3 e2e/stack_check.py --static --project emumet-post-relay-e2e
+python3 e2e/stack_check.py --running --project emumet-post-relay-e2e
+python3 e2e/stack_check.py --identities --partial
+--- stderr
+--- calls
+docker build --build-arg EMUMET_REVISION=t1-local -t emumet-t1-release:local . | T1_COMPOSE_PROJECT=emumet-post-relay-e2e COMPOSE_PROJECT=emumet-post-relay-e2e COMPOSE_FILE=<root>/e2e/post-relay/compose.yml T1_COMPOSE_FILES=<root>/e2e/post-relay/compose.yml:<root>/e2e/post-relay/compose.emumet.yml T1_RELEASE_IMAGE=- DATABASE_URL=- TMPDIR=- T1_FILTER=key_conformance::k2_13_5b_instance_key_conformance T1_PRIVATE_DIR=<root>/private
+python3 e2e/stack_check.py --static --project emumet-post-relay-e2e | T1_COMPOSE_PROJECT=emumet-post-relay-e2e COMPOSE_PROJECT=emumet-post-relay-e2e COMPOSE_FILE=<root>/e2e/post-relay/compose.yml T1_COMPOSE_FILES=<root>/e2e/post-relay/compose.yml:<root>/e2e/post-relay/compose.emumet.yml T1_RELEASE_IMAGE=emumet-t1-release:local DATABASE_URL=- TMPDIR=- T1_FILTER=key_conformance::k2_13_5b_instance_key_conformance T1_PRIVATE_DIR=<root>/private
+docker compose -p emumet-post-relay-e2e -f <root>/e2e/post-relay/compose.yml -f <root>/e2e/post-relay/compose.emumet.yml up -d | T1_COMPOSE_PROJECT=emumet-post-relay-e2e COMPOSE_PROJECT=emumet-post-relay-e2e COMPOSE_FILE=<root>/e2e/post-relay/compose.yml T1_COMPOSE_FILES=<root>/e2e/post-relay/compose.yml:<root>/e2e/post-relay/compose.emumet.yml T1_RELEASE_IMAGE=emumet-t1-release:local DATABASE_URL=- TMPDIR=- T1_FILTER=key_conformance::k2_13_5b_instance_key_conformance T1_PRIVATE_DIR=<root>/private
+python3 e2e/stack_check.py --running --project emumet-post-relay-e2e | T1_COMPOSE_PROJECT=emumet-post-relay-e2e COMPOSE_PROJECT=emumet-post-relay-e2e COMPOSE_FILE=<root>/e2e/post-relay/compose.yml T1_COMPOSE_FILES=<root>/e2e/post-relay/compose.yml:<root>/e2e/post-relay/compose.emumet.yml T1_RELEASE_IMAGE=emumet-t1-release:local DATABASE_URL=- TMPDIR=- T1_FILTER=key_conformance::k2_13_5b_instance_key_conformance T1_PRIVATE_DIR=<root>/private
+cargo test -p server --features test-mode --test e2e_post_relay -- --ignored --test-threads=1 --exact key_conformance::k2_13_5b_instance_key_conformance | T1_COMPOSE_PROJECT=emumet-post-relay-e2e COMPOSE_PROJECT=emumet-post-relay-e2e COMPOSE_FILE=<root>/e2e/post-relay/compose.yml T1_COMPOSE_FILES=<root>/e2e/post-relay/compose.yml:<root>/e2e/post-relay/compose.emumet.yml T1_RELEASE_IMAGE=emumet-t1-release:local DATABASE_URL=postgres://postgres:develop@127.0.0.1:15450/postgres TMPDIR=<root>/private/tmp T1_FILTER=key_conformance::k2_13_5b_instance_key_conformance T1_PRIVATE_DIR=<root>/private
+python3 e2e/stack_check.py --identities --partial | T1_COMPOSE_PROJECT=emumet-post-relay-e2e COMPOSE_PROJECT=emumet-post-relay-e2e COMPOSE_FILE=<root>/e2e/post-relay/compose.yml T1_COMPOSE_FILES=<root>/e2e/post-relay/compose.yml:<root>/e2e/post-relay/compose.emumet.yml T1_RELEASE_IMAGE=emumet-t1-release:local DATABASE_URL=postgres://postgres:develop@127.0.0.1:15450/postgres TMPDIR=- T1_FILTER=key_conformance::k2_13_5b_instance_key_conformance T1_PRIVATE_DIR=<root>/private
+docker compose -p emumet-post-relay-e2e -f <root>/e2e/post-relay/compose.yml -f <root>/e2e/post-relay/compose.emumet.yml logs --no-color | T1_COMPOSE_PROJECT=emumet-post-relay-e2e COMPOSE_PROJECT=emumet-post-relay-e2e COMPOSE_FILE=<root>/e2e/post-relay/compose.yml T1_COMPOSE_FILES=<root>/e2e/post-relay/compose.yml:<root>/e2e/post-relay/compose.emumet.yml T1_RELEASE_IMAGE=emumet-t1-release:local DATABASE_URL=postgres://postgres:develop@127.0.0.1:15450/postgres TMPDIR=- T1_FILTER=key_conformance::k2_13_5b_instance_key_conformance T1_PRIVATE_DIR=<root>/private
+docker compose -p emumet-post-relay-e2e -f <root>/e2e/post-relay/compose.yml -f <root>/e2e/post-relay/compose.emumet.yml down -v --remove-orphans | T1_COMPOSE_PROJECT=emumet-post-relay-e2e COMPOSE_PROJECT=emumet-post-relay-e2e COMPOSE_FILE=<root>/e2e/post-relay/compose.yml T1_COMPOSE_FILES=<root>/e2e/post-relay/compose.yml:<root>/e2e/post-relay/compose.emumet.yml T1_RELEASE_IMAGE=emumet-t1-release:local DATABASE_URL=postgres://postgres:develop@127.0.0.1:15450/postgres TMPDIR=- T1_FILTER=key_conformance::k2_13_5b_instance_key_conformance T1_PRIVATE_DIR=<root>/private
+--- e2e/post-relay/result.log
+(no file)
+--- e2e/post-relay/stack.log
+(no file)
+--- private/result.log
+private test diagnostics marker
+private test output marker
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out
+--- private/stack.log
+stack log marker

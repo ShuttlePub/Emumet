@@ -1,0 +1,18 @@
+--- argv
+ap-basic -- --nocapture
+--- status
+0
+--- stdout
+e2e run suite=ap-basic test=login
+running login
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out
+e2e run suite=ap-basic test=upload
+running upload
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out
+e2e suite=ap-basic scope=full expected=2 passed=2 failed=0 not_run=0 unexpected=0
+--- stderr
+--- calls
+cargo test -p server --test e2e_basic_flow --no-run --message-format=json-render-diagnostics (cwd=<root>)
+libtest --list --ignored (cwd=<root>/server)
+libtest --exact login --ignored --test-threads=1 --nocapture (cwd=<root>/server)
+libtest --exact upload --ignored --test-threads=1 --nocapture (cwd=<root>/server)

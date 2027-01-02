@@ -1,0 +1,24 @@
+--- argv
+post-relay -- --show-output
+--- status
+1
+--- stdout
+e2e run suite=post-relay test=case01_a
+running case01_a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out
+e2e run suite=post-relay test=delivery::case10_b
+running
+assertion failed
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 9 filtered out
+e2e test-failure: delivery::case10_b
+e2e run suite=post-relay test=release_image::case29_c
+running release_image::case29_c
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out
+e2e suite=post-relay scope=full expected=3 passed=2 failed=1 not_run=0 unexpected=0
+--- stderr
+--- calls
+cargo test -p server --test e2e_post_relay --features test-mode --no-run --message-format=json-render-diagnostics (cwd=<root>)
+libtest --list --ignored (cwd=<root>/server)
+libtest --exact case01_a --ignored --test-threads=1 --show-output (cwd=<root>/server)
+libtest --exact delivery::case10_b --ignored --test-threads=1 --show-output (cwd=<root>/server)
+libtest --exact release_image::case29_c --ignored --test-threads=1 --show-output (cwd=<root>/server)

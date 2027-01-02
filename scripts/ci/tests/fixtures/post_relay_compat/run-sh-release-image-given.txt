@@ -1,0 +1,26 @@
+--- env
+T1_RELEASE_IMAGE=my:image
+--- status
+0
+--- stdout
+python3 e2e/stack_check.py --static --project emumet-post-relay-e2e
+python3 e2e/stack_check.py --running --project emumet-post-relay-e2e
+python3 e2e/stack_check.py --sentinel -- python3 e2e/suite_runner.py post-relay -- --show-output
+python3 e2e/stack_check.py --identities
+--- stderr
+--- calls
+python3 e2e/stack_check.py --static --project emumet-post-relay-e2e | T1_COMPOSE_PROJECT=emumet-post-relay-e2e COMPOSE_PROJECT=emumet-post-relay-e2e COMPOSE_FILE=<root>/e2e/post-relay/compose.yml T1_COMPOSE_FILES=<root>/e2e/post-relay/compose.yml:<root>/e2e/post-relay/compose.emumet.yml T1_RELEASE_IMAGE=my:image DATABASE_URL=- TMPDIR=- T1_FILTER=- T1_PRIVATE_DIR=-
+docker compose -p emumet-post-relay-e2e -f <root>/e2e/post-relay/compose.yml -f <root>/e2e/post-relay/compose.emumet.yml up -d | T1_COMPOSE_PROJECT=emumet-post-relay-e2e COMPOSE_PROJECT=emumet-post-relay-e2e COMPOSE_FILE=<root>/e2e/post-relay/compose.yml T1_COMPOSE_FILES=<root>/e2e/post-relay/compose.yml:<root>/e2e/post-relay/compose.emumet.yml T1_RELEASE_IMAGE=my:image DATABASE_URL=- TMPDIR=- T1_FILTER=- T1_PRIVATE_DIR=-
+python3 e2e/stack_check.py --running --project emumet-post-relay-e2e | T1_COMPOSE_PROJECT=emumet-post-relay-e2e COMPOSE_PROJECT=emumet-post-relay-e2e COMPOSE_FILE=<root>/e2e/post-relay/compose.yml T1_COMPOSE_FILES=<root>/e2e/post-relay/compose.yml:<root>/e2e/post-relay/compose.emumet.yml T1_RELEASE_IMAGE=my:image DATABASE_URL=- TMPDIR=- T1_FILTER=- T1_PRIVATE_DIR=-
+python3 e2e/stack_check.py --sentinel -- python3 e2e/suite_runner.py post-relay -- --show-output | T1_COMPOSE_PROJECT=emumet-post-relay-e2e COMPOSE_PROJECT=emumet-post-relay-e2e COMPOSE_FILE=<root>/e2e/post-relay/compose.yml T1_COMPOSE_FILES=<root>/e2e/post-relay/compose.yml:<root>/e2e/post-relay/compose.emumet.yml T1_RELEASE_IMAGE=my:image DATABASE_URL=postgres://postgres:develop@127.0.0.1:15450/postgres TMPDIR=- T1_FILTER=- T1_PRIVATE_DIR=-
+python3 e2e/stack_check.py --identities | T1_COMPOSE_PROJECT=emumet-post-relay-e2e COMPOSE_PROJECT=emumet-post-relay-e2e COMPOSE_FILE=<root>/e2e/post-relay/compose.yml T1_COMPOSE_FILES=<root>/e2e/post-relay/compose.yml:<root>/e2e/post-relay/compose.emumet.yml T1_RELEASE_IMAGE=my:image DATABASE_URL=postgres://postgres:develop@127.0.0.1:15450/postgres TMPDIR=- T1_FILTER=- T1_PRIVATE_DIR=-
+docker compose -p emumet-post-relay-e2e -f <root>/e2e/post-relay/compose.yml -f <root>/e2e/post-relay/compose.emumet.yml logs --no-color | T1_COMPOSE_PROJECT=emumet-post-relay-e2e COMPOSE_PROJECT=emumet-post-relay-e2e COMPOSE_FILE=<root>/e2e/post-relay/compose.yml T1_COMPOSE_FILES=<root>/e2e/post-relay/compose.yml:<root>/e2e/post-relay/compose.emumet.yml T1_RELEASE_IMAGE=my:image DATABASE_URL=postgres://postgres:develop@127.0.0.1:15450/postgres TMPDIR=- T1_FILTER=- T1_PRIVATE_DIR=-
+docker compose -p emumet-post-relay-e2e -f <root>/e2e/post-relay/compose.yml -f <root>/e2e/post-relay/compose.emumet.yml down -v --remove-orphans | T1_COMPOSE_PROJECT=emumet-post-relay-e2e COMPOSE_PROJECT=emumet-post-relay-e2e COMPOSE_FILE=<root>/e2e/post-relay/compose.yml T1_COMPOSE_FILES=<root>/e2e/post-relay/compose.yml:<root>/e2e/post-relay/compose.emumet.yml T1_RELEASE_IMAGE=my:image DATABASE_URL=postgres://postgres:develop@127.0.0.1:15450/postgres TMPDIR=- T1_FILTER=- T1_PRIVATE_DIR=-
+--- e2e/post-relay/result.log
+python3 e2e/stack_check.py --sentinel -- python3 e2e/suite_runner.py post-relay -- --show-output
+--- e2e/post-relay/stack.log
+stack log marker
+--- private/result.log
+(no file)
+--- private/stack.log
+(no file)

@@ -1,0 +1,11 @@
+--- argv
+post-relay -- --show-output
+--- status
+1
+--- stdout
+e2e test-missing: key_conformance::k_5b
+e2e suite=post-relay scope=full expected=3 passed=0 failed=0 not_run=3 unexpected=0
+--- stderr
+--- calls
+cargo test -p server --test e2e_post_relay --features test-mode --no-run --message-format=json-render-diagnostics (cwd=<root>)
+libtest --list --ignored (cwd=<root>/server)
