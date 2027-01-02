@@ -1,0 +1,68 @@
+name: CI failure record
+
+# Records a failed main or nightly run as a GitHub issue (scripts/record-ci-failure.py). Both jobs run
+# the default branch's script, never the code of the run they look at, and read run and job metadata
+# only: no logs, no artifacts, no annotations. A workflow with a push-to-main or schedule trigger must
+# be listed below. No concurrency group: a replaced pending run would lose its record.
+on:
+  workflow_run:
+    workflows: ["Rust", "E2E Tests", "Auth mail", "Post relay storage DB", "Home links lifecycle DB", "Key lifecycle"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Run to judge (dry run, writes nothing)
+        required: true
+        type: string
+      attempt:
+        description: Attempt of that run
+        default: "1"
+        type: string
+
+permissions: {}
+
+jobs:
+  record:
+    name: Record a failed main or nightly run
+    if: >-
+      github.event_name == 'workflow_run'
+      && github.event.workflow_run.head_branch == github.event.repository.default_branch
+      && contains(fromJSON('["push","schedule"]'), github.event.workflow_run.event)
+      && contains(fromJSON('["failure","timed_out","startup_failure","cancelled"]'), github.event.workflow_run.conclusion)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Record the failed run
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/record-ci-failure.py --mode record
+
+  dry-run:
+    name: Show what would be recorded for a run
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      issues: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Judge the run without writing
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          ATTEMPT: ${{ inputs.attempt }}
+        run: python3 scripts/record-ci-failure.py --mode dry-run --run-id "$RUN_ID" --attempt "$ATTEMPT"
