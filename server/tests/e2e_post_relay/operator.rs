@@ -410,6 +410,18 @@ async fn case28_redelivery_near_the_retention_limit_has_a_fresh_signature_keeps_
         "even the failed attempt sent exactly the stored bytes"
     );
 
+    // `Date` has whole-second resolution and rsa-sha256 is deterministic: over the same bytes, a
+    // second send within the same second carries the same signature. Let the first send's second pass.
+    let failed = w.receiver.attempts().pop().unwrap();
+    assert_eq!(failed.outcome, "status 503");
+    let failed_date = httpdate::parse_http_date(&failed.headers["date"]).unwrap();
+    eventually(
+        "the first Date second has passed",
+        Duration::from_secs(5),
+        || async { SystemTime::now() >= failed_date + Duration::from_secs(1) },
+    )
+    .await;
+
     // Success: the receiver verifies a FRESH outer Date/Digest/signature over the OLD immutable envelope.
     w.receiver.set_default(Behavior::Accept);
     let second = op();
@@ -445,15 +457,8 @@ async fn case28_redelivery_near_the_retention_limit_has_a_fresh_signature_keeps_
         "the outer body is byte-identical to the stored envelope"
     );
     assert_eq!(got[0].envelope["received_at"], stored_received_at.as_str());
-    let first_signature = w
-        .receiver
-        .attempts()
-        .iter()
-        .find(|x| x.outcome == "status 503")
-        .map(|x| x.headers["signature"].clone());
     assert_ne!(
-        first_signature.as_deref(),
-        Some(got[0].headers["signature"].as_str()),
+        failed.headers["signature"], got[0].headers["signature"],
         "each redelivery carries a new outer signature"
     );
     assert_eq!(db.count("post_relay_bodies").await, 0);
