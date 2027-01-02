@@ -43,8 +43,11 @@
           #export CARGO_TARGET_X86_64-UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=${pkgs.mold-wrapped.override(old: { extraPackages = nativeBuildInputs ++ buildInputs; })}/bin/mold"
 
           # Git hooks (docs/git-hooks.md): installed once the default branch has them.
+          # Only in a checkout that matches this flake, so that entering the shell from
+          # another repository never runs or enables that repository's hooks.
           githooks_root=$(git rev-parse --show-toplevel 2>/dev/null) &&
-            [ -f "$githooks_root/.githooks/install.sh" ] &&
+            cmp -s "$githooks_root/flake.nix" ${./flake.nix} &&
+            diff -rq "$githooks_root/.githooks" ${builtins.path { name = "githooks"; path = ./.githooks; }} >/dev/null 2>&1 &&
             bash "$githooks_root/.githooks/install.sh" || true
         '';
       };

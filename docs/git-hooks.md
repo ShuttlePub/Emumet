@@ -23,6 +23,7 @@ devShell は Rust を入れません。固定の版が使えない、または�
 `nix develop`（direnv を含む）に入ると、`shellHook` が `.githooks/install.sh` を呼び、
 `git config --local core.hooksPath .githooks` を設定します。次の場合は何も変えません。
 
+- current directory の repo の `flake.nix` と `.githooks/` が、入った devShell の flake と一致しない
 - 既定のブランチ（`origin/HEAD` の先、なければ `origin/main`）に `.githooks` がまだない
 - `core.hooksPath` がすでに設定されている（値と設定場所を表示します）
 - 共有の `.git/hooks` に `.sample` 以外の実行可能なファイルがある（一覧を表示します）
@@ -30,8 +31,11 @@ devShell は Rust を入れません。固定の版が使えない、または�
 
 設定は全 worktree に効きます。`.githooks` のない branch の worktree では何も動きません。
 
-`shellHook` は、devShell に入ったときの current directory の repo の `.githooks/install.sh` を
-実行します。ほかの repo の中から `nix develop /path/to/Emumet` を実行するときは注意してください。
+`shellHook` が `install.sh` を実行するのは、current directory の repo の `flake.nix` と `.githooks/` が、
+入った devShell の flake のものと同じ内容の場合だけです。ほかの repo の中から
+`nix develop /path/to/Emumet` を実行しても、その repo のスクリプトは実行せず、設定も変えません。
+`.githooks/` に未追跡のファイルがある checkout や、direnv が古い devShell を再利用している場合も
+一致せず、何も表示せずに見送ります。
 
 手で入れるには `bash .githooks/install.sh` を実行します。
 
@@ -156,7 +160,7 @@ index を refresh して書くため、拒否された commit でも `.git/index
 | `.githooks/lib/body.sh` | 飛ばす条件・範囲・step の実行と表示 | 依らない |
 | `.githooks/install.sh` | 導入 | 依らない |
 | `.githooks/config.sh` | 検査する対象・固定版の照合・step | **依る** |
-| `flake.nix` の `shellHook` | `install.sh` の呼び出し | **依る** |
+| `flake.nix` の `shellHook` | checkout の照合と `install.sh` の呼び出し | **依る** |
 
 移すときは `config.sh` と `shellHook` だけを替えます。`config.sh` が決めるもの:
 
@@ -188,13 +192,15 @@ Q2（kernel）、Q3（4 crate）です。
 | S-warm（各 3 回） | ok、最大 0.5 秒 | ok、最大 3.4 秒 | skip | ok、最大 52 秒 |
 | S-new・S-cold | ok、最大 0.3 秒 | ok、最大 3.8 秒 | skip | 打ち切り、最大 170.1 秒 |
 
-S-warm の Q1〜Q3 の 52 秒は `CARGO_BUILD_JOBS=4`・`RUST_TEST_THREADS=4` の値です（既定の並列では
-最大 40 秒）。ほかの値は既定の並列です。
+表と次の段落は、実装した hook の測定です。S-warm の Q1〜Q3 の 52 秒は
+`CARGO_BUILD_JOBS=4`・`RUST_TEST_THREADS=4` を指定した値で、指定しない既定の並列では最大 40 秒でした。
+それ以外の値は、どちらも指定していません（既定の並列）。
 
 ほかに、`cargo clippy` を裏で動かしたままの push は lock を待って ok（93 秒）、OpenAPI の不一致は
 fail（22 秒、出力 4.4 KB）でした。打ち切りの後に残るプロセスはありませんでした。
 
-時刻の根拠（実装前の測定）: S-warm の最大は TERM の時刻の 8 割（pre-commit 6.8 秒、pre-push 136 秒）
+時刻の根拠（実装前の試作の測定。`CARGO_BUILD_JOBS`・`RUST_TEST_THREADS` は指定せず、既定の並列）:
+S-warm の最大は TERM の時刻の 8 割（pre-commit 6.8 秒、pre-push 136 秒）
 以下、TERM から本体が終わるまでは最大 7 ms（KILL の猶予はその 2 倍以上）、監督の後始末は最大 220 ms
 （上限 0.5 秒）でした。
 

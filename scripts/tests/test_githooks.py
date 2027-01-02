@@ -748,6 +748,48 @@ class InstallTests(HookTestCase):
         self.assertIn("shared", message)
         self.assertEqual(self.hooks_path(), "")
 
+    def enter_dev_shell(self):
+        """flake.nix の shellHook を、この repo の flake として self.repo の中で実行する。"""
+        flake = (REPO / "flake.nix").read_text()
+        script = re.search(r"shellHook = ''\n(.*?)\n *'';", flake, re.DOTALL).group(1)
+        # Nix の埋め込みを、store の写しの代わりに元のパスで置き換える。
+        script = script.replace("${./flake.nix}", str(REPO / "flake.nix"))
+        script = script.replace(
+            '${builtins.path { name = "githooks"; path = ./.githooks; }}', str(HOOKS)
+        )
+        result = subprocess.run(
+            ["bash", "-c", script],
+            cwd=self.repo,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stderr
+
+    def test_dev_shell_runs_the_installer_only_in_a_matching_checkout(self):
+        self.create_installable_repo()
+        flake = (REPO / "flake.nix").read_text()
+        installer = (HOOKS / "install.sh").read_text()
+        foreign = 'echo foreign-installer >>"$FAKE_LOG"\n'
+        for name, flake_text, installer_text in (
+            ("別の repo", "{ }\n", foreign),
+            ("flake.nix だけ同じ", flake, foreign),
+            (".githooks だけ同じ", "{ }\n", installer),
+        ):
+            with self.subTest(name):
+                self.write("flake.nix", flake_text)
+                self.write(".githooks/install.sh", installer_text)
+                self.assertEqual(self.enter_dev_shell(), "")
+                self.assertFalse(self.log.exists())
+                self.assertEqual(self.hooks_path(), "")
+
+        self.write("flake.nix", flake)
+        self.write(".githooks/install.sh", installer)
+        self.assertIn("hook を入れました", self.enter_dev_shell())
+        self.assertEqual(self.hooks_path(), ".githooks")
+
     def test_disabled_outside_git_and_read_only(self):
         self.create_installable_repo()
         self.assertEqual(self.install(env={"GITHOOKS_AUTO_INSTALL": "0"}), "")
