@@ -126,6 +126,7 @@ impl Stack {
         self.whoami(
             "session-1",
             identity_id,
+            None,
             authenticated_at,
             history,
             credentials,
@@ -137,18 +138,23 @@ impl Stack {
         &self,
         session_id: &str,
         identity_id: &str,
+        aal: Option<&str>,
         authenticated_at: OffsetDateTime,
         history: Vec<Value>,
         credentials: Value,
     ) {
+        let mut session = json!({
+            "id": session_id,
+            "active": true,
+            "authenticated_at": authenticated_at.format(&Rfc3339).unwrap(),
+            "authentication_methods": history,
+            "identity": { "id": identity_id, "traits": {} }
+        });
+        if let Some(aal) = aal {
+            session["authenticator_assurance_level"] = json!(aal);
+        }
         self.answers(
-            ResponseTemplate::new(200).set_body_json(json!({
-                "id": session_id,
-                "active": true,
-                "authenticated_at": authenticated_at.format(&Rfc3339).unwrap(),
-                "authentication_methods": history,
-                "identity": { "id": identity_id, "traits": {} }
-            })),
+            ResponseTemplate::new(200).set_body_json(session),
             ResponseTemplate::new(200).set_body_json(json!({ "credentials": credentials })),
         )
         .await;
@@ -675,6 +681,7 @@ impl Stack {
         self.whoami(
             session_id,
             &self.identity,
+            None,
             authenticated_at,
             history,
             credentials,
@@ -865,10 +872,11 @@ async fn the_first_app_and_codes_of_an_admin_admit_without_verifying() {
     let authenticated_at = OffsetDateTime::now_utc() - Duration::minutes(1);
     let record = |method: &str, at: OffsetDateTime| json!({"method": method, "completed_at": at.format(&Rfc3339).unwrap()});
     let code = record("code", authenticated_at);
-    let session = |history: Vec<Value>, credentials: Value| {
+    let session = |aal: &'static str, history: Vec<Value>, credentials: Value| {
         stack.whoami(
             "session-1",
             &stack.identity,
+            Some(aal),
             authenticated_at,
             history,
             credentials,
@@ -880,13 +888,13 @@ async fn the_first_app_and_codes_of_an_admin_admit_without_verifying() {
         assert!(answer.1["verified_until"].is_null(), "{}", answer.1);
     };
 
-    session(vec![code.clone()], json!({})).await;
+    session("aal1", vec![code.clone()], json!({})).await;
     stack.keto_admin(true).await;
     let (status, body) = api(&stack, AUTHORIZE, Some(json!({"op": "totp_add"}))).await;
     assert_eq!(status, 200, "{body}");
     let totp = stack.body_of("totp");
     assert_eq!(stack.judge(&totp).await, 204);
-    session(vec![code.clone()], a_totp()).await;
+    session("aal1", vec![code.clone()], a_totp()).await;
     stack.report(&totp).await;
     admitted(api(&stack, ASSURANCE, None).await);
 
@@ -894,6 +902,6 @@ async fn the_first_app_and_codes_of_an_admin_admit_without_verifying() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(stack.judge(&stack.body_of("lookup_secret")).await, 204);
     let confirmed = record("lookup_secret", authenticated_at + Duration::seconds(30));
-    session(vec![code, confirmed], a_totp_and_codes()).await;
+    session("aal2", vec![code, confirmed], a_totp_and_codes()).await;
     admitted(api(&stack, ASSURANCE, None).await);
 }
