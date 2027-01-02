@@ -21,11 +21,28 @@ fn assurance(
     is_admin: bool,
     age: Duration,
 ) -> Assurance {
-    let history: Vec<Value> = methods
+    let history: Vec<(&str, OffsetDateTime)> = methods
         .iter()
         .enumerate()
         .map(|(index, method)| {
             let completed_at = T0 - Duration::seconds((methods.len() - 1 - index) as i64);
+            (*method, completed_at)
+        })
+        .collect();
+    judged(&history, credentials, is_admin, T0 + age)
+}
+
+/// The judgement at `now` of a session last authenticated at [`T0`], with each method of `history`
+/// completed at its own time.
+fn judged(
+    history: &[(&str, OffsetDateTime)],
+    credentials: IdentityCredentials,
+    is_admin: bool,
+    now: OffsetDateTime,
+) -> Assurance {
+    let history: Vec<Value> = history
+        .iter()
+        .map(|(method, completed_at)| {
             json!({"method": method, "completed_at": completed_at.format(&Rfc3339).unwrap()})
         })
         .collect();
@@ -43,7 +60,7 @@ fn assurance(
         is_admin,
         admin_entry_record: AdminEntryRecord::Absent,
         totp_change: TotpChange::None,
-        now: T0 + age,
+        now,
         window: ReauthWindow::default(),
     })
     .unwrap()
@@ -158,17 +175,20 @@ fn only_an_admin_without_any_credential_has_a_first_registration() {
 #[test]
 fn an_admin_who_removed_the_last_passkey_may_add_one_until_the_window_of_the_refresh_ends() {
     // A passkey login at T0 - 20 min, a passkey refresh at T0.
-    let history = ["passkey", "passkey"];
+    let history = [("passkey", T0 - Duration::minutes(20)), ("passkey", T0)];
+    let add = |age| {
+        let now = T0 + age;
+        let assurance = judged(&history, nothing(), true, now);
+        judge_passkey_add(&assurance, T0, ReauthWindow::default(), now)
+    };
     // T0 + 1 min: the last passkey is removed.
-    assert!(allowed(&history, passkey(), true, Duration::minutes(1)));
-    assert_eq!(
-        add_rule(&history, nothing(), true, Duration::minutes(2)),
-        FIRST
-    );
-    assert_eq!(
-        add_rule(&history, nothing(), true, Duration::minutes(15)),
-        PasskeyAddRule::ReloginRequired
-    );
+    let removal = T0 + Duration::minutes(1);
+    assert!(passkey_change_allowed(
+        &judged(&history, passkey(), true, removal),
+        removal
+    ));
+    assert_eq!(add(Duration::minutes(2)), FIRST);
+    assert_eq!(add(Duration::minutes(15)), PasskeyAddRule::ReloginRequired);
 }
 
 #[test]
