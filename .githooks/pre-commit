@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+t0=${EPOCHREALTIME//[!0-9]/}
+# 上限 10 秒（ms）。本体に TERM は期限の 1.5 秒前、KILL は 1.0 秒前、余りは 0.5 秒。
+exec bash "${BASH_SOURCE[0]%/*}/lib/supervise.sh" pre-commit "$t0" 10000 1500 1000 500 "$@"

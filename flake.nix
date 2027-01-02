@@ -41,6 +41,11 @@
         shellHook = ''
           #export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="${pkgs.clang}/bin/clang"
           #export CARGO_TARGET_X86_64-UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=${pkgs.mold-wrapped.override(old: { extraPackages = nativeBuildInputs ++ buildInputs; })}/bin/mold"
+
+          # Git hooks (docs/git-hooks.md): installed once the default branch has them.
+          githooks_root=$(git rev-parse --show-toplevel 2>/dev/null) &&
+            [ -f "$githooks_root/.githooks/install.sh" ] &&
+            bash "$githooks_root/.githooks/install.sh" || true
         '';
       };
     });
