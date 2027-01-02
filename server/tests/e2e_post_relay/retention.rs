@@ -259,6 +259,170 @@ async fn case23_72_hour_and_30_day_boundaries_with_injected_time() {
     );
 }
 
+/// Case 25 puts this many bodies into quarantine by SQL; only the last slots go through real delivery.
+const PREFILLED: i64 = 1950;
+/// Receipt prefix of the pre-filled bodies (real receipts never carry it).
+const PREFILL_PREFIX: &str = "c25-prefill-";
+
+/// Writes `PREFILLED` bodies of `a` in the state a permanently failed real delivery leaves behind
+/// (body, dead letter, audit; no job, no attempt) and moves every reservation with them, in ONE
+/// transaction. `a` must not have any body yet.
+async fn prefill_quarantine(w: &World, a: &Linked) {
+    let mut tx = w.db.iso.pool.begin().await.unwrap();
+    // Like the production writers: hold the global quota row, so no consistency check runs in between.
+    sqlx::query("SELECT singleton FROM post_relay_quota WHERE singleton FOR UPDATE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    // The first admission of a Profile creates its quota row; same values as `admission_quota`.
+    sqlx::query("WITH created AS (INSERT INTO post_relay_profile_quota(profile_id,owner_account_id,delivery_state,delivery_rows,delivery_bytes,unlinked_rows,token_at,touched_at) SELECT profile_id,owner_account_id,true,1,512,0,now(),now() FROM profile_links WHERE id=$1 ON CONFLICT (profile_id) DO NOTHING RETURNING 1) UPDATE post_relay_quota SET delivery_rows=delivery_rows+(SELECT count(*) FROM created), delivery_bytes=delivery_bytes+512*(SELECT count(*) FROM created) WHERE singleton")
+        .bind(&a.link_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO post_relay_link_usage(link_id,profile_id) SELECT id,profile_id FROM profile_links WHERE id=$1 ON CONFLICT DO NOTHING")
+        .bind(&a.link_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    // `note` has no public addressee, so the real admission stores it as private.
+    sqlx::query("INSERT INTO post_relay_bodies(receipt,profile_id,link_id,generation,origin,received_at,automatic_expires_at,envelope,logical_bytes,audience_private) SELECT $2::text||n,l.profile_id,l.id,l.generation,l.origin,now(),now()+interval '72 hours',e.bytes,octet_length(e.bytes)+4096,true FROM profile_links l CROSS JOIN (SELECT convert_to(repeat('x',2048),'UTF8') AS bytes) e CROSS JOIN generate_series(1,$3::bigint) n WHERE l.id=$1")
+        .bind(&a.link_id)
+        .bind(PREFILL_PREFIX)
+        .bind(PREFILLED)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO post_relay_dead_letters(receipt,terminal_at,expires_at,reason) SELECT receipt,now(),now()+interval '720 hours','permanent' FROM post_relay_bodies WHERE link_id=$1")
+        .bind(&a.link_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO post_relay_audits(receipt,profile_id,link_id,reason,total_attempts,first_attempt_at,last_attempt_at,last_status,terminal_at,expires_at) SELECT b.receipt,b.profile_id,b.link_id,d.reason,1,d.terminal_at,d.terminal_at,400,d.terminal_at,d.expires_at FROM post_relay_bodies b JOIN post_relay_dead_letters d USING (receipt) WHERE b.link_id=$1")
+        .bind(&a.link_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    const FILLED: &str = "WITH f AS (SELECT count(*) AS n, sum(logical_bytes)::bigint AS bytes FROM post_relay_bodies WHERE link_id=$1)";
+    // A quarantined body keeps one delivery row of 1024 bytes (its audit).
+    for update in [
+        "UPDATE post_relay_profile_quota q SET body_count=q.body_count+f.n, body_bytes=q.body_bytes+f.bytes, delivery_rows=q.delivery_rows+f.n, delivery_bytes=q.delivery_bytes+1024*f.n FROM f, profile_links l WHERE l.id=$1 AND q.profile_id=l.profile_id",
+        "UPDATE post_relay_quota q SET body_count=q.body_count+f.n, body_bytes=q.body_bytes+f.bytes, delivery_rows=q.delivery_rows+f.n, delivery_bytes=q.delivery_bytes+1024*f.n FROM f WHERE q.singleton",
+        "UPDATE post_relay_link_usage u SET body_count=u.body_count+f.n, body_bytes=u.body_bytes+f.bytes FROM f WHERE u.link_id=$1",
+        "UPDATE post_relay_counters c SET permanent=c.permanent+f.n FROM f WHERE c.singleton",
+    ] {
+        let done = sqlx::query(&format!("{FILLED} {update}"))
+            .bind(&a.link_id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(done.rows_affected(), 1, "{update}");
+    }
+    tx.commit().await.unwrap();
+}
+
+/// `n` quarantined bodies of `a`, no job, and every reservation equal to reality.
+async fn assert_quarantine_accounted(w: &World, a: &Linked, n: i64) {
+    let db = &w.db;
+    let p = a.profile_id;
+    assert_eq!(
+        (
+            db.i64(&format!("SELECT count(*) FROM post_relay_bodies WHERE profile_id={p}")).await,
+            db.i64(&format!("SELECT count(*) FROM post_relay_dead_letters d JOIN post_relay_bodies b USING (receipt) WHERE b.profile_id={p}")).await,
+            db.i64(&format!("SELECT count(*) FROM post_relay_audits WHERE profile_id={p}")).await,
+            db.count("post_relay_jobs").await,
+        ),
+        (n, n, n, 0),
+        "bodies, dead letters, audits, jobs"
+    );
+    let (count, bytes): (i64, i64) = sqlx::query_as(
+        "SELECT body_count, body_bytes FROM post_relay_profile_quota WHERE profile_id=$1",
+    )
+    .bind(p)
+    .fetch_one(&db.iso.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (count, bytes),
+        (
+            n,
+            db.i64(&format!(
+                "SELECT sum(logical_bytes)::bigint FROM post_relay_bodies WHERE profile_id={p}"
+            ))
+            .await
+        ),
+        "Profile reservation equals reality"
+    );
+    assert_eq!(
+        db.i64("SELECT body_count FROM post_relay_quota").await,
+        db.count("post_relay_bodies").await,
+        "global reservation equals reality"
+    );
+    let usage: (i64, i64) =
+        sqlx::query_as("SELECT body_count, body_bytes FROM post_relay_link_usage WHERE link_id=$1")
+            .bind(&a.link_id)
+            .fetch_one(&db.iso.pool)
+            .await
+            .unwrap();
+    let link_bodies: (i64, i64) = sqlx::query_as(
+        "SELECT count(*), sum(logical_bytes)::bigint FROM post_relay_bodies WHERE link_id=$1",
+    )
+    .bind(&a.link_id)
+    .fetch_one(&db.iso.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        usage, link_bodies,
+        "link usage equals the bodies of the link"
+    );
+    let alerts = evaluate(db).await;
+    assert!(
+        firing(&alerts, "reservation_mismatch").is_none()
+            && firing(&alerts, "reservation_flag_inconsistent").is_none(),
+        "{alerts:?}"
+    );
+}
+
+/// Every receipt has its body, dead letter and audit, and they agree row by row; `real` of them come
+/// from real deliveries.
+async fn assert_quarantine_rows_correspond(w: &World, a: &Linked, real: i64) {
+    let db = &w.db;
+    assert_eq!(
+        db.i64("SELECT count(*) FROM (\
+            (SELECT receipt FROM post_relay_bodies EXCEPT SELECT receipt FROM post_relay_dead_letters) \
+            UNION ALL (SELECT receipt FROM post_relay_dead_letters EXCEPT SELECT receipt FROM post_relay_bodies) \
+            UNION ALL (SELECT receipt FROM post_relay_bodies EXCEPT SELECT receipt FROM post_relay_audits) \
+            UNION ALL (SELECT receipt FROM post_relay_audits EXCEPT SELECT receipt FROM post_relay_bodies)) x")
+        .await,
+        0,
+        "bodies, dead letters and audits have the same receipts"
+    );
+    let disagreeing: i64 = sqlx::query_scalar("SELECT count(*) FROM post_relay_bodies b JOIN post_relay_dead_letters d USING (receipt) JOIN post_relay_audits au USING (receipt) WHERE NOT (au.profile_id=b.profile_id AND au.link_id=b.link_id AND au.reason='permanent' AND d.reason='permanent' AND au.terminal_at=d.terminal_at AND au.expires_at=au.terminal_at+interval '720 hours' AND d.expires_at=d.terminal_at+interval '720 hours' AND b.link_id=$1 AND b.generation=(SELECT generation FROM profile_links WHERE id=$1) AND NOT EXISTS(SELECT 1 FROM post_relay_jobs j WHERE j.receipt=b.receipt))")
+        .bind(&a.link_id)
+        .fetch_one(&db.iso.pool)
+        .await
+        .unwrap();
+    assert_eq!(disagreeing, 0, "rows of one receipt agree");
+    let (prefilled, others): (i64, i64) = sqlx::query_as("SELECT count(*) FILTER (WHERE starts_with(receipt,$1)), count(*) FILTER (WHERE NOT starts_with(receipt,$1)) FROM post_relay_bodies")
+        .bind(PREFILL_PREFIX)
+        .fetch_one(&db.iso.pool)
+        .await
+        .unwrap();
+    assert_eq!((prefilled, others), (PREFILLED, real), "pre-filled, real");
+}
+
+/// The columns a pre-filled and a really delivered quarantined body must share.
+type RowShape = (String, String, String, i64, String, String, i64, String);
+
+async fn quarantine_row_shape(w: &World, prefilled: bool) -> RowShape {
+    sqlx::query_as("SELECT d.reason, (d.expires_at-d.terminal_at)::text, au.reason, au.total_attempts, (au.expires_at-au.terminal_at)::text, b.link_id, b.generation, b.origin::text FROM post_relay_bodies b JOIN post_relay_dead_letters d USING (receipt) JOIN post_relay_audits au USING (receipt) WHERE starts_with(b.receipt,$1)=$2 ORDER BY b.seq LIMIT 1")
+        .bind(PREFILL_PREFIX)
+        .bind(prefilled)
+        .fetch_one(&w.db.iso.pool)
+        .await
+        .unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs the T1 stack: bash e2e/post-relay/run.sh"]
 async fn case25_full_quarantine_rejects_new_admission_but_keeps_accepted_bodies() {
@@ -266,24 +430,12 @@ async fn case25_full_quarantine_rejects_new_admission_but_keeps_accepted_bodies(
     let a = w.linked("c25a", 0).await;
     let other = w.linked("c25b", 1).await;
     w.receiver.set_default(Behavior::Status(400));
-    // Fill one Profile's protected quarantine to its 2000-body limit with real permanent failures.
-    let targets = vec![(w.server.base.clone(), a.profile.clone())];
-    let mut sent = 0usize;
-    while sent < 1950 {
-        let n = 190.min(1950 - sent);
-        let (ok, limited, odd, _) = burst(&w, &targets, n).await;
-        assert_eq!(odd, 0);
-        sent += ok;
-        assert_eq!(ok + limited, n);
-        if limited > 0 {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-    }
+    // Fill one Profile's protected quarantine to its 2000-body limit: 1950 by SQL, the last 50 with
+    // real permanent failures.
+    prefill_quarantine(&w, &a).await;
+    assert_quarantine_accounted(&w, &a, PREFILLED).await;
+    assert_quarantine_rows_correspond(&w, &a, 0).await;
     let db = &w.db;
-    eventually("1950 are quarantined", Duration::from_secs(300), || async {
-        db.i64(&format!("SELECT count(*) FROM post_relay_dead_letters d JOIN post_relay_bodies b USING (receipt) WHERE b.profile_id={}", a.profile_id)).await == 1950
-    })
-    .await;
     // Race for the last 50 slots from two processes: the reservation is never over-granted.
     let mut second_config: Config = w.config.clone();
     second_config.port = None;
@@ -301,10 +453,10 @@ async fn case25_full_quarantine_rejects_new_admission_but_keeps_accepted_bodies(
         "only the 50 free slots may be granted, got {ok}"
     );
     eventually("the raced bodies are quarantined too", Duration::from_secs(180), || async {
-        db.i64(&format!("SELECT count(*) FROM post_relay_dead_letters d JOIN post_relay_bodies b USING (receipt) WHERE b.profile_id={}", a.profile_id)).await == 1950 + ok as i64
+        db.i64(&format!("SELECT count(*) FROM post_relay_dead_letters d JOIN post_relay_bodies b USING (receipt) WHERE b.profile_id={}", a.profile_id)).await == PREFILLED + ok as i64
     })
     .await;
-    let filled = 1950 + ok as i64;
+    let filled = PREFILLED + ok as i64;
     let (n, q) = (
         w.db.i64(&format!(
             "SELECT count(*) FROM post_relay_bodies WHERE profile_id={}",
@@ -343,6 +495,13 @@ async fn case25_full_quarantine_rejects_new_admission_but_keeps_accepted_bodies(
         db.count("post_relay_dead_letters").await == 2000
     })
     .await;
+    assert_quarantine_accounted(&w, &a, 2000).await;
+    assert_quarantine_rows_correspond(&w, &a, 2000 - PREFILLED).await;
+    assert_eq!(
+        quarantine_row_shape(&w, true).await,
+        quarantine_row_shape(&w, false).await,
+        "pre-filled rows have the shape of really delivered ones"
+    );
     let r = w
         .peer
         .deliver_json(&w.server, &a.profile, &w.peer.note("one too many"))
