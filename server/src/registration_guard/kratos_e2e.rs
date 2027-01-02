@@ -1761,3 +1761,61 @@ async fn real_kratos_settings_passkey() {
     assert_eq!(passkey_ids(&identity).await.len(), 2);
     println!("D15 sp5c_admin_needs_more_than_a_code ok");
 }
+
+// ---- SS-6a: the first registration of an admin (E6a). ----
+
+/// E2E でだけ保証すること: 製品の `kratos.yml` の保存前と保存後の hook が、実 Kratos の session と
+/// flow で呼ばれて初回登録の記録ができ、その session の入場が `enter` になる。同じ admin の 2 つの
+/// session を順に操作すると、後の session の提出は保存されない。
+///
+/// 下位層の対応試験: 規則と境界は `service::auth_settings::tests` と
+/// `service::auth_assurance::tests`、記録は `database::postgres::first_registration::tests`、
+/// hook の判定は `auth_mail::settings_hook_tests`。
+#[ignore = "dedicated real Kratos fixture; run e2e/registration-enforcement/run.sh"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_kratos_settings_first_registration() {
+    let mut app = Harness::start().await;
+    app.set_admins(true);
+    let email = address("first-registration");
+    let identity = app.create_identity(&email).await;
+    app.sign_in_as(&identity);
+
+    let client_a = browser_code_login(&app, &email).await;
+    let client_b = browser_code_login(&app, &email).await;
+    let (_, holder) = assurance(&app, &client_a).await;
+    assert_eq!(holder["admin_entry"], "setup");
+    // B gets as far as the options while the admin still has no credential.
+    let settings_b = app.flow_with(client_b.clone(), "settings", true).await;
+    let create_b = node(&settings_b.json, "passkey_create_data").expect("passkey settings");
+    let (_, credential_b) = Passkey::create(&create_b);
+
+    let (_, raw_id, status, body) = add_passkey(&app, &client_a).await;
+    assert_eq!(status, Http::OK, "{body}");
+    let first = vec![PasskeyCredentialId::parse(&raw_id).expect("rawId")];
+    assert_eq!(passkey_ids(&identity).await, first);
+    let (_, holder) = assurance(&app, &client_a).await;
+    assert_eq!(holder["admin_entry"], "enter", "{holder}");
+    assert!(holder["verified_until"].is_null(), "{holder}");
+    let session_a = holder["kratos_session_id"].as_str().expect("session id");
+    let records: Option<String> = app
+        .scalar(
+            "SELECT string_agg(concat_ws(' ', kratos_session_id, method, as_admin, state), ';') \
+             FROM auth_first_registrations WHERE identity_id = $1",
+            &identity,
+        )
+        .await;
+    assert_eq!(records, Some(format!("{session_a} passkey t registered")));
+    println!("D15 ss6a_first_registration_admits ok");
+
+    let (status, body) = app
+        .submit(
+            &settings_b,
+            json!({"method": "passkey", "passkey_settings_register": credential_b}),
+        )
+        .await;
+    assert_verify_again(status, &body);
+    assert_eq!(passkey_ids(&identity).await, first);
+    let (_, holder) = assurance(&app, &client_b).await;
+    assert_eq!(holder["admin_entry"], "reauth", "{holder}");
+    println!("D15 ss6a_second_session_refused ok");
+}
